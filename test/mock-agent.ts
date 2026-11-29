@@ -1429,6 +1429,9 @@ class MockAgent implements Agent {
       // What pi-acp would read: the source JSONL in the copy's own pi session dir, and the cwd its
       // `session` header names (brick 45917618 §5.5 D7).
       piStagedHeaderCwd: piStagedHeaderCwd(params.sessionId),
+      // brick 2def626e — WHERE the harness was asked to cut (`_meta.acpx.forkAtMessageIndex` for a
+      // non-Claude harness; absent for a whole-source fork): the harness half of a copy's two layers.
+      forkMeta: params._meta ?? null,
     });
 
     return {
