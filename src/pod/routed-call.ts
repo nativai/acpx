@@ -567,8 +567,8 @@ function busyLogOf(options: RoutedCallOptions): BusyLog {
       options.payloadDir === undefined
         ? routedCallsLogFile(options.env)
         : path.join(path.dirname(options.payloadDir), "routed-calls.log"),
-    // A function argv is built from the payload path, which is not written yet: its verb is read with none.
-    verb: (typeof options.argv === "function" ? options.argv(undefined) : options.argv)[0] ?? "",
+    // What the call DOES (owner-ensure / owner-if-pod / one-shot) — never argv[0], which is the program name `acpx`.
+    verb: options.class,
     key: options.key,
     sessionId: options.target.sessionId,
   };

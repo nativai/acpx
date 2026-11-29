@@ -55,7 +55,8 @@ function options(over: Partial<RoutedCallOptions> = {}): RoutedCallOptions {
     class: "owner-ensure",
     key: KEY,
     target: { sessionId: SESSION, seat: SEAT, harness: "claude" },
-    argv: ["prompt", "--file", "-"],
+    // The real argv leads with the program name (ROUTED_PROGRAM): a verb read from argv[0] would be "acpx".
+    argv: ["acpx", "prompt", "--file", "-"],
     cwd: "/workspace",
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: "/home/node" },
     lookup: ABSENT,
@@ -534,12 +535,13 @@ test("every routed leg leaves EXACTLY ONE line in routed-calls.log naming it —
           outcome: "refused",
           reason: "admission_busy",
           detail: leg,
-          verb: "prompt",
+          verb: "owner-ensure",
           key: KEY,
           session_id: SESSION,
         },
         leg,
       );
+      assert.notEqual(lines[0]?.verb, "acpx", `${leg}: the verb is not the program name`);
       assert.match(String(lines[0]?.at), /^\d{4}-\d\d-\d\dT/u);
     }
   } finally {
@@ -554,8 +556,8 @@ test("every routed leg leaves EXACTLY ONE line in routed-calls.log naming it —
 test("owner-if-pod and a utility one-shot log their leg too (the sites the read did not list)", async () => {
   await refusalOf(options({ class: "owner-if-pod", lookup: UNKNOWN, ...logTo("log-if-pod.log") }));
   assert.deepEqual(
-    logLines("log-if-pod.log").map((line) => line.detail),
-    ["lookup_unknown"],
+    logLines("log-if-pod.log").map((line) => [line.detail, line.verb]),
+    [["lookup_unknown", "owner-if-pod"]],
   );
   await refusalOf(
     options({
@@ -569,6 +571,7 @@ test("owner-if-pod and a utility one-shot log their leg too (the sites the read 
   );
   const [line] = logLines("log-utility.log");
   assert.equal(line?.detail, "lookup_unknown");
+  assert.equal(line?.verb, "one-shot");
   assert.equal(line?.key, "util-pool");
   assert.equal("session_id" in (line ?? {}), false, "a utility pod has no session");
 });
