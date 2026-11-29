@@ -23,8 +23,11 @@
 
 import {
   depthMechanismForAgentCommand,
+  depthRequestUnroutableReason,
   harnessIdForAgentCommand,
   harnessProvisionsModelCatalogue,
+  isDepthRequestRoutable,
+  modelIdFormForAgentCommand,
   modelSelectionAuthorityForAgentCommand,
   usesAdvertisedComposedModelCatalogue,
 } from "../acp/harness-capabilities.js";
@@ -38,6 +41,7 @@ import {
 import { nativeAgentTypesForSource } from "./harness-models.js";
 import { searchModels } from "./matcher.js";
 import type { CatalogueModel, ModelCatalogue } from "./types.js";
+import { deriveWireModelId } from "./wire-model-id.js";
 
 const KNOWN_SOURCE_PREFIXES = new Set(["openrouter", "claude-subscription", "chatgpt"]);
 
@@ -798,21 +802,134 @@ function assertBracketInLadder(model: CatalogueModel, ref: ParsedModelRef): void
 }
 
 /**
+ * The flag to spawn a catalogue-PROVISIONING harness with, for a row validation
+ * already admitted. `undefined` means "leave the flag exactly as typed".
+ *
+ * Why COMPOSE and not refuse a bare id (brick 9ced8148): the bare id is what the
+ * list printed, it resolves to exactly one catalogue row that this harness can
+ * run (`assertModelAvailable` has just said so), and the descriptor states the one
+ * form the harness accepts — so the unambiguous, mechanical answer is to send
+ * that form; a refusal would only hand the caller a string we could have sent.
+ * The compose is safe for every harness because its only inputs are the row and
+ * the descriptor's `idForm`, and it applies to a provisioning harness alone —
+ * claude and codex never reach here (they take {@link composeEffectiveModelId}).
+ *
+ * ⚠️ AN ALREADY-PREFIXED REF IS NEVER TOUCHED (`stripProviderPrefix` is the SAME
+ * rule the provisioning write applies), so the working form stays byte-identical.
+ * A `[bracket]` never reaches this function: {@link assertNoBracketOnProvisioned}
+ * refuses it first, so the composed id never carries one.
+ */
+function provisionedWireModelId(params: {
+  model: CatalogueModel;
+  ref: ParsedModelRef;
+  agentCommand: string | undefined;
+}): string | undefined {
+  const { model, ref } = params;
+  if (stripProviderPrefix(ref.id) !== ref.id) {
+    return undefined;
+  }
+  const idForm = modelIdFormForAgentCommand(params.agentCommand);
+  if (idForm === undefined) {
+    return undefined;
+  }
+  return deriveWireModelId({ row: model, idForm, depthFusedIntoId: false }) ?? undefined;
+}
+
+/**
+ * ⚠️ A `[bracket]` ON A PROVISIONING HARNESS IS REFUSED — NEVER COMPOSED INTO THE
+ * WIRE ID AND NEVER TRANSLATED INTO AN EFFORT (brick 9ced8148, TE row R6-bracket).
+ * pi forwards the id to OpenRouter AS TYPED, so `deepseek/x[high]` (with or without
+ * the `openrouter/` prefix) dies on the first turn as `400 … is not a valid model
+ * ID`, after a session already exists. A harness that fuses depth into the id
+ * (codex) never reaches here, and claude's `[1m]` is a context hint on a native-row
+ * harness, also not here. Refuse for a junk bracket (`[zzq]`, `[]`) exactly as for
+ * `[high]`: nothing about the bracket is judged, because none of it can be sent.
+ */
+function assertNoBracketOnProvisioned(ref: ParsedModelRef, agentCommand: string | undefined): void {
+  if (ref.bracket === null) {
+    return;
+  }
+  throw new ModelSlugError(
+    `[acpx] --model "${ref.raw}" carries a [${ref.bracket}] suffix, and this harness sends the ` +
+      `model id to its provider exactly as typed, where a bracket is not part of any model id.\n` +
+      `  Drop it: --model ${ref.raw.slice(0, ref.raw.lastIndexOf("["))}\n` +
+      `  ${depthHintFor(agentCommand)}`,
+    "MODEL_BRACKET_NOT_SUPPORTED",
+  );
+}
+
+/**
+ * The thinking-depth hint, DERIVED from the descriptor's depth MECHANISM so it can
+ * never name a mechanism the harness does not have.
+ *
+ * ⚠️ `mode` (pi) NAMES `set-mode`, NEVER `--reasoning-effort` — and it is keyed on the
+ * MECHANISM, NOT on {@link isDepthRequestRoutable}, which is true for pi in code and
+ * was FALSE LIVE (TE row RC-HINT, brick 9ced8148): a pi create with `--reasoning-effort`
+ * records `effort` but never sends `session/set_mode`, because a record-only create
+ * never applies a mode-mechanism depth (brick a3e0ca0c). The measured working path is
+ * `acpx pi set-mode --session-id <id> <level>`. ⇒ ONCE a3e0ca0c LANDS,
+ * `--reasoning-effort` may be named again here; until then do not "simplify" this to
+ * the routable check.
+ *
+ * Other mechanisms keep their descriptor-derived branches. A harness the descriptor
+ * does not classify gets no hint rather than a guessed one.
+ */
+function depthHintFor(agentCommand: string | undefined): string {
+  const harness = harnessIdForAgentCommand(agentCommand);
+  if (harness === undefined) {
+    return "The thinking depth is not set through the model id.";
+  }
+  if (depthMechanismForAgentCommand(agentCommand) === "mode") {
+    return (
+      `To set the thinking depth, create the session without it, then run: ` +
+      `acpx ${harness} set-mode --session-id <id> <level>.`
+    );
+  }
+  return isDepthRequestRoutable(harness)
+    ? "To set the thinking depth use --reasoning-effort <level>."
+    : `To set the thinking depth: ${depthRequestUnroutableReason(harness)}.`;
+}
+
+/**
+ * The provisioning arm of {@link validateSessionModelFlags}: the bracket refusal
+ * runs even on a cold cache (it needs no catalogue — the bracket cannot be sent
+ * whatever the row), then the wire id is composed for a row validation admitted.
+ */
+function provisionedFlag(params: {
+  model: CatalogueModel | null;
+  ref: ParsedModelRef;
+  agentCommand: string | undefined;
+}): string | undefined {
+  assertNoBracketOnProvisioned(params.ref, params.agentCommand);
+  return params.model === null
+    ? undefined
+    : provisionedWireModelId({
+        model: params.model,
+        ref: params.ref,
+        agentCommand: params.agentCommand,
+      });
+}
+
+/**
  * Called on the `sessions new` path. Returns the id to actually spawn with —
  * resolved and, where the harness fuses depth into the id, composed. `undefined`
  * means "leave the flag exactly as the caller wrote it", which covers the raw
  * `--agent` escape hatch, a harness acpx does not enumerate, a cold cache, and —
  * since brick a5eddb8d — every harness acpx PROVISIONS the catalogue for.
  *
- * ⚠️ A PROVISIONING HARNESS IS VALIDATED AND NEVER SUBSTITUTED, AND THE TWO HALVES
- * ARE ONE DECISION. `composeEffectiveModelId` returns the catalogue row's `id`,
- * i.e. the BARE slug — so on pi, whose wire form is `openrouter/<id>`, a caller
- * who wrote the working prefixed form would have it rewritten into the form
- * MEASURED to die at apply with a 502. Refusing to substitute is what keeps the
- * flag byte-identical to what the caller wrote; naming a better form is
- * `availability.<agent>.modelId`'s job (brick c4da2ff2), and GUESSING one here is
- * the picker's `source + "/" + id` trap — right for pi, silently
- * wrong for codex.
+ * ⚠️ A PROVISIONING HARNESS IS VALIDATED, AND A FORM IT WOULD REFUSE IS NEVER
+ * HANDED TO IT AS TYPED (brick 9ced8148). Two halves of ONE decision:
+ *  - a caller who already wrote the harness's wire form (`openrouter/<id>` on
+ *    pi) gets the flag back BYTE-IDENTICAL — rewriting that into the bare
+ *    `composeEffectiveModelId` form is the measured 502-at-apply direction;
+ *  - a caller who wrote the BARE id (exactly what `acpx models list` printed
+ *    before this fix) or `openrouter:<id>` gets the wire id COMPOSED, because
+ *    pi advertises only `openrouter/<slug>` and `session/set_model` needs an exact
+ *    match — passed through as typed it dies as "Model floor not met".
+ * The composed form comes from {@link deriveWireModelId} with the id form read
+ * off the harness DESCRIPTOR (`model.idForm`) — never `source + "/" + id` on the
+ * agent name, which is the picker's trap (right for pi, silently wrong for codex).
+ * See {@link provisionedWireModelId}.
  *
  * ⚠️ `--reasoning-effort` is deliberately NOT judged for such a harness. The
  * OpenRouter row's `depth` ladder comes from the model's `supported_parameters`,
@@ -850,11 +967,14 @@ export async function validateSessionModelFlags(params: {
   // VALIDATE, THEN STOP. The refusals above have already run — this returns after
   // them, never instead of them, so a provisioning harness is fully gated and
   // merely never has its flag rewritten.
-  if (provisionsModelCatalogue) {
+  const ref = params.model?.trim() ? parseModelRef(params.model) : null;
+  if (ref === null) {
     return undefined;
   }
-  const ref = params.model?.trim() ? parseModelRef(params.model) : null;
-  if (resolved === null || ref === null) {
+  if (provisionsModelCatalogue) {
+    return provisionedFlag({ model: resolved, ref, agentCommand: params.agentCommand });
+  }
+  if (resolved === null) {
     return undefined;
   }
   return composeEffectiveModelId({
