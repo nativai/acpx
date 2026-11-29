@@ -155,6 +155,7 @@ export function makeBox(box: Box = {}): Fixture {
     "ACPX_PARENT_SESSION_URL",
     "ACPX_PARENT_SEAT_URL",
     "ACPX_ADMISSION_CLASS",
+    "NV_WORKBENCH_SEAT", // a box value must never decide a row (the person-terminal veto reads it)
     "ACPX_BRICK",
     "ACPX_BRICK_PATH",
     "ACPX_TASK_FOLDER",

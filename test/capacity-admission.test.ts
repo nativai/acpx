@@ -174,6 +174,7 @@ function makeBox(box: Box): Fixture {
     "ACPX_PARENT_SESSION_URL",
     "ACPX_PARENT_SEAT_URL",
     "ACPX_ADMISSION_CLASS",
+    "NV_WORKBENCH_SEAT", // a box value must never decide a row (the person-terminal veto reads it)
     "ACPX_BRICK",
     "ACPX_BRICK_PATH",
     "ACPX_TASK_FOLDER",
@@ -390,6 +391,17 @@ test("class: ACPX_ADMISSION_CLASS decides when set — interactive/delivery pass
   // An unknown value is no class at all: inference decides, and the agent is gated.
   const bogus = await newSession(f, asAgent(f, { ACPX_ADMISSION_CLASS: "human-please" }));
   assert.equal(bogus.code, 75, bogus.stderr);
+});
+
+test("class: an identity inside a PERSON's terminal (NV_WORKBENCH_SEAT=terminal) is not an agent — never refused; a workbench uuid there still is (brick 6b0bdd55)", async () => {
+  const f = makeBox({ requestMib: 2048 });
+  const terminal = await newSession(f, asAgent(f, { NV_WORKBENCH_SEAT: "terminal" }));
+  assert.equal(terminal.code, 0, terminal.stderr);
+  const workbench = await newSession(
+    f,
+    asAgent(f, { NV_WORKBENCH_SEAT: "44444444-4444-4444-8444-444444444444" }),
+  );
+  assert.equal(workbench.code, 75, workbench.stderr);
 });
 
 test("class: ACPX_ADMISSION_CLASS never reaches the transient adapter, the owner or its adapter", async () => {
