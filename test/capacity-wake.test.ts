@@ -159,6 +159,7 @@ function makeBox(box: Box): Fixture {
     "ACPX_PARENT_SESSION_URL",
     "ACPX_PARENT_SEAT_URL",
     "ACPX_ADMISSION_CLASS",
+    "NV_WORKBENCH_SEAT", // a box value must never decide a row (the person-terminal veto reads it)
     "ACPX_BRICK",
     "ACPX_BRICK_PATH",
     "ACPX_TASK_FOLDER",
@@ -655,6 +656,32 @@ test("NEGATIVE prompt: an older atrium's runner shape — no class, identity str
   const run = await promptCli(f, id, f.env);
   assert.equal(run.code, 0, run.stderr);
   assert.deepEqual(wakeLines(f), [], "nothing to log: no class, no agent");
+});
+
+test("NEGATIVE prompt: identity inside a PERSON's terminal (NV_WORKBENCH_SEAT=terminal) is not inferred as an agent — never gated, nothing logged; with a workbench uuid there the same identity IS (brick 6b0bdd55)", async () => {
+  const terminalBox = makeBox({ requestMib: 4000 });
+  const terminalId = await makeTarget(terminalBox);
+  setRequest(terminalBox, 2048);
+  const terminal = await promptCli(
+    terminalBox,
+    terminalId,
+    asAgent(terminalBox, { NV_WORKBENCH_SEAT: "terminal" }),
+  );
+  assert.equal(terminal.code, 0, terminal.stderr);
+  assert.deepEqual(wakeLines(terminalBox), [], "no class inferred: nothing to log");
+
+  const workbenchBox = makeBox({ requestMib: 4000 });
+  const workbenchId = await makeTarget(workbenchBox);
+  setRequest(workbenchBox, 2048);
+  const workbench = await promptCli(
+    workbenchBox,
+    workbenchId,
+    asAgent(workbenchBox, { NV_WORKBENCH_SEAT: "44444444-4444-4444-8444-444444444444" }),
+  );
+  assert.equal(workbench.code, 75, workbench.stderr);
+  const [line] = wakeLines(workbenchBox);
+  assert.equal(line.class, "spawn");
+  assert.equal(line.classSource, "inferred");
 });
 
 test("class: ACPX_ADMISSION_CLASS on a prompt — delivery, automation, spawn gated; interactive never (logged overBudget, lock untouched); garbage → inference", async () => {
