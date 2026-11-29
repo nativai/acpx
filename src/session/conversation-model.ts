@@ -759,6 +759,9 @@ export function cloneSessionAcpxState(
     // (`savePromptSuccess`), so a line missing here loses the fork floor on EVERY turn. Proven through a real
     // turn: `test/pi-fork-source-watermark.test.ts`.
     pi_transcript_bytes: state.pi_transcript_bytes,
+    // Brick 2def626e — stamped at turn END just before the clone the persisted write is based on, like the line
+    // above: missing here, every copy-all would fall back to the structural snap W6 §5b broke.
+    last_complete_turn_end: state.last_complete_turn_end,
     // Same allowlist that dropped depth_projection on every real turn. A learned
     // capability fact lost here would be re-learned only by failing again.
     model_set_unsupported_for: state.model_set_unsupported_for,

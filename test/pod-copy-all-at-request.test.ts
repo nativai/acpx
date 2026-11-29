@@ -303,6 +303,72 @@ test("2def626e: a full copy of a NEVER-RUN session is refused AT THE REQUEST; no
   assert.equal(fs.existsSync(recordPath(f, RECORD_ID)), false, "no record was created");
 });
 
+// ─── W6 §5b: a STEER in the running turn — the turn end must come from the stamp, not the entries ───────────
+
+type RawRecord = Record<string, unknown> & {
+  acpx?: Record<string, unknown>;
+  messages?: unknown[];
+  messages_log?: { v: 1; count: number; base_index: number; bytes: number };
+};
+
+/**
+ * The owner's write order under a steer (W6 §5b): `writeMemberRows` logs THROUGH the injected User row, so the
+ * running turn's prompt, its first (partial) Agent entry and the steer are LOGGED, and the turn streams on into
+ * a new INLINE Agent entry.
+ */
+function steerRunningTurn(f: Fixture, sourceId: string): void {
+  const dir = path.dirname(recordPath(f, sourceId));
+  const logFile = path.join(dir, `${sourceId}.messages.ndjson`);
+  const logged = [
+    { User: { id: NEXT_TURN_USER, content: [{ Text: "FACT-next" }] } },
+    { Agent: { content: [{ Text: "part one, before the steer" }], tool_results: {} } },
+    { User: { id: "2def626e-0000-4000-8000-0000000057ee", content: [{ Text: "a steer" }] } },
+  ];
+  const appended = logged.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+  fs.appendFileSync(logFile, appended);
+  const file = recordPath(f, sourceId);
+  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as RawRecord;
+  const log = raw.messages_log;
+  assert.ok(log, "control: the source has a messages log");
+  raw.messages_log = {
+    ...log,
+    count: log.count + logged.length,
+    bytes: log.bytes + Buffer.byteLength(appended),
+  };
+  raw.messages = [
+    { Agent: { content: [{ Text: "part two, after the steer" }], tool_results: {} } },
+  ];
+  fs.writeFileSync(file, JSON.stringify(raw));
+}
+
+test("2def626e: a COMPLETED turn stamps acpx.last_complete_turn_end on the persisted record (through the per-turn clone)", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  const source = await workingSource(f, 2); // two REAL turns through the real owner
+  const raw = JSON.parse(fs.readFileSync(recordPath(f, source), "utf8")) as RawRecord;
+  assert.equal(
+    raw.acpx?.last_complete_turn_end,
+    4,
+    "the stamp a full copy is cut at is missing or wrong",
+  );
+});
+
+test("2def626e (W6 §5b): a copy-all of a source whose running turn was STEERED ends at the last COMPLETE turn — not at the logged pre-steer partial", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  const source = await workingSource(f, 2);
+  steerRunningTurn(f, source);
+  await copy(f, source);
+  const created = readRecord(f, RECORD_ID) as CopyRecord;
+  assert.equal(
+    created.forked_at_message_index,
+    4,
+    "the steered running turn leaked into the copy (6 = the structural snap)",
+  );
+  assert.equal(created.acpx.sleeping?.fork?.cut?.log_index, 4);
+  assert.equal(sidecarText(f, RECORD_ID).includes(NEXT_TURN_USER), false);
+  await wake(f);
+  assert.equal(forkAtIndexOf(lastForkMeta(f)), 4, "the harness is cut where the record is");
+});
+
 // ─── Claude: both layers end at turn k, never after the running turn's synthetic close ─────────────
 //
 // Measured on staging (W4, 10 of 10): a Claude copy-all of a working source carried the UNFINISHED turn in
@@ -316,7 +382,7 @@ test("2def626e: a full copy of a NEVER-RUN session is refused AT THE REQUEST; no
 const CLAUDE_SOURCE = "2def626e-0000-4000-8000-0000000c1a0d";
 const CLAUDE_ACP = "c1a0de00-0000-4000-8000-000000000001";
 
-type ClaudeShape = { calls: number; runningEntries: 1 | 2 };
+type ClaudeShape = { calls: number; runningEntries: 1 | 2; steered?: true };
 
 const toolUse = (id: string) => ({
   ToolUse: { id, name: "Bash", raw_input: "{}", input: {}, is_input_complete: true },
@@ -378,9 +444,21 @@ function writeWorkingClaudeSource(f: Fixture, agentCommand: string, shape: Claud
     claudeUser(2),
     claudeAgent("c-3", turn2Tools, "OK 3"),
   ];
+  const running = Array.from({ length: shape.calls }, (_, i) => `tool-4-${i}`);
+  // A steered running turn (W6 §5b, Claude declares midTurnSteering): its prompt, the pre-steer partial and the
+  // steer are LOGGED; the stamp says where the last COMPLETE turn ended (4), as a completed turn writes it.
+  const steerRows = shape.steered
+    ? [
+        claudeUser(4),
+        claudeAgent("c-4-tu-0", running.slice(0, 1)),
+        {
+          User: { id: "u-steer", content: [{ Text: "a steer" }], claude_uuid: "c-steer" },
+        },
+      ]
+    : [];
+  logged.push(...(steerRows as never[]));
   const payload = logged.map((entry) => `${JSON.stringify(entry)}\n`).join("");
   fs.writeFileSync(path.join(dir, `${CLAUDE_SOURCE}.messages.ndjson`), payload);
-  const running = Array.from({ length: shape.calls }, (_, i) => `tool-4-${i}`);
   const half = Math.ceil(running.length / 2);
   const runningAgents =
     shape.runningEntries === 1
@@ -395,10 +473,23 @@ function writeWorkingClaudeSource(f: Fixture, agentCommand: string, shape: Claud
       acpSessionId: CLAUDE_ACP,
       agentCommand,
       cwd,
-      messages: [claudeUser(4), ...runningAgents] as never,
+      messages: (shape.steered
+        ? [claudeAgent("c-5", running.slice(1))]
+        : [claudeUser(4), ...runningAgents]) as never,
     }),
   );
-  serialized.messages_log = { v: 1, count: 4, base_index: 0, bytes: Buffer.byteLength(payload) };
+  serialized.messages_log = {
+    v: 1,
+    count: logged.length,
+    base_index: 0,
+    bytes: Buffer.byteLength(payload),
+  };
+  if (shape.steered) {
+    serialized.acpx = {
+      ...(serialized.acpx as Record<string, unknown> | undefined),
+      last_complete_turn_end: 4,
+    };
+  }
   fs.writeFileSync(path.join(dir, `${CLAUDE_SOURCE}.json`), JSON.stringify(serialized));
   const transcript = transcriptJsonlPath(path.join(f.root, ".claude"), cwd, CLAUDE_ACP);
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
@@ -425,8 +516,9 @@ for (const shape of [
   { calls: 1, runningEntries: 1 },
   { calls: 12, runningEntries: 1 },
   { calls: 12, runningEntries: 2 },
+  { calls: 12, runningEntries: 1, steered: true },
 ] as const satisfies readonly ClaudeShape[]) {
-  test(`2def626e (Claude, ${shape.calls} tool call(s) per turn, running turn in ${shape.runningEntries} entr${shape.runningEntries === 1 ? "y" : "ies"}): a copy-all of a WORKING Claude source pins its cut at turn k — the anchor is the last complete reply's uuid, never a tool call, the running turn or the synthetic close`, async () => {
+  test(`2def626e (Claude, ${shape.calls} tool call(s) per turn, running turn in ${shape.runningEntries} entr${shape.runningEntries === 1 ? "y" : "ies"}${"steered" in shape ? ", STEERED" : ""}): a copy-all of a WORKING Claude source pins its cut at turn k — the anchor is the last complete reply's uuid, never a tool call, the running turn or the synthetic close`, async () => {
     const f = makeBox({ requestMib: 4000 });
     const claude = `${f.agent} --claude-agent-acp`;
     writeWorkingClaudeSource(f, claude, shape);
@@ -464,7 +556,7 @@ for (const shape of [
       "Claude's layer is cut at the last COMPLETE reply",
     );
     const text = sidecarText(f, RECORD_ID);
-    for (const running of ["c-4", "c-5", "c-4-tu-", "c-synthetic"]) {
+    for (const running of ["c-4", "c-5", "c-4-tu-", "c-steer", "c-synthetic"]) {
       assert.equal(
         text.includes(`"${running}`),
         false,

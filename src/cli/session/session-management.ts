@@ -1893,18 +1893,36 @@ async function endedAtLastCompleteTurn(
   context: ForkSourceContext,
 ): Promise<ForkSourceContext> {
   const full = await readFullSourceHistory(context.sourceRecord);
-  const inlineCount =
-    context.sourceRecord.messages.length - getLoggedMessageCount(context.sourceRecord);
-  const end = lastCompleteTurnEnd(full.messages, inlineCount);
+  const total = full.baseIndex + full.messages.length;
+  const cut = completeTurnCut(context.sourceRecord, full, total);
   const resolved = await resolveForkSourceContext({
     ...options,
     forkAtMessageIndex: undefined,
-    forkAtLogIndex: full.baseIndex + end,
+    forkAtLogIndex: cut,
     forkExpectEntry: undefined,
   });
-  return end === full.messages.length
+  return cut === total
     ? resolved
     : { ...resolved, requestedForkAtMessageIndex: context.forkAtMessageIndex };
+}
+
+/**
+ * The absolute cut of a full copy. ⚠️ THE STAMPED TURN END WINS (`acpx.last_complete_turn_end`, written where a
+ * turn completes): the entries alone cannot say where a running turn with a steer began (W6 §5b — the steer
+ * logs the running turn's first Agent entry, which the structural snap took for a turn end). The structural
+ * snap is only for a record from before the stamp existed, or a stamp outside the history read now.
+ */
+function completeTurnCut(
+  source: SessionRecord,
+  full: { baseIndex: number; messages: SessionMessage[] },
+  total: number,
+): number {
+  const stamped = source.acpx?.last_complete_turn_end;
+  if (stamped !== undefined && stamped >= full.baseIndex && stamped <= total) {
+    return stamped;
+  }
+  const inlineCount = source.messages.length - getLoggedMessageCount(source);
+  return full.baseIndex + lastCompleteTurnEnd(full.messages, inlineCount);
 }
 
 /**
