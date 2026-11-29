@@ -16,6 +16,7 @@ export const POD_STARTING_PHASES = [
   "pulling",
   "starting",
   "turnover",
+  "unfit",
 ] as const;
 export type PodStartingPhase = (typeof POD_STARTING_PHASES)[number];
 
@@ -46,9 +47,22 @@ const HOLD_TAILS: Record<PromiseReason, string> = {
   admission_busy: "the message stays queued and is delivered when they answer.",
 };
 
-function tailOf(reason: PromiseReason, promise: Promise_, retryAfterS: number): string {
+/**
+ * The hold tail of `pod_starting phase=unfit` (M-1): the pod fits no machine now and will not become ready unless the
+ * cluster or the request changes, so "delivered when the pod is ready" would be predictably false. Atrium does hold
+ * the item (`queued: true`) and retries it for a while, then fails it visibly. Names nothing internal.
+ */
+const UNFIT_HOLD_TAIL =
+  "the message stays queued and is retried for a while; it fails visibly if no machine can take the pod.";
+
+function tailOf(
+  reason: PromiseReason,
+  promise: Promise_,
+  retryAfterS: number,
+  phase?: string,
+): string {
   if (promise === "hold") {
-    return HOLD_TAILS[reason];
+    return reason === "pod_starting" && phase === "unfit" ? UNFIT_HOLD_TAIL : HOLD_TAILS[reason];
   }
   return promise === "prompt"
     ? `the message was NOT queued and NOT sent. Run the same command again in about ${retryAfterS} s; ` +
@@ -56,8 +70,18 @@ function tailOf(reason: PromiseReason, promise: Promise_, retryAfterS: number): 
     : `repeat the command after about ${retryAfterS} s.`;
 }
 
-/** C7.2: 3 for scheduling, starting, turnover; 15 for pulling (a pull took 43 s); 60 for scaling-up. */
+/**
+ * `unfit` (f8078700 C5): the broker answered `too_big` — the pod fits no machine the cluster has now. Held like any
+ * start, so atrium's one hold deadline covers it and records the failure where the sender looks; it is NOT final
+ * here, because a bigger machine (or a changed request) can heal it. Long, because a wait of seconds does not.
+ */
+const UNFIT_RETRY_AFTER_S = 300;
+
+/** C7.2: 3 for scheduling, starting, turnover; 15 for pulling (a pull took 43 s); 60 for scaling-up; 300 for unfit. */
 export function podStartingRetryAfterS(phase: PodStartingPhase): number {
+  if (phase === "unfit") {
+    return UNFIT_RETRY_AFTER_S;
+  }
   if (phase === "pulling") {
     return 15;
   }
@@ -70,6 +94,7 @@ const PHASE_SENTENCE: Record<PodStartingPhase, string> = {
   pulling: "is pulling its image",
   starting: "is starting",
   turnover: "is being replaced by a newer one",
+  unfit: "is too big for any machine the cluster has now",
 };
 
 export function podStartingRefusal(input: {
@@ -211,17 +236,18 @@ function withPromise(error: CapacityRefusedError, promise: Promise_): CapacityRe
     return error;
   }
   const sentence = error.message.slice(error.stderrLine.length + 1);
+  const phase = detail.pod?.phase;
   const current = PROMISES.find((candidate) =>
-    sentence.endsWith(tailOf(reason, candidate, detail.retryAfterS)),
+    sentence.endsWith(tailOf(reason, candidate, detail.retryAfterS, phase)),
   );
   if (current === undefined) {
     return error;
   }
   const lead = sentence.slice(
     0,
-    sentence.length - tailOf(reason, current, detail.retryAfterS).length,
+    sentence.length - tailOf(reason, current, detail.retryAfterS, phase).length,
   );
-  const rewritten = lead + tailOf(reason, promise, detail.retryAfterS);
+  const rewritten = lead + tailOf(reason, promise, detail.retryAfterS, phase);
   return new CapacityRefusedError({
     tokenLine: error.stderrLine,
     sentence: rewritten,
