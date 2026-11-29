@@ -23,8 +23,10 @@
 
 import {
   depthMechanismForAgentCommand,
+  depthRequestUnroutableReason,
   harnessIdForAgentCommand,
   harnessProvisionsModelCatalogue,
+  isDepthRequestRoutable,
   modelIdFormForAgentCommand,
   modelSelectionAuthorityForAgentCommand,
   usesAdvertisedComposedModelCatalogue,
@@ -843,7 +845,7 @@ function provisionedWireModelId(params: {
  * harness, also not here. Refuse for a junk bracket (`[zzq]`, `[]`) exactly as for
  * `[high]`: nothing about the bracket is judged, because none of it can be sent.
  */
-function assertNoBracketOnProvisioned(ref: ParsedModelRef): void {
+function assertNoBracketOnProvisioned(ref: ParsedModelRef, agentCommand: string | undefined): void {
   if (ref.bracket === null) {
     return;
   }
@@ -851,9 +853,26 @@ function assertNoBracketOnProvisioned(ref: ParsedModelRef): void {
     `[acpx] --model "${ref.raw}" carries a [${ref.bracket}] suffix, and this harness sends the ` +
       `model id to its provider exactly as typed, where a bracket is not part of any model id.\n` +
       `  Drop it: --model ${ref.raw.slice(0, ref.raw.lastIndexOf("["))}\n` +
-      `  To set the thinking depth use --reasoning-effort <level>.`,
+      `  ${depthHintFor(agentCommand)}`,
     "MODEL_BRACKET_NOT_SUPPORTED",
   );
+}
+
+/**
+ * The thinking-depth hint, DERIVED from the descriptor so it can never name a
+ * mechanism the harness does not have: `--reasoning-effort` only where acpx routes
+ * it ({@link isDepthRequestRoutable}), otherwise the descriptor's own reason
+ * ({@link depthRequestUnroutableReason} — on pi, `acpx pi set-mode <level>`).
+ * A harness the descriptor does not classify gets no hint rather than a guessed one.
+ */
+function depthHintFor(agentCommand: string | undefined): string {
+  const harness = harnessIdForAgentCommand(agentCommand);
+  if (harness === undefined) {
+    return "The thinking depth is not set through the model id.";
+  }
+  return isDepthRequestRoutable(harness)
+    ? "To set the thinking depth use --reasoning-effort <level>."
+    : `To set the thinking depth: ${depthRequestUnroutableReason(harness)}.`;
 }
 
 /**
@@ -866,7 +885,7 @@ function provisionedFlag(params: {
   ref: ParsedModelRef;
   agentCommand: string | undefined;
 }): string | undefined {
-  assertNoBracketOnProvisioned(params.ref);
+  assertNoBracketOnProvisioned(params.ref, params.agentCommand);
   return params.model === null
     ? undefined
     : provisionedWireModelId({

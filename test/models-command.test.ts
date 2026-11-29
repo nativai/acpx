@@ -4,7 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { listHarnessCapabilities } from "../src/acp/harness-capabilities.js";
+import {
+  depthRequestUnroutableReason,
+  isDepthRequestRoutable,
+  listHarnessCapabilities,
+} from "../src/acp/harness-capabilities.js";
 import { buildCatalogue } from "../src/models/catalogue.js";
 import { harnessNativeModels, type NativeModel } from "../src/models/harness-models.js";
 import {
@@ -799,7 +803,6 @@ test("NEGATIVE (brick 9ced8148, TE row R6-bracket): a `[bracket]` on pi is REFUS
               assert.ok(error instanceof ModelSlugError, String(error));
               assert.equal(error.detailCode, "MODEL_BRACKET_NOT_SUPPORTED", typed);
               assert.ok(error.message.includes(`"${typed}"`), error.message);
-              assert.match(error.message, /--reasoning-effort/);
               return true;
             },
             `${agentCommand} / ${typed}`,
@@ -815,6 +818,38 @@ test("NEGATIVE (brick 9ced8148, TE row R6-bracket): a `[bracket]` on pi is REFUS
           model: typed,
           reasoningEffort: undefined,
         });
+      }
+    }
+  });
+});
+
+test("the bracket refusal's depth hint AGREES with the descriptor for pi — derived, not hand-copied", async () => {
+  // The hint must name a mechanism pi HAS. The expectation is computed from
+  // `isDepthRequestRoutable` / `depthRequestUnroutableReason`, so if the descriptor
+  // changes (pi gains a routable depth arm), this row follows it and the message
+  // cannot go stale by itself.
+  const routable = isDepthRequestRoutable("pi");
+  await withSeededCache(async () => {
+    for (const agentCommand of PI_COMMANDS) {
+      const error = await validateSessionModelFlags({
+        agentName: "pi",
+        agentCommand,
+        hasRawAgentOverride: false,
+        model: `${ENTITLED_SEEDED_SLUG}[high]`,
+        reasoningEffort: undefined,
+      }).then(
+        () => null,
+        (caughtError: unknown) => caughtError,
+      );
+      assert.ok(error instanceof ModelSlugError, `${agentCommand}: expected a refusal`);
+      if (routable) {
+        assert.match(error.message, /--reasoning-effort/);
+      } else {
+        const reason = depthRequestUnroutableReason("pi");
+        assert.ok(reason !== null && reason.length > 0, "an unroutable pi states its reason");
+        assert.ok(error.message.includes(reason), error.message);
+        // …and the mechanism that does NOT work is not offered as the way.
+        assert.ok(!error.message.includes("--reasoning-effort"), error.message);
       }
     }
   });
