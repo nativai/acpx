@@ -750,7 +750,7 @@ test("round 2 / F-F: a utility pod's refusals say neither session nor message; a
   assert.doesNotMatch(cap.capacityRefusal.message ?? "", /session|message|queued/i);
   assert.match(cap.capacityRefusal.message ?? "", /utility pod/);
   assert.equal(cap.capacityRefusal.tokenLine, cap.stderrLine);
-  const busy = admissionBusyRefusal({ utility: true });
+  const busy = admissionBusyRefusal({ utility: true, leg: "lookup_unknown" });
   assert.doesNotMatch(busy.capacityRefusal.message ?? "", /session|message|queued/i);
   assert.match(busy.capacityRefusal.message ?? "", /utility pod/);
   assert.equal(busy.capacityRefusal.tokenLine, busy.stderrLine);
@@ -763,8 +763,14 @@ test("round 2 / F-F: a utility pod's refusals say neither session nor message; a
   assert.match(sessionCap.capacityRefusal.message ?? "", /no agent pod can be started/);
   assert.doesNotMatch(sessionCap.capacityRefusal.message ?? "", /message|queued/i);
   assert.equal(sessionCap.capacityRefusal.queued, false);
-  assert.match(admissionBusyRefusal().capacityRefusal.message ?? "", /session's agent pod/);
-  assert.doesNotMatch(admissionBusyRefusal().capacityRefusal.message ?? "", /message|queued/i);
+  assert.match(
+    admissionBusyRefusal({ leg: "lookup_unknown" }).capacityRefusal.message ?? "",
+    /session's agent pod/,
+  );
+  assert.doesNotMatch(
+    admissionBusyRefusal({ leg: "lookup_unknown" }).capacityRefusal.message ?? "",
+    /message|queued/i,
+  );
   assert.match(
     podStartingRefusal({ phase: "starting", wake: "r1" }).capacityRefusal.message ?? "",
     /session's agent pod/,

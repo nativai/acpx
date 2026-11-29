@@ -6,7 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import { normalizeOutputError } from "../src/acp/error-normalization.js";
 import { buildJsonRpcErrorResponse } from "../src/acp/jsonrpc-error.js";
+import { capacityRefusal } from "../src/capacity/admission.js";
 import { CapacityRefusedError } from "../src/errors.js";
+import { routedCallsLogFile } from "../src/pod/admission-busy-log.js";
 import { ensureAgentPod, type BrokerAgentRequest } from "../src/pod/broker-client.js";
 import {
   ADMISSION_BUSY_LEGS,
@@ -81,6 +83,24 @@ async function refusalOf(call: RoutedCallOptions): Promise<CapacityRefusedError>
 
 function wireDetail(refusal: CapacityRefusedError): unknown {
   return (refusal.capacityRefusal as Record<string, unknown>).detail;
+}
+
+/** A routed call whose box log is a file of its own: the `payloadDir` seam moves `routed-calls.log` beside it. */
+function logTo(name: string): Partial<RoutedCallOptions> {
+  return { payloadDir: path.join(TMP, name.replace(/\.log$/u, ""), "routed") };
+}
+function logFile(name: string): string {
+  return path.join(TMP, name.replace(/\.log$/u, ""), "routed-calls.log");
+}
+function logLines(name: string): Array<Record<string, unknown>> {
+  const file = logFile(name);
+  return fs.existsSync(file)
+    ? fs
+        .readFileSync(file, "utf8")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+    : [];
 }
 
 function assertLeg(refusal: CapacityRefusedError, leg: AdmissionBusyLeg): void {
@@ -228,24 +248,47 @@ test("ensureAgentPod itself types the leg of every `unavailable` — no caller m
 
 // ───────────────────────── the token line, and everything that is not `detail`, is unchanged ─────────────────────────
 
-test("the token line of a leg-bearing refusal is byte-identical to one without a leg; only `detail` is added", () => {
-  const bare = admissionBusyRefusal();
-  assert.equal(bare.stderrLine, TOKEN_LINE, "the literal bytes atrium parses (A-79)");
-  const { detail: _no, ...withoutDetail } = bare.capacityRefusal as Record<string, unknown>;
-  assert.equal(_no, undefined, "a refusal built without a leg carries no `detail`");
+test("the token line of a leg-bearing refusal is byte-identical to the pre-F4 builder's; only `detail` is added", () => {
+  // The reference is the shared builder the pod-plane one wraps: its line is the bytes atrium parses (A-79).
+  const reference = capacityRefusal("admission_busy", undefined, 0);
+  assert.equal(reference.stderrLine, TOKEN_LINE, "the literal bytes");
   for (const leg of ADMISSION_BUSY_LEGS) {
     const named = admissionBusyRefusal({ leg });
-    assert.equal(named.stderrLine, bare.stderrLine, leg);
-    assert.equal(named.message, bare.message, `${leg}: both printed lines`);
+    assert.equal(named.stderrLine, reference.stderrLine, leg);
+    assert.equal(named.message.split("\n")[0], reference.stderrLine, `${leg}: first printed line`);
     const { detail, ...rest } = named.capacityRefusal as Record<string, unknown>;
     assert.equal(detail, leg);
-    assert.deepEqual(rest, withoutDetail, `${leg}: no other field moved`);
+    assert.deepEqual(
+      Object.keys(rest).toSorted(),
+      [...Object.keys(reference.capacityRefusal), "message", "queued", "tokenLine"].toSorted(),
+      `${leg}: no key but \`detail\` was added`,
+    );
   }
   // queued_ahead (the wake gate's) still lands on the token line, after the same fields as before.
   assert.equal(
     admissionBusyRefusal({ queuedAhead: 3, leg: "agents_read_failed" }).stderrLine,
     "acpx: REFUSED reason=admission_busy nothing_started=true protocol=1 retry_after_s=5 queued_ahead=3",
   );
+});
+
+test("`detail` is only on admission_busy: a routed pod_starting refusal carries none", async () => {
+  // A broker whose stream hangs at `scheduling` past the wake bound: pod_starting phase=scheduling (not admission_busy).
+  const broker = await startFakeBroker({ default: { steps: ["scheduling"], hang: true } });
+  try {
+    const refusal = await refusalOf(
+      options({ broker: { origin: broker.url, wakeBoundMs: 300 }, ...logTo("pod-starting.log") }),
+    );
+    assert.equal(refusal.capacityRefusal.reason, "pod_starting");
+    assert.equal("detail" in refusal.capacityRefusal, false);
+    assert.equal(admissionBusyLegOf(refusal), undefined);
+    assert.equal(
+      logLines("pod-starting.log").length,
+      0,
+      "and no admission_busy line is logged for it",
+    );
+  } finally {
+    await broker.close();
+  }
 });
 
 test("the hold/prompt rewrites keep `detail`: refusalForCaller and withHoldPromise change only the sentence", () => {
@@ -398,7 +441,7 @@ function callsWithoutLeg(source: string): { calls: number; without: number } {
       }
     }
     calls += 1;
-    if (!/\bleg\s*:/u.test(source.slice(at, end + 1))) {
+    if (!/\bleg\s*[:,}]/u.test(source.slice(at, end + 1))) {
       without += 1;
     }
   }
@@ -412,16 +455,20 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-test("every `admissionBusyRefusal(` call in src/ passes a leg; the scan finds a fresh unnamed one (negative case)", () => {
+test("every `admissionBusyRefusal(` call in src/ passes a leg and sits at a site that logs it; the scan finds a fresh unnamed one (negative case)", () => {
   // `test/` runs from dist-test/test; the sources sit at ../../src (the repo's other source-scanning rows do the same).
   const root = new URL("../../src/", import.meta.url);
-  const total = { calls: 0, without: 0 };
+  const perFile: Record<string, number> = {};
   for (const file of sourceFiles(root.pathname)) {
     const found = callsWithoutLeg(fs.readFileSync(file, "utf8"));
-    total.calls += found.calls;
     assert.equal(found.without, 0, `${file} calls admissionBusyRefusal without a leg`);
+    if (found.calls > 0) {
+      perFile[path.relative(root.pathname, file)] = found.calls;
+    }
   }
-  assert.ok(total.calls >= 6, `the scan found only ${total.calls} calls: it is not looking`);
+  // The inventory: routed-call.ts has ONE (inside `busyRefusal`, which also writes the log line) and the wake gate ONE
+  // (which logs beside it). A new direct call changes this and must go through a logging site, or be argued here.
+  assert.deepEqual(perFile, { "capacity/admission.ts": 1, "pod/routed-call.ts": 1 });
   // The negative cases, never registered anywhere: the scan must flag them.
   assert.deepEqual(callsWithoutLeg("throw admissionBusyRefusal();"), { calls: 1, without: 1 });
   assert.deepEqual(callsWithoutLeg("throw admissionBusyRefusal({ utility: true });"), {
@@ -432,4 +479,214 @@ test("every `admissionBusyRefusal(` call in src/ passes a leg; the scan finds a 
     callsWithoutLeg("throw admissionBusyRefusal({ utility: f(), leg: answer.leg });"),
     { calls: 1, without: 0 },
   );
+  // The shorthand `{ leg }` names one too; a field that merely STARTS with it (`legacy`) does not.
+  assert.deepEqual(callsWithoutLeg("admissionBusyRefusal({ queuedAhead: 1, leg });"), {
+    calls: 1,
+    without: 0,
+  });
+  assert.deepEqual(callsWithoutLeg("admissionBusyRefusal({ legacy: 1 });"), {
+    calls: 1,
+    without: 1,
+  });
+});
+
+// ───────────────────────── the box's log: the leg is recoverable AFTER the call (atrium prints no JSON) ─────────────────────────
+
+test("every routed leg leaves EXACTLY ONE line in routed-calls.log naming it — the dispatched calls' own file", async () => {
+  const silent = await rawHttp(() => undefined);
+  const brokenStream = await rawHttp((_request, response) => {
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.write("scheduling\n");
+    setTimeout(() => response.socket?.destroy(), 50);
+  });
+  const fivexx = await startFakeBroker({ default: { respond: { status: 503, body: "x" } } });
+  const cut = await startFakeBroker({ default: { steps: ["scheduling"], truncate: true } });
+  const noFigures = await rawHttp((request, response) => {
+    if (request.method === "GET") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ live: "x" }));
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.write("pool-at-maximum\n");
+  });
+  const cases: Array<[AdmissionBusyLeg, Partial<RoutedCallOptions>]> = [
+    ["lookup_unknown", { lookup: UNKNOWN }],
+    ["no_origin", { broker: { originSources: {} } }],
+    ["broker_no_headers", { broker: { origin: silent.url, wakeBoundMs: 200 } }],
+    ["broker_connection_failed", { broker: { origin: await refusedUrl() } }],
+    ["broker_5xx", { broker: { origin: fivexx.url } }],
+    ["broker_stream_broke", { broker: { origin: brokenStream.url } }],
+    ["broker_no_result", { broker: { origin: cut.url } }],
+    ["agents_read_failed", { broker: { origin: noFigures.url, wakeBoundMs: 1000 } }],
+  ];
+  try {
+    for (const [leg, over] of cases) {
+      const log = `log-${leg}.log`;
+      const refusal = await refusalOf(options({ ...over, ...logTo(log) }));
+      assert.equal(admissionBusyLegOf(refusal), leg);
+      const lines = logLines(log);
+      assert.equal(lines.length, 1, `${leg}: exactly one line, got ${lines.length}`);
+      assert.deepEqual(
+        { ...lines[0], at: undefined },
+        {
+          at: undefined,
+          outcome: "refused",
+          reason: "admission_busy",
+          detail: leg,
+          verb: "prompt",
+          key: KEY,
+          session_id: SESSION,
+        },
+        leg,
+      );
+      assert.match(String(lines[0]?.at), /^\d{4}-\d\d-\d\dT/u);
+    }
+  } finally {
+    silent.close();
+    brokenStream.close();
+    await fivexx.close();
+    await cut.close();
+    noFigures.close();
+  }
+});
+
+test("owner-if-pod and a utility one-shot log their leg too (the sites the read did not list)", async () => {
+  await refusalOf(options({ class: "owner-if-pod", lookup: UNKNOWN, ...logTo("log-if-pod.log") }));
+  assert.deepEqual(
+    logLines("log-if-pod.log").map((line) => line.detail),
+    ["lookup_unknown"],
+  );
+  await refusalOf(
+    options({
+      class: "one-shot",
+      key: "util-pool",
+      target: { sessionId: "", seat: "", harness: "utility" },
+      deadlineMs: 5_000,
+      lookup: UNKNOWN,
+      ...logTo("log-utility.log"),
+    }),
+  );
+  const [line] = logLines("log-utility.log");
+  assert.equal(line?.detail, "lookup_unknown");
+  assert.equal(line?.key, "util-pool");
+  assert.equal("session_id" in (line ?? {}), false, "a utility pod has no session");
+});
+
+test("NEGATIVE: an unwritable log leaves the refusal, its token line and its sentence exactly as they are", async () => {
+  // The log's directory cannot be made: its parent is a regular file (fails the same for root).
+  const blocker = path.join(TMP, "a-file");
+  fs.writeFileSync(blocker, "x");
+  const unwritable = options({ lookup: UNKNOWN, payloadDir: path.join(blocker, "sub", "routed") });
+  const withLog = await refusalOf(options({ lookup: UNKNOWN, ...logTo("log-same.log") }));
+  const withoutLog = await refusalOf(unwritable);
+  assert.equal(withoutLog.stderrLine, TOKEN_LINE);
+  assert.equal(withoutLog.message, withLog.message, "both printed lines");
+  assert.deepEqual(withoutLog.capacityRefusal, withLog.capacityRefusal);
+  assert.equal(admissionBusyLegOf(withoutLog), "lookup_unknown");
+  assert.equal(fs.statSync(blocker).isFile(), true, "nothing was made over the blocker");
+});
+
+test("under node --test no row writes the real home: without the seam variable nothing is logged", () => {
+  assert.equal(routedCallsLogFile({ NODE_TEST_CONTEXT: "child" }), undefined);
+  assert.equal(
+    routedCallsLogFile({ NODE_TEST_CONTEXT: "child", ACPX_ROUTED_CALLS_LOG: "/x/y" }),
+    "/x/y",
+  );
+  assert.equal(routedCallsLogFile({}), "/home/node/.acpx/routed-calls.log");
+});
+
+test("admit-wake logs its leg once, beside the unchanged refusal", async () => {
+  const f = makeBox({});
+  writeRecord(f, "wake-log-1");
+  const log = path.join(f.root, "routed-calls.log");
+  const run = await runCli(
+    [
+      "--format",
+      "json",
+      "capacity",
+      "admit-wake",
+      "--session-id",
+      "wake-log-1",
+      "--class",
+      "delivery",
+    ],
+    { ...podEnv(f, await refusedUrl()), ACPX_ROUTED_CALLS_LOG: log },
+    f.root,
+  );
+  assert.equal(run.code, 75, run.stderr);
+  assert.match(run.stderr, new RegExp(`^${TOKEN_LINE}$`, "mu"));
+  const lines = fs
+    .readFileSync(log, "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]?.detail, "agents_read_failed");
+  assert.equal(lines[0]?.verb, "capacity admit-wake");
+  assert.equal(lines[0]?.session_id, "wake-log-1");
+  assert.equal(lines[0]?.reason, "admission_busy");
+});
+
+// ───────────────────────── `capacity --need` — the probe atrium's drainer reads ─────────────────────────
+
+async function capacityNeed(f: Fixture, url: string, extra: string[], format: string[]) {
+  return await runCli(
+    [...format, "capacity", ...extra],
+    { ...podEnv(f, url), ACPX_ROUTED_CALLS_LOG: path.join(f.root, "routed-calls.log") },
+    f.root,
+  );
+}
+
+test("capacity --need with a broker that does not answer: JSON `detail` names the leg, ONE log line, text and exit unchanged", async () => {
+  const f = makeBox({});
+  const url = await refusedUrl();
+  const json = await capacityNeed(f, url, ["--need", "1"], ["--format", "json"]);
+  assert.equal(json.code, 75, json.stderr);
+  const body = JSON.parse(json.stdout.trim().split("\n").at(-1) ?? "{}") as Record<string, unknown>;
+  assert.equal(body.detail, "agents_read_failed");
+  assert.match(
+    String((body.need as { reason?: string } | undefined)?.reason ?? body.needMetReason),
+    /^admission_busy: /u,
+  );
+  assert.equal(
+    (body.pod as { detail?: string }).detail,
+    "no answer",
+    "pod.detail keeps its free text",
+  );
+  const lines = fs
+    .readFileSync(path.join(f.root, "routed-calls.log"), "utf8")
+    .split("\n")
+    .filter((line) => line !== "");
+  assert.equal(lines.length, 1);
+  assert.deepEqual(
+    { ...(JSON.parse(lines[0] ?? "{}") as Record<string, unknown>), at: undefined },
+    {
+      at: undefined,
+      outcome: "refused",
+      reason: "admission_busy",
+      detail: "agents_read_failed",
+      verb: "capacity --need",
+    },
+  );
+  // The text form: a line of text with no `detail` anywhere on it, identical to what it printed before this brick.
+  const text = await capacityNeed(f, url, ["--need", "1"], []);
+  assert.equal(text.code, 75, text.stderr);
+  assert.doesNotMatch(text.stdout + text.stderr, /agents_read_failed|detail/u);
+  assert.match(
+    text.stdout,
+    /pod plane: ⚠ the broker did not answer \(no answer\); the room for a pod cannot be read/u,
+  );
+});
+
+test("capacity (no --need): the JSON names the leg but nothing is logged — it is an answer, not a refusal", async () => {
+  const f = makeBox({});
+  const plain = await capacityNeed(f, await refusedUrl(), [], ["--format", "json"]);
+  assert.equal(plain.code, 0, plain.stderr);
+  const body = JSON.parse(plain.stdout.trim().split("\n").at(-1) ?? "{}") as Record<
+    string,
+    unknown
+  >;
+  assert.equal(body.detail, "agents_read_failed");
+  assert.equal(fs.existsSync(path.join(f.root, "routed-calls.log")), false);
 });

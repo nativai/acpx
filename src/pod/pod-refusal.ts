@@ -232,13 +232,16 @@ export function agentsReadLeg(detail: string): AdmissionBusyLeg {
  * table), with a sentence that says so: the shared builder's sentence blames the admission lock and
  * says "nothing queued", neither of which is true in the pod plane (TE L-2).
  *
- * ⚠️ EVERY CALL SITE PASSES `leg` (the failed leg, {@link AdmissionBusyLeg}): a refusal that names none is what made the
- * 14 admission_busy of the 2026-11-29 staging burst unattributable. `test/pod-admission-busy-leg.test.ts` scans `src/`
- * for a call without one. `leg` lands in the JSON `detail` only — never on the token line.
+ * ⚠️ `leg` (the failed leg, {@link AdmissionBusyLeg}) is REQUIRED by the type: a refusal that names none is what made the
+ * 14 admission_busy of the 2026-11-29 staging burst unattributable. `test/pod-admission-busy-leg.test.ts` also scans
+ * `src/` for a call without one. `leg` lands in the JSON `detail` only — never on the token line. A call site that can
+ * must ALSO leave the leg in the box's log (`admission-busy-log.ts`): the JSON is not printed on atrium's path.
  */
-export function admissionBusyRefusal(
-  options: { utility?: boolean; queuedAhead?: number; leg?: AdmissionBusyLeg } = {},
-): CapacityRefusedError {
+export function admissionBusyRefusal(options: {
+  utility?: boolean;
+  queuedAhead?: number;
+  leg: AdmissionBusyLeg;
+}): CapacityRefusedError {
   // `queued_ahead=` is the real count of items waiting, as on the box (A9 TE K3): the JSON said it already.
   const base = capacityRefusal("admission_busy", undefined, options.queuedAhead ?? 0);
   // A utility pod belongs to no session and no message waits for it (A-10): its sentence says so.
@@ -255,7 +258,7 @@ export function admissionBusyRefusal(
       tokenLine: base.stderrLine,
       message: sentence,
       ...(options.utility ? {} : { queued: false }),
-      ...(options.leg === undefined ? {} : { detail: options.leg }),
+      detail: options.leg,
     } as CapacityRefusalDetail,
   });
 }

@@ -23,6 +23,7 @@ import {
   readCapacity,
 } from "../capacity/reading.js";
 import { type RunBuildResult, runBuild } from "../capacity/run-build.js";
+import { appendAdmissionBusyLine, routedCallsLogFile } from "../pod/admission-busy-log.js";
 import type { BrokerAgentsSnapshot } from "../pod/broker-client.js";
 import { readBoxFacts } from "../pod/home-only.js";
 import {
@@ -36,7 +37,7 @@ import {
   readAgentsFigures,
   type PodRoom,
 } from "../pod/pod-capacity.js";
-import { withHoldPromise } from "../pod/pod-refusal.js";
+import { agentsReadLeg, withHoldPromise } from "../pod/pod-refusal.js";
 import { EXIT_CODES, type OutputFormat } from "../types.js";
 import type { ResolvedAcpxConfig } from "./config.js";
 import { parseOutputFormat, resolveGlobalFlags } from "./flags.js";
@@ -418,6 +419,12 @@ function podUnavailable(
 ): PodAnswer {
   const warning = `the broker did not answer (${figures.detail}); the room for a pod cannot be read`;
   const reason = `admission_busy: ${warning}; retry after 5 s`;
+  // brick 9c316c74 F4: the failed leg, in the JSON (`detail`) and — for `--need`, the refusal atrium's drainer reads —
+  // in the box's log. The text line, `needMetReason` and `pod.detail` (the free text) are unchanged.
+  const leg = agentsReadLeg(figures.detail);
+  if (flags.need !== undefined) {
+    appendAdmissionBusyLine(routedCallsLogFile(), { leg, verb: "capacity --need" });
+  }
   return {
     body: {
       action: "capacity",
@@ -430,6 +437,7 @@ function podUnavailable(
       waiting,
       measuredAt: new Date().toISOString(),
       pod: { available: false, detail: figures.detail },
+      detail: leg,
       warnings: [warning],
     },
     text: [`${figures.box} · pod plane: ⚠ ${warning}`],

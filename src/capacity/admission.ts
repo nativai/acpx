@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { acpAdapterKind } from "../acp/agent-command.js";
 import { CapacityRefusedError } from "../errors.js";
+import { appendAdmissionBusyLine, routedCallsLogFile } from "../pod/admission-busy-log.js";
 import { assertBoxWideWriteAllowed, PodForeignWriteError } from "../pod/foreign-write-guard.js";
 import { lockHostPlace } from "../pod/identity.js";
 import { sessionKey } from "../pod/placement.js";
@@ -1255,11 +1256,15 @@ async function decideWakeInPodPlane(ctx: WakeContext): Promise<WakeDecision> {
       detail: figures.detail,
       waiting: waiting.count,
     });
+    const leg = agentsReadLeg(figures.detail);
+    appendAdmissionBusyLine(routedCallsLogFile(ctx.env), {
+      leg,
+      verb: "capacity admit-wake",
+      key: ownKey,
+      sessionId: ctx.request.target.id,
+    });
     return podWakeRefusal(
-      admissionBusyRefusal({
-        queuedAhead: waiting.count,
-        leg: agentsReadLeg(figures.detail),
-      }),
+      admissionBusyRefusal({ queuedAhead: waiting.count, leg }),
       { box: figures.box, live: null },
       waiting.count,
     );
