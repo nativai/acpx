@@ -1,18 +1,23 @@
 import "./install-owner-reaper.js";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Writable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { classifyArgv } from "../src/pod/command-classes.js";
 import type { PlacementDecision } from "../src/pod/placement-step.js";
-import type { RoutedCallOptions } from "../src/pod/routed-call.js";
-import { agentPodKey } from "../src/pod/routed-call.js";
+import {
+  agentPodKey,
+  LABELS_BOUND_MS,
+  runRoutedCall,
+  type RoutedCallOptions,
+} from "../src/pod/routed-call.js";
 import { dispatchUtility, type UtilityDeps } from "../src/pod/utility-branch.js";
 import { startFakeApiServer } from "./pod-kit/fake-apiserver.js";
-import { startFakeBroker } from "./pod-kit/fake-broker.js";
+import { RELEASE_TOOLS, startFakeBroker } from "./pod-kit/fake-broker.js";
 import { makeSessionRecord, writeSessionRecordFile } from "./runtime-test-helpers.js";
 
 // Brick 8dc8170f — acpx puts the session's display name and brick in the broker request, so the broker's
@@ -59,6 +64,8 @@ function saFixture(): string {
  */
 async function fixture(opts: {
   seat?: SeatRow;
+  /** Make seats.json a FIFO nobody writes: a read of it never completes (a stalled `hard` NFS mount). */
+  seatStoreFifo?: boolean;
   record?: { seatId?: string; metadata?: Record<string, string> };
 }): Promise<Fixture> {
   const home = fs.mkdtempSync(path.join(ROOT, "home-"));
@@ -89,7 +96,7 @@ async function fixture(opts: {
       ...opts.record,
     }),
   );
-  if (opts.seat) {
+  if (opts.seat && !opts.seatStoreFifo) {
     const row: Record<string, unknown> = {
       seat_id: SEAT,
       created_at: "2026-11-29T00:00:00.000Z",
@@ -105,6 +112,9 @@ async function fixture(opts: {
       path.join(home, ".acpx", "sessions", "seats.json"),
       `${JSON.stringify({ [SEAT]: row })}\n`,
     );
+  }
+  if (opts.seatStoreFifo) {
+    execFileSync("mkfifo", [path.join(home, ".acpx", "sessions", "seats.json")]);
   }
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -145,8 +155,13 @@ async function fixture(opts: {
   };
 }
 
-function prompt(env: NodeJS.ProcessEnv): Promise<{ code: number | null; stderr: string }> {
+/** The CLI is killed at `killAfterMs`: a call that hangs is a red row (`code: null`), never a hung suite. */
+function prompt(
+  env: NodeJS.ProcessEnv,
+  killAfterMs = 60_000,
+): Promise<{ code: number | null; stderr: string; ms: number }> {
   return new Promise((resolve) => {
+    const startedAt = Date.now();
     const child = spawn(
       process.execPath,
       [CLI, "claude", "prompt", "--session-id", SESSION, "hello"],
@@ -154,7 +169,11 @@ function prompt(env: NodeJS.ProcessEnv): Promise<{ code: number | null; stderr: 
     );
     let stderr = "";
     child.stderr.on("data", (c: Buffer) => (stderr += c.toString()));
-    child.on("close", (code) => resolve({ code, stderr }));
+    const killer = setTimeout(() => child.kill("SIGKILL"), killAfterMs);
+    child.on("close", (code) => {
+      clearTimeout(killer);
+      resolve({ code, stderr, ms: Date.now() - startedAt });
+    });
     child.stdin.end("");
   });
 }
@@ -282,4 +301,171 @@ test("the utility branch (a one-shot's pod belongs to no session) builds a targe
   assert.equal(options?.target.harness, "utility");
   assert.equal("sessionName" in (options?.target ?? {}), false);
   assert.equal("brick" in (options?.target ?? {}), false);
+});
+
+// ───────────────── the labels never cost the call (TE of 8dc8170f: F2 hang, F3 size, F4 cost) ─────────────────
+
+test("a seat store whose read NEVER completes (a FIFO, as a stalled hard NFS mount): the call completes, asks the broker once, without the fields", async () => {
+  const f = await fixture({
+    seat: { name: "never read", brickRef: BRICK },
+    seatStoreFifo: true,
+    record: { seatId: SEAT },
+  });
+  try {
+    const result = await prompt(f.env, 30_000);
+    assert.equal(
+      result.code,
+      0,
+      `${result.stderr} (code null = killed: the call hung; broker POSTs seen: ${f.bodies().length})`,
+    );
+    assert.ok(
+      result.ms < 25_000,
+      `finished in ${result.ms} ms; the labels' bound is ${LABELS_BOUND_MS} ms`,
+    );
+    const [body, ...rest] = f.bodies();
+    assert.equal(rest.length, 0);
+    assert.ok(body);
+    assert.equal(body.sessionId, SESSION, "the control: the request is the session's");
+    assert.equal("sessionName" in body, false);
+    assert.equal("brick" in body, false);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a seat name over the broker's whole body limit (70,000 chars): truncated to 256 code points, the call still exits 0", async () => {
+  const body = await brokerBodyOf(
+    await fixture({
+      seat: { name: "n".repeat(70_000), brickRef: BRICK },
+      record: { seatId: SEAT },
+    }),
+  );
+  assert.equal(body.sessionName, "n".repeat(256));
+  assert.equal(body.brick, BRICK);
+});
+
+test("a name of 300 emoji is cut at 256 CODE POINTS — no surrogate pair is split", async () => {
+  const body = await brokerBodyOf(
+    await fixture({ seat: { name: "😀".repeat(300) }, record: { seatId: SEAT } }),
+  );
+  const name = String(body.sessionName);
+  assert.equal(Array.from(name).length, 256);
+  assert.equal(name, "😀".repeat(256));
+  // a lone surrogate does not survive a UTF-8 round trip (it becomes U+FFFD)
+  assert.equal(Buffer.from(name, "utf8").toString("utf8"), name);
+});
+
+test("a seat link AND a different metadata.brick: the seat's link wins (the record's field is only the cache)", async () => {
+  const OTHER = "99999999-9999-4999-8999-999999999999";
+  const body = await brokerBodyOf(
+    await fixture({
+      seat: { name: "linked", brickRef: BRICK },
+      record: { seatId: SEAT, metadata: { brick: OTHER } },
+    }),
+  );
+  assert.equal(body.brick, BRICK);
+});
+
+// ───────────────── lazy: only a call that ASKS THE BROKER reads the labels ─────────────────
+
+class Sink extends Writable {
+  override _write(_chunk: Buffer, _enc: BufferEncoding, cb: () => void): void {
+    cb();
+  }
+}
+
+const RELEASES: Record<string, string> = Object.fromEntries(
+  RELEASE_TOOLS.map((tool) => [tool, "rel-1"]),
+);
+
+async function routed(
+  cls: "owner-ensure" | "owner-if-pod",
+  pod: "ready" | "absent",
+  labels: (() => Promise<{ sessionName?: string; brick?: string }>) | undefined,
+) {
+  const dir = fs.mkdtempSync(path.join(ROOT, "lazy-"));
+  const transport = path.join(dir, "agent-exec");
+  fs.writeFileSync(transport, STUB, { mode: 0o755 });
+  const broker = await startFakeBroker({ default: { steps: ["scheduling"], final: READY } });
+  try {
+    const options: RoutedCallOptions = {
+      class: cls,
+      key: KEY,
+      target: { sessionId: SESSION, seat: SEAT, harness: "claude", ...(labels ? { labels } : {}) },
+      argv: ["prompt", "--file", "-"],
+      cwd: "/workspace",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: "/home/node" },
+      lookup: async () =>
+        pod === "ready"
+          ? { state: "exists", uid: UID, ready: true, readyAtMs: Date.now() }
+          : { state: "absent" },
+      releases: { ok: true, releases: RELEASES },
+      broker: { origin: broker.url },
+      callId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      stdout: new Sink(),
+      stderr: new Sink(),
+      transportPath: transport,
+      payloadDir: path.join(dir, "routed"),
+    };
+    const startedAt = Date.now();
+    const result = await runRoutedCall(options);
+    return {
+      result,
+      ms: Date.now() - startedAt,
+      posts: broker.requests.filter((r) => r.method === "POST").map((r) => r.body ?? {}),
+    };
+  } finally {
+    await broker.close();
+  }
+}
+
+test("lazy: a call to a READY pod never reads the labels (and never asks the broker)", async () => {
+  let reads = 0;
+  const r = await routed("owner-ensure", "ready", async () => {
+    reads += 1;
+    return { sessionName: "x" };
+  });
+  assert.equal(r.result.kind, "completed");
+  assert.equal(r.posts.length, 0, "the control: the broker was not asked");
+  assert.equal(reads, 0);
+});
+
+test("lazy: owner-if-pod never reads the labels", async () => {
+  let reads = 0;
+  await routed("owner-if-pod", "absent", async () => {
+    reads += 1;
+    return { sessionName: "x" };
+  });
+  assert.equal(reads, 0);
+});
+
+test("lazy: owner-ensure with no pod reads the labels ONCE and sends them (the positive control of the two rows above)", async () => {
+  let reads = 0;
+  const r = await routed("owner-ensure", "absent", async () => {
+    reads += 1;
+    return { sessionName: "  asked  ", brick: BRICK };
+  });
+  assert.equal(r.result.kind, "completed");
+  assert.equal(reads, 1);
+  assert.equal(r.posts.length, 1);
+  assert.equal(r.posts[0]?.sessionName, "asked");
+  assert.equal(r.posts[0]?.brick, BRICK);
+});
+
+test("bounded: a labels read that never settles costs the call at most the bound, and the request goes without the fields", async () => {
+  const r = await routed("owner-ensure", "absent", () => new Promise(() => undefined));
+  assert.equal(r.result.kind, "completed");
+  assert.equal(r.posts.length, 1);
+  assert.equal("sessionName" in (r.posts[0] ?? {}), false);
+  assert.equal("brick" in (r.posts[0] ?? {}), false);
+  assert.ok(r.ms >= LABELS_BOUND_MS - 50, `waited the bound (${r.ms} ms)`);
+  assert.ok(r.ms < LABELS_BOUND_MS + 10_000, `and no longer (${r.ms} ms)`);
+});
+
+test("bounded: a labels read that REJECTS sends the request without the fields", async () => {
+  const r = await routed("owner-ensure", "absent", async () => {
+    throw new Error("seats.json: EIO");
+  });
+  assert.equal(r.result.kind, "completed");
+  assert.equal("sessionName" in (r.posts[0] ?? {}), false);
 });

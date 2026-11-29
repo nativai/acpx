@@ -1,11 +1,15 @@
+import fs from "node:fs/promises";
 import type { SessionRecord } from "../types.js";
 import { sessionBaseDir } from "./persistence.js";
 import {
+  parseSeatStore,
   readSeatStore,
   seatFromStore,
+  seatStorePath,
   type SeatRecord,
   type SeatStore,
 } from "./persistence/seat-store.js";
+import { decideBrick } from "./seat-brick.js";
 
 /** The seat's trimmed, non-empty name from an already-read store; `undefined` otherwise. */
 export function seatNameFromStore(
@@ -132,4 +136,48 @@ export async function seatNamingForRecord(
     }
   }
   return { seatName: undefined, generic: false };
+}
+
+/**
+ * The seat store's bytes, read so that a FIFO (or any special file) nobody writes cannot block the read: opened
+ * `O_NONBLOCK`, it opens at once and the read answers `EAGAIN`, which the caller turns into "no labels". A
+ * plain `fs.readFile` of it parks a libuv thread in `open(2)` for good, and that thread keeps the process from
+ * ever exiting (measured with a FIFO on `dist/cli.js`, brick 8dc8170f; a worker thread in the same state keeps it
+ * alive too). A regular file is unaffected by the flag. Throws on any failure, ENOENT included.
+ */
+async function readSeatStorePayload(file: string): Promise<string> {
+  const handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * The session's display name and brick for the broker's agent-pod request (brick 8dc8170f), from ONE
+ * parse of the seat store — the name is the seat's ({@link seatDisplayName}), the brick the seat's link with
+ * `metadata.brick` as the cache (`decideBrick`, the one place that decides it). A field with nothing to say is
+ * ABSENT. Best-effort like both of them: an absent, unreadable or malformed store yields the cache's brick and
+ * no name. The caller bounds the time (`routed-call.ts` `LABELS_BOUND_MS`); this function only never blocks on a
+ * file that has no data.
+ */
+export async function seatLabelsForRecord(
+  record: Pick<SessionRecord, "seatId" | "metadata">,
+): Promise<{ sessionName?: string; brick?: string }> {
+  let seat: SeatRecord | undefined;
+  if (record.seatId !== undefined) {
+    try {
+      const file = seatStorePath(sessionBaseDir());
+      seat = seatFromStore(parseSeatStore(await readSeatStorePayload(file), file), record.seatId);
+    } catch {
+      seat = undefined;
+    }
+  }
+  const sessionName = seat?.name?.trim();
+  const brick = decideBrick(seat, record.metadata)?.ref;
+  return {
+    ...(sessionName ? { sessionName } : {}),
+    ...(brick ? { brick } : {}),
+  };
 }

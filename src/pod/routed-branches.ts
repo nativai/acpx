@@ -59,7 +59,8 @@ export type BranchDeps = {
   loadRecord: (id: string) => Promise<RoutedRecord | undefined>;
   /**
    * 8dc8170f: the session's display name (its SEAT's name — a record has none) and its brick, for the broker
-   * request. Never throws (a label never fails a call). Optional: absent ⇒ the request carries neither.
+   * request. Called ONLY when the broker is about to be asked, and bounded there (`routed-call.ts`
+   * `LABELS_BOUND_MS`). Optional: absent ⇒ the request carries neither.
    */
   sessionLabels?: (record: RoutedRecord) => Promise<SessionLabels>;
   harnessOf: (agentCommand: string) => string | undefined;
@@ -224,21 +225,11 @@ export async function planPayload(
  */
 export const ROUTED_PROGRAM = "acpx";
 
-/** A label is sent only when it holds text: `""` and whitespace stay ABSENT, never a made-up value. */
-function labelFields(labels: SessionLabels | undefined): SessionLabels {
-  const sessionName = labels?.sessionName?.trim();
-  const brick = labels?.brick?.trim();
-  return {
-    ...(sessionName ? { sessionName } : {}),
-    ...(brick ? { brick } : {}),
-  };
-}
-
-async function sessionTarget(record: RoutedRecord, deps: BranchDeps) {
+function sessionTarget(record: RoutedRecord, deps: BranchDeps) {
   const admissionClass = deps.admissionClass();
   const harness = deps.harnessOf(record.agentCommand) as AgentHarness;
   const sessionUrl = deps.sessionUrl;
-  const labels = labelFields(await deps.sessionLabels?.(record));
+  const { sessionLabels } = deps;
   return {
     sessionId: record.acpxRecordId,
     ...(sessionUrl ? { sessionUrl: () => sessionUrl(record.acpxRecordId) } : {}),
@@ -250,7 +241,8 @@ async function sessionTarget(record: RoutedRecord, deps: BranchDeps) {
       ? ("home" as const)
       : ("auto" as const),
     ...(admissionClass ? { admissionClass } : {}),
-    ...labels,
+    // 8dc8170f: a thunk, like `sessionUrl` — read only when the broker is about to be asked (and bounded there).
+    ...(sessionLabels ? { labels: () => sessionLabels(record) } : {}),
   };
 }
 
@@ -309,17 +301,17 @@ async function usageError(message: string, output: OutputMode, deps: BranchDeps)
   );
 }
 
-async function runOptions(
+function runOptions(
   ready: Ready,
   plan: Exclude<PayloadPlan, undefined> | undefined,
   deps: BranchDeps,
   routedClass: "owner-ensure" | "owner-if-pod",
   key: string,
-): Promise<RoutedCallOptions> {
+): RoutedCallOptions {
   return {
     class: routedClass,
     key,
-    target: await sessionTarget(ready.record, deps),
+    target: sessionTarget(ready.record, deps),
     argv: plan
       ? (payloadPath: string | undefined) => [ROUTED_PROGRAM, ...plan.argvFor(payloadPath)]
       : [ROUTED_PROGRAM, ...ready.argv],
@@ -359,7 +351,7 @@ async function dispatchRouted(
   }
   const key = await podKeyAfterPredecessorJudgement(ready.record.acpxRecordId, deps);
   try {
-    const result = await deps.run(await runOptions(ready, plan, deps, routedClass, key));
+    const result = await deps.run(runOptions(ready, plan, deps, routedClass, key));
     return result.kind === "no_pod" ? "proceed" : result.exitCode;
   } catch (error) {
     if (await deletedUnreachablePod(error, ready, routedClass, key, deps)) {
@@ -542,18 +534,7 @@ async function liveDeps(): Promise<BranchDeps> {
     },
     sessionLabels: async (record) => {
       try {
-        const [{ seatDisplayName }, { decideSessionBrick }, { sessionBaseDir }] = await Promise.all(
-          [
-            import("../session/seat-display-name.js"),
-            import("../session/seat-brick.js"),
-            import("../session/persistence/session-base-dir.js"),
-          ],
-        );
-        const [sessionName, decided] = await Promise.all([
-          seatDisplayName(record),
-          decideSessionBrick(record, sessionBaseDir()),
-        ]);
-        return { sessionName, brick: decided?.ref };
+        return await (await import("../session/seat-display-name.js")).seatLabelsForRecord(record);
       } catch {
         // a label never fails a routed call: both fields stay absent
         return {};
