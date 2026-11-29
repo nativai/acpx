@@ -16,6 +16,7 @@ import {
   getAgents,
   namespaceFromSources,
   readAgentBrokerOriginSources,
+  type AgentBrokerOriginSources,
   resolveAgentBrokerOrigin,
   type BrokerAgentsResult,
   type BrokerClientOptions,
@@ -165,7 +166,10 @@ export type RoutedCallOptions = {
   /** Test seams. */
   transportPath?: string;
   payloadDir?: string;
-  broker?: Pick<BrokerClientOptions, "origin" | "fetchImpl" | "wakeBoundMs">;
+  broker?: Partial<Pick<BrokerClientOptions, "origin" | "fetchImpl" | "wakeBoundMs">> & {
+    /** Replaces the namespace files the origin is built from: a row that must reach "no broker address" on a k8s pod. */
+    originSources?: AgentBrokerOriginSources;
+  };
 };
 
 export type RoutedCallResult =
@@ -560,7 +564,7 @@ function wakeBoundRefusal(
     return podStartingRefusal({ phase: phase ?? "scheduling", wake: ctx.wake });
   }
   if (!agents?.ok) {
-    return admissionBusyRefusal({ utility: ctx.wake === undefined });
+    return admissionBusyRefusal({ utility: ctx.wake === undefined, leg: "agents_read_failed" });
   }
   return agentCapRefusal({
     live: agents.agents.live,
@@ -606,7 +610,7 @@ async function brokerAnswerOutcome(
     throw new RoutedCallError({ outcome: "not_run", reason, callId: ctx.callId });
   }
   if (answer.kind === "unavailable") {
-    throw admissionBusyRefusal({ utility: ctx.wake === undefined });
+    throw admissionBusyRefusal({ utility: ctx.wake === undefined, leg: answer.leg });
   }
   throw wakeBoundRefusal(answer.phase, ctx, ctx.agents());
 }
@@ -693,10 +697,13 @@ function wakeBoundFor(options: RoutedCallOptions): number {
 
 async function askBroker(options: RoutedCallOptions, callId: string): Promise<EnsuredPod> {
   const releases = releasesOrFail(options, callId);
-  const sources = readAgentBrokerOriginSources();
+  const sources = options.broker?.originSources ?? readAgentBrokerOriginSources();
   const origin = options.broker?.origin ?? resolveAgentBrokerOrigin(options.env, sources);
   if (!origin) {
-    throw admissionBusyRefusal({ utility: options.target.harness === "utility" });
+    throw admissionBusyRefusal({
+      utility: options.target.harness === "utility",
+      leg: "no_origin",
+    });
   }
   const brokerOptions = {
     origin,
@@ -737,7 +744,10 @@ async function ensureOwnerPod(options: RoutedCallOptions, callId: string): Promi
   }
   const found = await options.lookup(options.key);
   if (found.state === "unknown") {
-    throw admissionBusyRefusal({ utility: options.target.harness === "utility" });
+    throw admissionBusyRefusal({
+      utility: options.target.harness === "utility",
+      leg: "lookup_unknown",
+    });
   }
   if (found.state === "exists" && found.ready) {
     // A-43 (b): a READY utility pod serves the key, so the broker is skipped and the release check in
@@ -781,7 +791,7 @@ async function resolvePod(
     return "no_pod";
   }
   if (found.state === "unknown") {
-    throw admissionBusyRefusal();
+    throw admissionBusyRefusal({ leg: "lookup_unknown" });
   }
   return { uid: found.uid, ip: found.ip };
 }

@@ -1,6 +1,8 @@
 import { listBuiltInAgents } from "../agent-registry.js";
 import { admissionClassDeclared, capacityRefusal } from "../capacity/admission.js";
 import { AcpxOperationalError, CapacityRefusedError } from "../errors.js";
+import type { CapacityRefusalDetail } from "../types.js";
+import { BROKER_UNAVAILABLE_LEGS } from "./broker-client.js";
 import { classifyArgv } from "./command-classes.js";
 
 /**
@@ -193,12 +195,49 @@ export function agentCapRefusal(input: {
 }
 
 /**
+ * brick 9c316c74 F4 — WHICH leg of "the broker or the Kubernetes API server did not answer" refused, as the JSON field
+ * `detail` of the refusal (`error.data.detail`). It is NOT on the token line: the line is byte-identical to what it was
+ * before the field existed (A-79; atrium parses it). Every leg is a place the code can tell apart:
+ *   `lookup_unknown` — the pod lookup at the API server answered `unknown` (3 s bound, or any failure);
+ *   `no_origin` — no broker address could be resolved, so nothing was asked;
+ *   `broker_*` — the broker POST gave no answer (`BROKER_UNAVAILABLE_LEGS`: no headers, connection failed, 5xx,
+ *     stream broke, no final line);
+ *   `agents_read_failed` — the `GET /v1/agents` read (the pool-at-maximum figures, or `capacity admit-wake`'s probe)
+ *     got no usable answer.
+ */
+export const ADMISSION_BUSY_LEGS = [
+  "lookup_unknown",
+  "no_origin",
+  "agents_read_failed",
+  ...BROKER_UNAVAILABLE_LEGS,
+] as const;
+export type AdmissionBusyLeg = (typeof ADMISSION_BUSY_LEGS)[number];
+
+/** The `detail` of an `admission_busy` refusal, or undefined (the box plane's refusals and old builds carry none). */
+export function admissionBusyLegOf(error: CapacityRefusedError): AdmissionBusyLeg | undefined {
+  const { detail } = error.capacityRefusal as { detail?: unknown };
+  return ADMISSION_BUSY_LEGS.find((leg) => leg === detail);
+}
+
+/**
+ * The leg of a failed `GET /v1/agents` read (`readAgentsFigures`, `capacity admit-wake`'s probe): "no broker address" is
+ * the origin that could not be resolved, any other failure (http status, malformed answer, no answer) is the read's.
+ */
+export function agentsReadLeg(detail: string): AdmissionBusyLeg {
+  return detail === "no broker address" ? "no_origin" : "agents_read_failed";
+}
+
+/**
  * The existing token line — byte for byte — for "the broker or the API server did not answer" (C2
  * table), with a sentence that says so: the shared builder's sentence blames the admission lock and
  * says "nothing queued", neither of which is true in the pod plane (TE L-2).
+ *
+ * ⚠️ EVERY CALL SITE PASSES `leg` (the failed leg, {@link AdmissionBusyLeg}): a refusal that names none is what made the
+ * 14 admission_busy of the 2026-11-29 staging burst unattributable. `test/pod-admission-busy-leg.test.ts` scans `src/`
+ * for a call without one. `leg` lands in the JSON `detail` only — never on the token line.
  */
 export function admissionBusyRefusal(
-  options: { utility?: boolean; queuedAhead?: number } = {},
+  options: { utility?: boolean; queuedAhead?: number; leg?: AdmissionBusyLeg } = {},
 ): CapacityRefusedError {
   // `queued_ahead=` is the real count of items waiting, as on the box (A9 TE K3): the JSON said it already.
   const base = capacityRefusal("admission_busy", undefined, options.queuedAhead ?? 0);
@@ -216,7 +255,8 @@ export function admissionBusyRefusal(
       tokenLine: base.stderrLine,
       message: sentence,
       ...(options.utility ? {} : { queued: false }),
-    },
+      ...(options.leg === undefined ? {} : { detail: options.leg }),
+    } as CapacityRefusalDetail,
   });
 }
 

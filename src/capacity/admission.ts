@@ -6,7 +6,13 @@ import { assertBoxWideWriteAllowed, PodForeignWriteError } from "../pod/foreign-
 import { lockHostPlace } from "../pod/identity.js";
 import { sessionKey } from "../pod/placement.js";
 import { isControlPlaneInPodMode, podRoom, readAgentsFigures } from "../pod/pod-capacity.js";
-import { admissionBusyRefusal, agentCapRefusal } from "../pod/pod-refusal.js";
+import {
+  admissionBusyLegOf,
+  admissionBusyRefusal,
+  type AdmissionBusyLeg,
+  agentCapRefusal,
+  agentsReadLeg,
+} from "../pod/pod-refusal.js";
 import type { CapacityRefusalReason } from "../types.js";
 import { readPodInfo } from "./budget.js";
 import { type Harness, isHarness, MIB } from "./constants.js";
@@ -686,6 +692,8 @@ export type WakeRefusal = {
   readonly starting: number | null;
   readonly freeSlots: number | null;
   readonly needMib: number | null;
+  /** A pod-plane `admission_busy` only (brick 9c316c74 F4): the failed leg — never on the token line. */
+  readonly detail?: AdmissionBusyLeg;
 };
 
 export type WakeDecision =
@@ -1218,6 +1226,7 @@ function podWakeRefusal(
       starting: null,
       freeSlots: 0,
       needMib: null,
+      ...(admissionBusyLegOf(error) === undefined ? {} : { detail: admissionBusyLegOf(error) }),
     },
   };
 }
@@ -1247,7 +1256,10 @@ async function decideWakeInPodPlane(ctx: WakeContext): Promise<WakeDecision> {
       waiting: waiting.count,
     });
     return podWakeRefusal(
-      admissionBusyRefusal({ queuedAhead: waiting.count }),
+      admissionBusyRefusal({
+        queuedAhead: waiting.count,
+        leg: agentsReadLeg(figures.detail),
+      }),
       { box: figures.box, live: null },
       waiting.count,
     );
