@@ -93,6 +93,7 @@ import {
   sessionOptionsFromRecord,
   type SessionAgentOptions,
 } from "../../runtime/engine/session-options.js";
+import { stampLastCompleteTurnEnd } from "../../session/complete-turn.js";
 import { applyExecReasoningEffort } from "../../session/config-option-application.js";
 import {
   ContextAlarmDetector,
@@ -5030,6 +5031,8 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     // P1 (brick e9f71106, ruling row (c)): the pi JSONL's length at this COMPLETED turn — a fork's floor. The
     // clone just below is what the persisted write is based on, so it must carry the field (it does).
     stampPiTranscriptWatermark(record);
+    // Brick 2def626e (W6 §5b): where this COMPLETED turn ends — what a full copy of the session is cut at.
+    stampLastCompleteTurnEnd(record);
     // Served-truth surface (brick://07dd62c9): stamp what the harness ACTUALLY
     // served this turn (last assistant.message.model + derived effort) onto the
     // LIVE `acpx.served` block — never the desired pin. Best-effort; no-op for

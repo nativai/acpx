@@ -412,7 +412,9 @@ function parseAcpxState(raw: unknown, neverRan: boolean): SessionAcpxState | und
   // that message is produced.
   assignStringState(state, "pi_session_dir", record.pi_session_dir);
   // P1 (brick e9f71106) — the pi JSONL fork floor must survive a cold reload: the fork reads it from disk.
-  assignPiTranscriptBytes(state, record.pi_transcript_bytes);
+  assignNonNegativeInteger(state, "pi_transcript_bytes", record.pi_transcript_bytes);
+  // Brick 2def626e — a copy reads the source's turn end from disk.
+  assignNonNegativeInteger(state, "last_complete_turn_end", record.last_complete_turn_end);
   // A LEARNED capability fact must survive a cold reload, or the session
   // re-offers a control it has already proven cannot work.
   assignStringState(state, "model_set_unsupported_for", record.model_set_unsupported_for);
@@ -540,9 +542,13 @@ function assignBooleanTrue(
   }
 }
 
-function assignPiTranscriptBytes(state: SessionAcpxState, value: unknown): void {
+function assignNonNegativeInteger(
+  state: SessionAcpxState,
+  key: "pi_transcript_bytes" | "last_complete_turn_end",
+  value: unknown,
+): void {
   if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
-    state.pi_transcript_bytes = value;
+    state[key] = value;
   }
 }
 

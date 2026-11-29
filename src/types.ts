@@ -938,6 +938,13 @@ export type SessionAcpxState = {
    */
   pi_transcript_bytes?: number;
   /**
+   * Brick 2def626e (W6 §5b) — the ABSOLUTE history position right after this session's last COMPLETED turn,
+   * stamped by the owner at that turn's end (`stampLastCompleteTurnEnd`, `src/session/complete-turn.ts`). A full
+   * copy of the session cuts here: entries after it are a running (or interrupted) turn, steers included.
+   * ABSENT on records written before this acpx — a copy then falls back to the structural snap.
+   */
+  last_complete_turn_end?: number;
+  /**
    * LEARNED: this session's adapter answered `-32601 Method not found` for
    * `session/set_model` (F-12, brick 2dc93747).
    *

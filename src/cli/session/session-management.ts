@@ -90,6 +90,7 @@ import {
   type SeatRecord,
 } from "../../session/persistence.js";
 import { withDefaultOwner } from "../../session/persistence/principal.js";
+import { isTemplateRecord } from "../../session/persistence/repository.js";
 import {
   refuseUnresumableConversation,
   resumeNotFoundMessage,
@@ -99,7 +100,7 @@ import { explainSeatRowMissing } from "../../session/seat-backfill.js";
 import { withBrickCache } from "../../session/seat-brick.js";
 import { withVerifiedSeatAutoName } from "../../session/seat-display-name.js";
 import { creationSessionContext } from "../../session/session-context.js";
-import type { SessionRecord, SessionSleepingState } from "../../types.js";
+import type { SessionMessage, SessionRecord, SessionSleepingState } from "../../types.js";
 import { DEFAULT_QUEUE_OWNER_TTL_MS } from "./contracts.js";
 import type {
   AgentOutputStyleListOptions,
@@ -1710,10 +1711,19 @@ export { DEFAULT_QUEUE_OWNER_TTL_MS };
 
 /**
  * C1.3 — every create form in pod mode writes a record and nothing else (no `AcpClient`, no adapter,
- * no owner): new / successor / template / full copy → the sleeping record (`createSleepingSession`)
- * with `plan: 1`; a fork at a cut or a by-the-way → the inherited messages copied NOW and the cut
- * pinned in the plan; a resume → the record bound to the existing conversation, not sleeping. The
- * first wake, in the session's pod, executes the plan (`runtime/engine/reconnect.ts`).
+ * no owner): new / successor / a TEMPLATE copy → the sleeping record (`createSleepingSession`) with
+ * `plan: 1`; a fork at a cut, a by-the-way, and (brick 2def626e) a full copy of a NON-template → the
+ * inherited messages copied NOW and the cut pinned in the plan; a resume → the record bound to the
+ * existing conversation, not sleeping. The first wake, in the session's pod, executes the plan
+ * (`runtime/engine/reconnect.ts`).
+ *
+ * ⚠️ A FULL COPY OF A WORKING SESSION MUST NOT READ ITS SOURCE AT THE FIRST WAKE (brick 2def626e, P1 row
+ * (c) C2 RED on staging; the authority's ruling of 2026-11-29). The wake comes ~13 s after the request
+ * (acpx's own fork notice), inside the source's NEXT turn: acpx's layer then ended in that turn's entries
+ * and the harness forked the whole source — two layers that disagree, silently. So a copy of a session
+ * that is not a template at rest is cut AT THE REQUEST, at its last COMPLETE turn, and woken like an
+ * at-index copy. Only a template copy keeps read-at-wake (HoD Q9: a re-baked template's newer content).
+ * Rows: `test/pod-copy-all-at-request.test.ts`.
  */
 export async function createRecordOnlySession(
   options: SessionCreateOptions,
@@ -1725,9 +1735,20 @@ export async function createRecordOnlySession(
     options.forkFromSessionId !== undefined &&
     (options.forkAtLogIndex !== undefined || options.forkAtMessageIndex !== undefined);
   if (isCut || options.recordOnly?.byway) {
-    return await createCutRecordOnly(options);
+    return await createCutRecordOnly(options, false);
+  }
+  if (await isFullCopyOfNonTemplate(options)) {
+    return await createCutRecordOnly(options, true);
   }
   return await createSleepingSession(options);
+}
+
+/** A full copy keeps read-at-wake only for a template at rest (`isTemplateRecord`, the one predicate). */
+async function isFullCopyOfNonTemplate(options: SessionCreateOptions): Promise<boolean> {
+  return (
+    options.forkFromSessionId !== undefined &&
+    !isTemplateRecord(await loadForkSourceRecord(options))
+  );
 }
 
 /**
@@ -1764,15 +1785,15 @@ async function createResumeRecordOnly(inputOptions: SessionCreateOptions): Promi
  * atrium's retry-once keys on), an unprovable Claude cut, a cut before the last compaction — plus a
  * sleeping source (`FORK_SOURCE_SLEEPING`, amendment A-15).
  */
-async function createCutRecordOnly(inputOptions: SessionCreateOptions): Promise<SessionRecord> {
+async function createCutRecordOnly(
+  inputOptions: SessionCreateOptions,
+  copyAll: boolean,
+): Promise<SessionRecord> {
   const source = await loadForkSourceRecord(inputOptions);
   if (source.acpx?.sleeping || source.acpSessionId === "") {
     throw forkSourceSleepingError(source.acpxRecordId);
   }
-  const context = await movedOffInProgressEntry(
-    inputOptions,
-    await resolveForkSourceContext(inputOptions),
-  );
+  const context = await cutContextFor(inputOptions, copyAll);
   const pinned =
     context.forkAtMessageIndex === 0 ? undefined : await pinForkCut(inputOptions, context);
   const record = await createSleepingSession(
@@ -1844,6 +1865,86 @@ async function movedOffInProgressEntry(
     ...moved,
     requestedForkAtMessageIndex: context.requestedForkAtMessageIndex ?? context.forkAtMessageIndex,
   };
+}
+
+/** The cut a record-only copy pins: a full copy ends at the last complete turn, a cut obeys A-18. */
+async function cutContextFor(
+  options: SessionCreateOptions,
+  copyAll: boolean,
+): Promise<ForkSourceContext> {
+  const requested = await resolveForkSourceContext(options);
+  return copyAll
+    ? await endedAtLastCompleteTurn(options, requested)
+    : await movedOffInProgressEntry(options, requested);
+}
+
+/**
+ * Brick 2def626e — a FULL copy of a non-template ends at the source's last COMPLETE turn, for every harness.
+ * Wider than A-18 on purpose, and only for a full copy: A-18 keeps a by-the-way's in-flight user prompt (a
+ * side thread about the running turn), a full copy keeps none of the running turn. Two shapes are dropped:
+ * the running turn's in-progress Agent entries (the record ends in an Agent while it has an unlogged inline
+ * tail — A-18's own test — and every Agent entry before it back to the turn's user prompt), and
+ * the User run `recordPromptStart` writes when a turn starts (logged or not). The cut then goes through the
+ * ordinary `--at-log-index` resolution, so every harness snap, the expected entry and the Claude anchor are
+ * the ones an at-index copy gets.
+ */
+async function endedAtLastCompleteTurn(
+  options: SessionCreateOptions,
+  context: ForkSourceContext,
+): Promise<ForkSourceContext> {
+  const full = await readFullSourceHistory(context.sourceRecord);
+  const total = full.baseIndex + full.messages.length;
+  const cut = completeTurnCut(context.sourceRecord, full, total);
+  const resolved = await resolveForkSourceContext({
+    ...options,
+    forkAtMessageIndex: undefined,
+    forkAtLogIndex: cut,
+    forkExpectEntry: undefined,
+  });
+  return cut === total
+    ? resolved
+    : { ...resolved, requestedForkAtMessageIndex: context.forkAtMessageIndex };
+}
+
+/**
+ * The absolute cut of a full copy. ⚠️ THE STAMPED TURN END WINS (`acpx.last_complete_turn_end`, written where a
+ * turn completes): the entries alone cannot say where a running turn with a steer began (W6 §5b — the steer
+ * logs the running turn's first Agent entry, which the structural snap took for a turn end). The structural
+ * snap is only for a record from before the stamp existed, or a stamp outside the history read now.
+ */
+function completeTurnCut(
+  source: SessionRecord,
+  full: { baseIndex: number; messages: SessionMessage[] },
+  total: number,
+): number {
+  const stamped = source.acpx?.last_complete_turn_end;
+  if (stamped !== undefined && stamped >= full.baseIndex && stamped <= total) {
+    return stamped;
+  }
+  const inlineCount = source.messages.length - getLoggedMessageCount(source);
+  return full.baseIndex + lastCompleteTurnEnd(full.messages, inlineCount);
+}
+
+/**
+ * The position after the last COMPLETE turn of `messages` (see {@link endedAtLastCompleteTurn}).
+ * ⚠️ EVERY trailing Agent entry of a running turn goes, not only the last one: a turn of many tool calls
+ * must never be cut BETWEEN them (G-CL-MULTI), whatever the number of Agent entries it is recorded in.
+ */
+function lastCompleteTurnEnd(messages: readonly SessionMessage[], inlineCount: number): number {
+  let end = messages.length;
+  if (inlineCount > 0 && isAgentMessage(messages[end - 1])) {
+    while (end > 0 && isAgentMessage(messages[end - 1])) {
+      end -= 1; // the running turn's in-progress agent entries
+    }
+  }
+  while (end > 0 && !isAgentMessage(messages[end - 1])) {
+    end -= 1; // the running turn's user prompt (and any marker after the last reply)
+  }
+  return end;
+}
+
+function isAgentMessage(entry: SessionMessage | undefined): boolean {
+  return entry !== undefined && entry !== "Resume" && "Agent" in entry;
 }
 
 /** The cut takes the source's LAST entry, and that entry is an agent entry not yet at a turn boundary. */

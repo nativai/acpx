@@ -223,8 +223,8 @@ test("guard 7 · the contract covers every key of SessionAcpxState", () => {
   // the annotation. It states the count so a silent shrink is visible in a diff.
   assert.equal(
     ACPX_KEYS.length,
-    30, // 28 + `last_pod_end` (block A4, brick 30df3a5b) + `pi_transcript_bytes` (P1, brick e9f71106)
-    `SessionAcpxState has ${ACPX_KEYS.length} persisted keys, the contract expected 30. ` +
+    31, // 28 + `last_pod_end` (A4) + `pi_transcript_bytes` (P1, e9f71106) + `last_complete_turn_end` (2def626e)
+    `SessionAcpxState has ${ACPX_KEYS.length} persisted keys, the contract expected 31. ` +
       `If you added one: give it a sentinel, then run the rows above and add it to every ` +
       `allowlist they name. If you removed one: update this count deliberately.`,
   );
