@@ -759,8 +759,6 @@ test("NEGATIVE (brick 9ced8148): a BARE id on pi is NEVER handed to the harness 
       for (const [typed, expected] of [
         [ENTITLED_SEEDED_SLUG, `openrouter/${ENTITLED_SEEDED_SLUG}`],
         [`openrouter:${ENTITLED_SEEDED_SLUG}`, `openrouter/${ENTITLED_SEEDED_SLUG}`],
-        // a typed bracket is carried through verbatim, never dropped
-        [`${ENTITLED_SEEDED_SLUG}[high]`, `openrouter/${ENTITLED_SEEDED_SLUG}[high]`],
       ] as const) {
         const spawned = await validateSessionModelFlags({
           agentName: "pi",
@@ -774,6 +772,87 @@ test("NEGATIVE (brick 9ced8148): a BARE id on pi is NEVER handed to the harness 
       }
     }
   });
+});
+
+test("NEGATIVE (brick 9ced8148, TE row R6-bracket): a `[bracket]` on pi is REFUSED — never composed into the wire id, never translated into an effort", async () => {
+  // pi forwards the id to OpenRouter AS TYPED, so `<id>[high]` — which this gate used to
+  // compose into `openrouter/<id>[high]` — created a session and then failed its first
+  // turn: `400 … is not a valid model ID`. Junk brackets were composed unjudged too.
+  await withSeededCache(async () => {
+    for (const agentCommand of PI_COMMANDS) {
+      for (const bracket of ["[high]", "[zzq]", "[]"]) {
+        for (const base of [
+          ENTITLED_SEEDED_SLUG,
+          `openrouter:${ENTITLED_SEEDED_SLUG}`,
+          `openrouter/${ENTITLED_SEEDED_SLUG}`,
+        ]) {
+          const typed = `${base}${bracket}`;
+          await assert.rejects(
+            validateSessionModelFlags({
+              agentName: "pi",
+              agentCommand,
+              hasRawAgentOverride: false,
+              model: typed,
+              reasoningEffort: undefined,
+            }),
+            (error: unknown) => {
+              assert.ok(error instanceof ModelSlugError, String(error));
+              assert.equal(error.detailCode, "MODEL_BRACKET_NOT_SUPPORTED", typed);
+              assert.ok(error.message.includes(`"${typed}"`), error.message);
+              assert.match(error.message, /--reasoning-effort/);
+              return true;
+            },
+            `${agentCommand} / ${typed}`,
+          );
+        }
+      }
+      // CONTROL on the same call shape: the bracket-free forms are NOT refused.
+      for (const typed of [ENTITLED_SEEDED_SLUG, `openrouter/${ENTITLED_SEEDED_SLUG}`]) {
+        await validateSessionModelFlags({
+          agentName: "pi",
+          agentCommand,
+          hasRawAgentOverride: false,
+          model: typed,
+          reasoningEffort: undefined,
+        });
+      }
+    }
+  });
+});
+
+test("the pi bracket refusal needs no catalogue: a cold cache refuses `[high]` and still stands aside for a bracket-free id", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acpx-bracket-cold-"));
+  const previous = process.env.ACPX_STATE_HOME;
+  process.env.ACPX_STATE_HOME = dir;
+  try {
+    await assert.rejects(
+      validateSessionModelFlags({
+        agentName: "pi",
+        agentCommand: PI_COMMAND,
+        hasRawAgentOverride: false,
+        model: "deepseek/deepseek-v4.1-flash[high]",
+        reasoningEffort: undefined,
+      }),
+      (error: unknown) =>
+        error instanceof ModelSlugError && error.detailCode === "MODEL_BRACKET_NOT_SUPPORTED",
+    );
+    assert.equal(
+      await validateSessionModelFlags({
+        agentName: "pi",
+        agentCommand: PI_COMMAND,
+        hasRawAgentOverride: false,
+        model: "deepseek/deepseek-v4.1-flash",
+        reasoningEffort: undefined,
+      }),
+      undefined,
+    );
+  } finally {
+    if (previous === undefined) {
+      delete process.env.ACPX_STATE_HOME;
+    } else {
+      process.env.ACPX_STATE_HOME = previous;
+    }
+  }
 });
 
 test("the composed pi flag is the id the LIST prints and --json carries — one fact, three surfaces", async () => {

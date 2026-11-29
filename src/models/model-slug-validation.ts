@@ -814,9 +814,8 @@ function assertBracketInLadder(model: CatalogueModel, ref: ParsedModelRef): void
  *
  * ⚠️ AN ALREADY-PREFIXED REF IS NEVER TOUCHED (`stripProviderPrefix` is the SAME
  * rule the provisioning write applies), so the working form stays byte-identical.
- * A typed `[bracket]` is carried through verbatim: depth is not judged here
- * (see the note on {@link validateSessionModelFlags}), and silently dropping what
- * the caller wrote would be a rewrite, not a composition.
+ * A `[bracket]` never reaches this function: {@link assertNoBracketOnProvisioned}
+ * refuses it first, so the composed id never carries one.
  */
 function provisionedWireModelId(params: {
   model: CatalogueModel;
@@ -831,11 +830,50 @@ function provisionedWireModelId(params: {
   if (idForm === undefined) {
     return undefined;
   }
-  const wire = deriveWireModelId({ row: model, idForm, depthFusedIntoId: false });
-  if (wire === null) {
-    return undefined;
+  return deriveWireModelId({ row: model, idForm, depthFusedIntoId: false }) ?? undefined;
+}
+
+/**
+ * ⚠️ A `[bracket]` ON A PROVISIONING HARNESS IS REFUSED — NEVER COMPOSED INTO THE
+ * WIRE ID AND NEVER TRANSLATED INTO AN EFFORT (brick 9ced8148, TE row R6-bracket).
+ * pi forwards the id to OpenRouter AS TYPED, so `deepseek/x[high]` (with or without
+ * the `openrouter/` prefix) dies on the first turn as `400 … is not a valid model
+ * ID`, after a session already exists. A harness that fuses depth into the id
+ * (codex) never reaches here, and claude's `[1m]` is a context hint on a native-row
+ * harness, also not here. Refuse for a junk bracket (`[zzq]`, `[]`) exactly as for
+ * `[high]`: nothing about the bracket is judged, because none of it can be sent.
+ */
+function assertNoBracketOnProvisioned(ref: ParsedModelRef): void {
+  if (ref.bracket === null) {
+    return;
   }
-  return ref.bracket === null ? wire : `${wire}[${ref.bracket}]`;
+  throw new ModelSlugError(
+    `[acpx] --model "${ref.raw}" carries a [${ref.bracket}] suffix, and this harness sends the ` +
+      `model id to its provider exactly as typed, where a bracket is not part of any model id.\n` +
+      `  Drop it: --model ${ref.raw.slice(0, ref.raw.lastIndexOf("["))}\n` +
+      `  To set the thinking depth use --reasoning-effort <level>.`,
+    "MODEL_BRACKET_NOT_SUPPORTED",
+  );
+}
+
+/**
+ * The provisioning arm of {@link validateSessionModelFlags}: the bracket refusal
+ * runs even on a cold cache (it needs no catalogue — the bracket cannot be sent
+ * whatever the row), then the wire id is composed for a row validation admitted.
+ */
+function provisionedFlag(params: {
+  model: CatalogueModel | null;
+  ref: ParsedModelRef;
+  agentCommand: string | undefined;
+}): string | undefined {
+  assertNoBracketOnProvisioned(params.ref);
+  return params.model === null
+    ? undefined
+    : provisionedWireModelId({
+        model: params.model,
+        ref: params.ref,
+        agentCommand: params.agentCommand,
+      });
 }
 
 /**
@@ -896,11 +934,14 @@ export async function validateSessionModelFlags(params: {
   // them, never instead of them, so a provisioning harness is fully gated and
   // merely never has its flag rewritten.
   const ref = params.model?.trim() ? parseModelRef(params.model) : null;
-  if (resolved === null || ref === null) {
+  if (ref === null) {
     return undefined;
   }
   if (provisionsModelCatalogue) {
-    return provisionedWireModelId({ model: resolved, ref, agentCommand: params.agentCommand });
+    return provisionedFlag({ model: resolved, ref, agentCommand: params.agentCommand });
+  }
+  if (resolved === null) {
+    return undefined;
   }
   return composeEffectiveModelId({
     model: resolved,
