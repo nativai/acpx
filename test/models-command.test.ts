@@ -4,7 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { listHarnessCapabilities } from "../src/acp/harness-capabilities.js";
+import {
+  depthMechanismForAgentCommand,
+  harnessIdForAgentCommand,
+  listHarnessCapabilities,
+} from "../src/acp/harness-capabilities.js";
 import { buildCatalogue } from "../src/models/catalogue.js";
 import { harnessNativeModels, type NativeModel } from "../src/models/harness-models.js";
 import {
@@ -699,32 +703,41 @@ test("the `openrouter/` resolution is gated on the DESCRIPTOR — codex is untou
   assert.equal(error.detailCode, "MODEL_SLUG_UNKNOWN");
 });
 
-test("a provisioning harness is VALIDATED but NEVER SUBSTITUTED — the flag reaches the spawn verbatim", async () => {
-  // `composeEffectiveModelId` returns the catalogue row's BARE id, so substituting
-  // would rewrite pi's working `openrouter/<id>` into the form that 502s. The
-  // create path must hand the spawn exactly what the caller wrote; naming a better
-  // form is `availability.<agent>.modelId`'s job (brick c4da2ff2), and GUESSING one
-  // here is the picker's `source + "/" + id` trap.
+/** Run `fn` against a seeded catalogue cache in an isolated state home. */
+async function withSeededCache<T>(fn: () => Promise<T>): Promise<T> {
   const home = stateHome(); // seeds a cache holding ENTITLED_SEEDED_SLUG
   const previous = process.env.ACPX_STATE_HOME;
   process.env.ACPX_STATE_HOME = home;
   try {
+    return await fn();
+  } finally {
+    if (previous === undefined) {
+      delete process.env.ACPX_STATE_HOME;
+    } else {
+      process.env.ACPX_STATE_HOME = previous;
+    }
+  }
+}
+
+test("a provisioning harness is VALIDATED, and its wire form is NEVER rewritten — an already-prefixed flag reaches the spawn verbatim", async () => {
+  // `composeEffectiveModelId` returns the catalogue row's BARE id, so substituting
+  // pi's working `openrouter/<id>` with it would rewrite it into the form that 502s.
+  // The prefixed form (and ONLY that form) must reach the spawn exactly as written.
+  await withSeededCache(async () => {
     for (const agentCommand of PI_COMMANDS) {
-      for (const model of [ENTITLED_SEEDED_SLUG, `openrouter/${ENTITLED_SEEDED_SLUG}`]) {
-        assert.equal(
-          await validateSessionModelFlags({
-            agentName: "pi",
-            agentCommand,
-            hasRawAgentOverride: false,
-            model,
-            reasoningEffort: undefined,
-          }),
-          undefined,
-          `${agentCommand} / ${model} must be left verbatim`,
-        );
-      }
+      assert.equal(
+        await validateSessionModelFlags({
+          agentName: "pi",
+          agentCommand,
+          hasRawAgentOverride: false,
+          model: `openrouter/${ENTITLED_SEEDED_SLUG}`,
+          reasoningEffort: undefined,
+        }),
+        undefined,
+        `${agentCommand}: the wire form must be left verbatim`,
+      );
       // POSITIVE CONTROL on the very same call shape: a bogus id DOES throw, so the
-      // `undefined`s above are a decision to leave the flag alone, not a no-op gate.
+      // `undefined` above is a decision to leave the flag alone, not a no-op gate.
       await assert.rejects(
         validateSessionModelFlags({
           agentName: "pi",
@@ -737,6 +750,139 @@ test("a provisioning harness is VALIDATED but NEVER SUBSTITUTED — the flag rea
           error instanceof ModelSlugError && error.detailCode === "MODEL_SLUG_UNKNOWN",
       );
     }
+  });
+});
+
+test("NEGATIVE (brick 9ced8148): a BARE id on pi is NEVER handed to the harness as typed — it is composed into the wire form", async () => {
+  // THE DEFECT. `acpx models list --agent pi` printed the bare id; pi advertises only
+  // `openrouter/<slug>` and `session/set_model` needs an exact match, so the bare id
+  // reached pi unchanged and died as SESSION_MATERIALISATION_FAILED "Model floor not
+  // met". Returning `undefined` here ("leave the flag as typed") is that defect.
+  await withSeededCache(async () => {
+    for (const agentCommand of PI_COMMANDS) {
+      for (const [typed, expected] of [
+        [ENTITLED_SEEDED_SLUG, `openrouter/${ENTITLED_SEEDED_SLUG}`],
+        [`openrouter:${ENTITLED_SEEDED_SLUG}`, `openrouter/${ENTITLED_SEEDED_SLUG}`],
+      ] as const) {
+        const spawned = await validateSessionModelFlags({
+          agentName: "pi",
+          agentCommand,
+          hasRawAgentOverride: false,
+          model: typed,
+          reasoningEffort: undefined,
+        });
+        assert.notEqual(spawned, undefined, `${agentCommand} / ${typed} must not pass as typed`);
+        assert.equal(spawned, expected, `${agentCommand} / ${typed}`);
+      }
+    }
+  });
+});
+
+test("NEGATIVE (brick 9ced8148, TE row R6-bracket): a `[bracket]` on pi is REFUSED — never composed into the wire id, never translated into an effort", async () => {
+  // pi forwards the id to OpenRouter AS TYPED, so `<id>[high]` — which this gate used to
+  // compose into `openrouter/<id>[high]` — created a session and then failed its first
+  // turn: `400 … is not a valid model ID`. Junk brackets were composed unjudged too.
+  await withSeededCache(async () => {
+    for (const agentCommand of PI_COMMANDS) {
+      for (const bracket of ["[high]", "[zzq]", "[]"]) {
+        for (const base of [
+          ENTITLED_SEEDED_SLUG,
+          `openrouter:${ENTITLED_SEEDED_SLUG}`,
+          `openrouter/${ENTITLED_SEEDED_SLUG}`,
+        ]) {
+          const typed = `${base}${bracket}`;
+          await assert.rejects(
+            validateSessionModelFlags({
+              agentName: "pi",
+              agentCommand,
+              hasRawAgentOverride: false,
+              model: typed,
+              reasoningEffort: undefined,
+            }),
+            (error: unknown) => {
+              assert.ok(error instanceof ModelSlugError, String(error));
+              assert.equal(error.detailCode, "MODEL_BRACKET_NOT_SUPPORTED", typed);
+              assert.ok(error.message.includes(`"${typed}"`), error.message);
+              return true;
+            },
+            `${agentCommand} / ${typed}`,
+          );
+        }
+      }
+      // CONTROL on the same call shape: the bracket-free forms are NOT refused.
+      for (const typed of [ENTITLED_SEEDED_SLUG, `openrouter/${ENTITLED_SEEDED_SLUG}`]) {
+        await validateSessionModelFlags({
+          agentName: "pi",
+          agentCommand,
+          hasRawAgentOverride: false,
+          model: typed,
+          reasoningEffort: undefined,
+        });
+      }
+    }
+  });
+});
+
+test("the bracket refusal's depth hint follows the descriptor's depth MECHANISM for pi — set-mode, never --reasoning-effort", async () => {
+  // brick 9ced8148, TE row RC-HINT. `isDepthRequestRoutable("pi")` is true in code and was
+  // FALSE live (a record-only create never applies a mode-mechanism depth; brick
+  // a3e0ca0c), so the hint is keyed on the MECHANISM. The expectation is derived from
+  // `depthMechanismForAgentCommand`, never a hand-copied string: if the descriptor stops
+  // calling pi's depth a `mode`, the control below goes red and this row must be revisited.
+  // ONCE a3e0ca0c lands, `--reasoning-effort` may be named again and this row flips with it.
+  await withSeededCache(async () => {
+    for (const agentCommand of PI_COMMANDS) {
+      const mechanism = depthMechanismForAgentCommand(agentCommand);
+      assert.equal(mechanism, "mode", `${agentCommand}: pi's depth mechanism`);
+      const error = await validateSessionModelFlags({
+        agentName: "pi",
+        agentCommand,
+        hasRawAgentOverride: false,
+        model: `${ENTITLED_SEEDED_SLUG}[high]`,
+        reasoningEffort: undefined,
+      }).then(
+        () => null,
+        (caughtError: unknown) => caughtError,
+      );
+      assert.ok(error instanceof ModelSlugError, `${agentCommand}: expected a refusal`);
+      // `mode` ⇒ the set-mode verb, for the harness the descriptor classified.
+      assert.ok(
+        error.message.includes(`acpx ${harnessIdForAgentCommand(agentCommand)} set-mode`),
+        error.message,
+      );
+      assert.match(error.message, /--session-id <id> <level>/);
+      // …and the mechanism that does NOT work live is not offered as the way.
+      assert.ok(!error.message.includes("--reasoning-effort"), error.message);
+    }
+  });
+});
+
+test("the pi bracket refusal needs no catalogue: a cold cache refuses `[high]` and still stands aside for a bracket-free id", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acpx-bracket-cold-"));
+  const previous = process.env.ACPX_STATE_HOME;
+  process.env.ACPX_STATE_HOME = dir;
+  try {
+    await assert.rejects(
+      validateSessionModelFlags({
+        agentName: "pi",
+        agentCommand: PI_COMMAND,
+        hasRawAgentOverride: false,
+        model: "deepseek/deepseek-v4.1-flash[high]",
+        reasoningEffort: undefined,
+      }),
+      (error: unknown) =>
+        error instanceof ModelSlugError && error.detailCode === "MODEL_BRACKET_NOT_SUPPORTED",
+    );
+    assert.equal(
+      await validateSessionModelFlags({
+        agentName: "pi",
+        agentCommand: PI_COMMAND,
+        hasRawAgentOverride: false,
+        model: "deepseek/deepseek-v4.1-flash",
+        reasoningEffort: undefined,
+      }),
+      undefined,
+    );
   } finally {
     if (previous === undefined) {
       delete process.env.ACPX_STATE_HOME;
@@ -744,6 +890,137 @@ test("a provisioning harness is VALIDATED but NEVER SUBSTITUTED — the flag rea
       process.env.ACPX_STATE_HOME = previous;
     }
   }
+});
+
+test("the composed pi flag is the id the LIST prints and --json carries — one fact, three surfaces", async () => {
+  // List ↔ gate agreement: whatever `models list --agent pi` prints for a row, the
+  // gate accepts and passes VERBATIM (an already-prefixed ref is left alone), and
+  // composing the bare form lands on that same string.
+  await withSeededCache(async () => {
+    const { loadCatalogue } = await import("../src/models/catalogue.js");
+    const { renderModelsListForTesting } = await import("../src/cli/models-command.js");
+    const catalogue = await loadCatalogue({ offline: true });
+    const row = catalogue.models.find((model) => model.id === ENTITLED_SEEDED_SLUG);
+    const wire = row?.availability.pi?.modelId;
+    assert.equal(wire, `openrouter/${ENTITLED_SEEDED_SLUG}`);
+    assert.ok(
+      renderModelsListForTesting(catalogue, { agent: "pi" }).includes(` ${wire} `),
+      "the text list under --agent pi prints the wire id",
+    );
+    for (const typed of [wire, ENTITLED_SEEDED_SLUG]) {
+      const spawned = await validateSessionModelFlags({
+        agentName: "pi",
+        agentCommand: PI_COMMAND,
+        hasRawAgentOverride: false,
+        model: typed,
+        reasoningEffort: undefined,
+      });
+      assert.equal(spawned ?? typed, wire, `typed ${typed}`);
+    }
+  });
+});
+
+test("the list: pi rows print the wire id; no --agent and an unavailable row keep the bare id", async () => {
+  await withSeededCache(async () => {
+    const { loadCatalogue } = await import("../src/models/catalogue.js");
+    const { renderModelsListForTesting } = await import("../src/cli/models-command.js");
+    const catalogue = await loadCatalogue({ offline: true });
+    const line = (text: string, needle: string) =>
+      text.split("\n").find((candidate) => candidate.includes(needle)) ?? "";
+
+    const forPi = renderModelsListForTesting(catalogue, { agent: "pi" });
+    assert.match(
+      line(forPi, ENTITLED_SEEDED_SLUG),
+      new RegExp(` openrouter/${ENTITLED_SEEDED_SLUG.replace("/", "\\/")} `),
+    );
+
+    // Without --agent there is no harness to state a form for: today's output, unchanged.
+    const bare = renderModelsListForTesting(catalogue, {});
+    assert.doesNotMatch(line(bare, ENTITLED_SEEDED_SLUG), /openrouter\//);
+    assert.ok(line(bare, ENTITLED_SEEDED_SLUG).includes(` ${ENTITLED_SEEDED_SLUG} `));
+
+    // A row not available to the agent keeps its bare id (it has no wire id to print).
+    const forClaude = renderModelsListForTesting(catalogue, { agent: "claude", all: true });
+    assert.doesNotMatch(line(forClaude, ENTITLED_SEEDED_SLUG), /openrouter\//);
+  });
+});
+
+test("the list: claude and codex text rows STILL print the bare id — only a source-prefixed harness prints its wire id", async () => {
+  // Scope pin (sub-HoD ruling on brick 9ced8148): this lane is pi's defect, so
+  // `availability.<agent>.modelId` reaches list TEXT only where the DESCRIPTOR's
+  // idForm is `source-prefixed`. codex's carries a fused `[rung]` and must not appear.
+  const { renderModelsListForTesting } = await import("../src/cli/models-command.js");
+  const catalogue = catalogueWith();
+  const rowLine = (text: string, id: string) =>
+    text
+      .split("\n")
+      .find((line) => line.trim().split(/\s+/).includes(id) || line.includes(`${id}[`)) ?? "";
+
+  // CONTROL: the codex row DOES carry a bracketed wire id in availability (what --json
+  // prints), so the bare line below is the list declining to print it, not the
+  // catalogue lacking one.
+  const codexRow = catalogue.models.find((model) => model.id === "gpt-5.6-sol");
+  assert.match(codexRow?.availability.codex?.modelId ?? "", /^gpt-5\.6-sol\[[a-z]+\]$/);
+
+  const codexText = renderModelsListForTesting(catalogue, { agent: "codex" });
+  const codexLine = rowLine(codexText, "gpt-5.6-sol");
+  assert.ok(codexLine.length > 0, codexText);
+  assert.match(codexLine, / gpt-5\.6-sol {2,}/);
+  assert.ok(!codexLine.includes("gpt-5.6-sol["), codexLine);
+
+  const claudeText = renderModelsListForTesting(catalogue, { agent: "claude" });
+  const claudeLine = claudeText.split("\n").find((line) => / sonnet {2,}/.test(line)) ?? "";
+  assert.ok(claudeLine.length > 0, claudeText);
+  assert.ok(!claudeLine.includes("openrouter/") && !claudeLine.includes("["), claudeLine);
+});
+
+test("claude and codex are UNCHANGED by the pi fix — real adapter command shapes, descriptor-routed", async () => {
+  // ⚠️ REAL SHAPES, NOT SYNTHETIC NAMES. Measured on this box's live records
+  // (00005636-… claude, 019edbeb-… codex, 00158772-… pi): each `agent_command` is
+  // `node /opt/<adapter>/dist/index.js`. An adapter-keyed predicate that passes
+  // only against `"claude"` / `"agent"` fixtures says nothing about production.
+  const claude = "node /opt/claude-agent-acp/dist/index.js";
+  const codex = "node /opt/codex-acp/dist/index.js";
+  await withSeededCache(async () => {
+    // claude, a native-row harness: the row's bare alias comes back as before…
+    assert.equal(
+      await validateSessionModelFlags({
+        agentName: "claude",
+        agentCommand: claude,
+        hasRawAgentOverride: false,
+        model: "claude-subscription:sonnet",
+        reasoningEffort: undefined,
+      }),
+      "sonnet",
+    );
+    // …and `opus[1m]` is preserved verbatim.
+    assert.equal(
+      await validateSessionModelFlags({
+        agentName: "claude",
+        agentCommand: claude,
+        hasRawAgentOverride: false,
+        model: "opus[1m]",
+        reasoningEffort: undefined,
+      }),
+      "opus[1m]",
+    );
+    // codex: its authority is the adapter's own advertisement, so the create-time gate
+    // stands aside entirely and the flag is left exactly as typed — and in particular
+    // never given an `openrouter/` (or any source) prefix, the `source + "/" + id` trap.
+    for (const model of ["gpt-5.6-sol", "gpt-5.6-sol[high]", "chatgpt:gpt-5.6-sol"]) {
+      assert.equal(
+        await validateSessionModelFlags({
+          agentName: "codex",
+          agentCommand: codex,
+          hasRawAgentOverride: false,
+          model,
+          reasoningEffort: undefined,
+        }),
+        undefined,
+        model,
+      );
+    }
+  });
 });
 
 test("`--reasoning-effort` is NOT judged for a provisioning harness", async () => {
@@ -769,7 +1046,8 @@ test("`--reasoning-effort` is NOT judged for a provisioning harness", async () =
         // would refuse this, and the CONTROL below shows the ladder check is live.
         reasoningEffort: "medium",
       }),
-      undefined,
+      // NOT refused: the bare slug is composed into pi's wire form (brick 9ced8148).
+      `openrouter/${ENTITLED_SEEDED_SLUG}`,
     );
     // CONTROL — the same effort against the same row IS refused when the harness is
     // not a provisioning one, so the pass above is the gate standing down on purpose
