@@ -859,16 +859,31 @@ function assertNoBracketOnProvisioned(ref: ParsedModelRef, agentCommand: string 
 }
 
 /**
- * The thinking-depth hint, DERIVED from the descriptor so it can never name a
- * mechanism the harness does not have: `--reasoning-effort` only where acpx routes
- * it ({@link isDepthRequestRoutable}), otherwise the descriptor's own reason
- * ({@link depthRequestUnroutableReason} — on pi, `acpx pi set-mode <level>`).
- * A harness the descriptor does not classify gets no hint rather than a guessed one.
+ * The thinking-depth hint, DERIVED from the descriptor's depth MECHANISM so it can
+ * never name a mechanism the harness does not have.
+ *
+ * ⚠️ `mode` (pi) NAMES `set-mode`, NEVER `--reasoning-effort` — and it is keyed on the
+ * MECHANISM, NOT on {@link isDepthRequestRoutable}, which is true for pi in code and
+ * was FALSE LIVE (TE row RC-HINT, brick 9ced8148): a pi create with `--reasoning-effort`
+ * records `effort` but never sends `session/set_mode`, because a record-only create
+ * never applies a mode-mechanism depth (brick a3e0ca0c). The measured working path is
+ * `acpx pi set-mode --session-id <id> <level>`. ⇒ ONCE a3e0ca0c LANDS,
+ * `--reasoning-effort` may be named again here; until then do not "simplify" this to
+ * the routable check.
+ *
+ * Other mechanisms keep their descriptor-derived branches. A harness the descriptor
+ * does not classify gets no hint rather than a guessed one.
  */
 function depthHintFor(agentCommand: string | undefined): string {
   const harness = harnessIdForAgentCommand(agentCommand);
   if (harness === undefined) {
     return "The thinking depth is not set through the model id.";
+  }
+  if (depthMechanismForAgentCommand(agentCommand) === "mode") {
+    return (
+      `To set the thinking depth, create the session without it, then run: ` +
+      `acpx ${harness} set-mode --session-id <id> <level>.`
+    );
   }
   return isDepthRequestRoutable(harness)
     ? "To set the thinking depth use --reasoning-effort <level>."

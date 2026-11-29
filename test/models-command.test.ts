@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  depthRequestUnroutableReason,
-  isDepthRequestRoutable,
+  depthMechanismForAgentCommand,
+  harnessIdForAgentCommand,
   listHarnessCapabilities,
 } from "../src/acp/harness-capabilities.js";
 import { buildCatalogue } from "../src/models/catalogue.js";
@@ -823,14 +823,17 @@ test("NEGATIVE (brick 9ced8148, TE row R6-bracket): a `[bracket]` on pi is REFUS
   });
 });
 
-test("the bracket refusal's depth hint AGREES with the descriptor for pi — derived, not hand-copied", async () => {
-  // The hint must name a mechanism pi HAS. The expectation is computed from
-  // `isDepthRequestRoutable` / `depthRequestUnroutableReason`, so if the descriptor
-  // changes (pi gains a routable depth arm), this row follows it and the message
-  // cannot go stale by itself.
-  const routable = isDepthRequestRoutable("pi");
+test("the bracket refusal's depth hint follows the descriptor's depth MECHANISM for pi — set-mode, never --reasoning-effort", async () => {
+  // brick 9ced8148, TE row RC-HINT. `isDepthRequestRoutable("pi")` is true in code and was
+  // FALSE live (a record-only create never applies a mode-mechanism depth; brick
+  // a3e0ca0c), so the hint is keyed on the MECHANISM. The expectation is derived from
+  // `depthMechanismForAgentCommand`, never a hand-copied string: if the descriptor stops
+  // calling pi's depth a `mode`, the control below goes red and this row must be revisited.
+  // ONCE a3e0ca0c lands, `--reasoning-effort` may be named again and this row flips with it.
   await withSeededCache(async () => {
     for (const agentCommand of PI_COMMANDS) {
+      const mechanism = depthMechanismForAgentCommand(agentCommand);
+      assert.equal(mechanism, "mode", `${agentCommand}: pi's depth mechanism`);
       const error = await validateSessionModelFlags({
         agentName: "pi",
         agentCommand,
@@ -842,15 +845,14 @@ test("the bracket refusal's depth hint AGREES with the descriptor for pi — der
         (caughtError: unknown) => caughtError,
       );
       assert.ok(error instanceof ModelSlugError, `${agentCommand}: expected a refusal`);
-      if (routable) {
-        assert.match(error.message, /--reasoning-effort/);
-      } else {
-        const reason = depthRequestUnroutableReason("pi");
-        assert.ok(reason !== null && reason.length > 0, "an unroutable pi states its reason");
-        assert.ok(error.message.includes(reason), error.message);
-        // …and the mechanism that does NOT work is not offered as the way.
-        assert.ok(!error.message.includes("--reasoning-effort"), error.message);
-      }
+      // `mode` ⇒ the set-mode verb, for the harness the descriptor classified.
+      assert.ok(
+        error.message.includes(`acpx ${harnessIdForAgentCommand(agentCommand)} set-mode`),
+        error.message,
+      );
+      assert.match(error.message, /--session-id <id> <level>/);
+      // …and the mechanism that does NOT work live is not offered as the way.
+      assert.ok(!error.message.includes("--reasoning-effort"), error.message);
     }
   });
 });
