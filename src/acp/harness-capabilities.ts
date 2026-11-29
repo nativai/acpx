@@ -1582,6 +1582,18 @@ export function modelMechanismForAgentCommand(
   return harness === undefined ? undefined : HARNESS_FACTS[harness].model.mechanism;
 }
 
+/**
+ * The model-id FORM a session's `agent_command` takes on the wire (`bare` /
+ * `source-prefixed`), read from the descriptor — never from an agent NAME.
+ * Same `undefined` contract as its neighbours: `undefined` is "acpx cannot say".
+ */
+export function modelIdFormForAgentCommand(
+  agentCommand: string | undefined,
+): ModelIdForm | undefined {
+  const harness = harnessIdForAgentCommand(agentCommand);
+  return harness === undefined ? undefined : HARNESS_FACTS[harness].model.idForm;
+}
+
 /** The DEPTH mechanism for a session's `agent_command`. Same `undefined` contract. */
 export function depthMechanismForAgentCommand(
   agentCommand: string | undefined,

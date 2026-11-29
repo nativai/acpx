@@ -264,11 +264,28 @@ function formatBilling(model: CatalogueModel): string {
   return billing.kind;
 }
 
+/**
+ * The id a row PRINTS. Under `--agent <x>` it is the id that harness accepts
+ * (`availability.<x>.modelId` — `openrouter/<slug>` on pi), the same one `--json`
+ * carries and brick 9ced8148 found the text rows disagreeing with; the bare
+ * `model.id` stays the fallback for an unavailable row, an agent acpx has no
+ * capability table for, and every listing without `--agent` (which has no harness
+ * to state a form for). Never truncated when it is the wire id: a clipped id is
+ * one the harness refuses.
+ */
+function printedId(model: CatalogueModel, agentType: string | undefined): string {
+  const availability = agentType ? model.availability[agentType] : undefined;
+  if (availability?.ok === true && availability.modelId !== undefined) {
+    return availability.modelId;
+  }
+  return truncate(model.id, 40);
+}
+
 function formatRow(model: CatalogueModel, agentType: string | undefined): string {
   const star = model.favorite ? "★" : " ";
   const tag = SOURCE_TAGS[model.source] ?? model.source;
   const line =
-    `  ${star} ${pad(tag, 5)} ${pad(truncate(model.id, 40), 40)} ` +
+    `  ${star} ${pad(tag, 5)} ${pad(printedId(model, agentType), 40)} ` +
     `${pad(truncate(model.name, 30), 30)} ${pad(formatContext(model.contextLength), 7)} ` +
     `${pad(describeDepth(model.depth), 18)} ${formatBilling(model)}`;
 
