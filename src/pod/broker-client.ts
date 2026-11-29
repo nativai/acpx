@@ -64,8 +64,27 @@ export type BrokerEnsureResult =
   | { kind: "error"; reason: string; detail: string }
   /** The wake bound passed while the Job was still on its way; `phase` is the last step the broker sent. */
   | { kind: "wake_bound"; phase: BrokerStep | undefined }
-  /** The broker did not answer, or answered with something that is no answer (→ `admission_busy`). */
-  | { kind: "unavailable"; detail: string };
+  /**
+   * The broker did not answer, or answered with something that is no answer (→ `admission_busy`). `leg` names WHICH of
+   * the ways it failed (brick 9c316c74 F4) — typed, so no caller matches the free-text `detail`.
+   */
+  | { kind: "unavailable"; leg: BrokerUnavailableLeg; detail: string };
+
+/**
+ * The ways a `POST /v1/agents/<key>` can fail to give an answer. `broker_no_headers`: nothing came back inside the
+ * connect bound (or the wake bound, whichever is shorter) — the request may never have been accepted. `broker_connection_failed`:
+ * the connection itself failed (refused, reset, unresolvable) before any bound passed. `broker_5xx`: the broker answered
+ * a server error. `broker_stream_broke`: the stream broke off after the headers. `broker_no_result`: the stream ended
+ * (or had no body) without a final line.
+ */
+export const BROKER_UNAVAILABLE_LEGS = [
+  "broker_no_headers",
+  "broker_connection_failed",
+  "broker_5xx",
+  "broker_stream_broke",
+  "broker_no_result",
+] as const;
+export type BrokerUnavailableLeg = (typeof BROKER_UNAVAILABLE_LEGS)[number];
 
 export type BrokerAgentsSnapshot = {
   live: number;
@@ -326,14 +345,17 @@ async function drain(
     if (isAbort(error)) {
       return { kind: "wake_bound", phase: stream.phase };
     }
-    return { kind: "unavailable", detail: "the answer broke off" };
+    return { kind: "unavailable", leg: "broker_stream_broke", detail: "the answer broke off" };
   }
 }
 
 async function readAnswer(response: Response, stream: StreamReader): Promise<BrokerEnsureResult> {
   const reader = response.body?.getReader();
-  if ((!response.ok && response.status >= 500) || !reader) {
-    return { kind: "unavailable", detail: `http ${response.status}` };
+  if (!response.ok && response.status >= 500) {
+    return { kind: "unavailable", leg: "broker_5xx", detail: `http ${response.status}` };
+  }
+  if (!reader) {
+    return { kind: "unavailable", leg: "broker_no_result", detail: `http ${response.status}` };
   }
   const drained = await drain(reader, stream);
   if (drained !== "ended") {
@@ -351,7 +373,11 @@ async function readAnswer(response: Response, stream: StreamReader): Promise<Bro
       detail: "the broker refused the request",
     };
   }
-  return { kind: "unavailable", detail: "the answer ended without a result" };
+  return {
+    kind: "unavailable",
+    leg: "broker_no_result",
+    detail: "the answer ended without a result",
+  };
 }
 
 /** Aborts the request at the wake bound, and earlier when nothing has answered at all. */
@@ -392,7 +418,9 @@ async function postEnsure(
       signal,
     });
   } catch (error) {
-    return { kind: "unavailable", detail: isAbort(error) ? "no answer" : "connection failed" };
+    return isAbort(error)
+      ? { kind: "unavailable", leg: "broker_no_headers", detail: "no answer" }
+      : { kind: "unavailable", leg: "broker_connection_failed", detail: "connection failed" };
   }
 }
 

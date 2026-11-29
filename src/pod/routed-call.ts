@@ -3,6 +3,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs";
 import { isIP } from "node:net";
 import path from "node:path";
+import { appendAdmissionBusyLine, routedCallsLogFile } from "./admission-busy-log.js";
 import {
   type AgentHarness,
   type BrokerEnsureResult,
@@ -16,6 +17,7 @@ import {
   getAgents,
   namespaceFromSources,
   readAgentBrokerOriginSources,
+  type AgentBrokerOriginSources,
   resolveAgentBrokerOrigin,
   type BrokerAgentsResult,
   type BrokerClientOptions,
@@ -25,6 +27,7 @@ import { CALLER_IDENTITY_VARS, type CallerIdentity } from "./caller-identity.js"
 import { isReleaseName, releaseNameOf } from "./placement.js";
 import {
   admissionBusyRefusal,
+  type AdmissionBusyLeg,
   agentCapRefusal,
   podStartingRefusal,
   RoutedCallError,
@@ -165,7 +168,10 @@ export type RoutedCallOptions = {
   /** Test seams. */
   transportPath?: string;
   payloadDir?: string;
-  broker?: Pick<BrokerClientOptions, "origin" | "fetchImpl" | "wakeBoundMs">;
+  broker?: Partial<Pick<BrokerClientOptions, "origin" | "fetchImpl" | "wakeBoundMs">> & {
+    /** Replaces the namespace files the origin is built from: a row that must reach "no broker address" on a k8s pod. */
+    originSources?: AgentBrokerOriginSources;
+  };
 };
 
 export type RoutedCallResult =
@@ -543,7 +549,45 @@ type BrokerContext = {
   box: string;
   wake: string | undefined;
   callId: string;
+  busyLog: BusyLog;
 };
+
+/** Where an `admission_busy` of THIS call leaves its leg: the box's routed-calls log, and what to say about the call. */
+type BusyLog = {
+  file: string | undefined;
+  verb: string;
+  key: string;
+  sessionId: string;
+};
+
+function busyLogOf(options: RoutedCallOptions): BusyLog {
+  return {
+    // A `payloadDir` seam moves the log with it, as it does for a dispatched call's debug line.
+    file:
+      options.payloadDir === undefined
+        ? routedCallsLogFile(options.env)
+        : path.join(path.dirname(options.payloadDir), "routed-calls.log"),
+    // What the call DOES (owner-ensure / owner-if-pod / one-shot) — never argv[0], which is the program name `acpx`.
+    verb: options.class,
+    key: options.key,
+    sessionId: options.target.sessionId,
+  };
+}
+
+/**
+ * THE one place a routed call builds a pod-plane `admission_busy`: the refusal (the leg on its JSON `detail`, nothing
+ * printed changed) AND one line in the box's log naming the leg — before or after dispatch, whichever site raised it.
+ * `test/pod-admission-busy-leg.test.ts` pins that this is the only call of the builder in this file.
+ */
+function busyRefusal(log: BusyLog, input: { utility?: boolean; leg: AdmissionBusyLeg }) {
+  appendAdmissionBusyLine(log.file, {
+    leg: input.leg,
+    verb: log.verb,
+    key: log.key,
+    sessionId: log.sessionId,
+  });
+  return admissionBusyRefusal({ utility: input.utility, leg: input.leg });
+}
 
 /**
  * The wake bound passed with the Job still on its way (C2 table: pod_starting, or agent_cap at the
@@ -560,7 +604,7 @@ function wakeBoundRefusal(
     return podStartingRefusal({ phase: phase ?? "scheduling", wake: ctx.wake });
   }
   if (!agents?.ok) {
-    return admissionBusyRefusal({ utility: ctx.wake === undefined });
+    return busyRefusal(ctx.busyLog, { utility: ctx.wake === undefined, leg: "agents_read_failed" });
   }
   return agentCapRefusal({
     live: agents.agents.live,
@@ -606,7 +650,7 @@ async function brokerAnswerOutcome(
     throw new RoutedCallError({ outcome: "not_run", reason, callId: ctx.callId });
   }
   if (answer.kind === "unavailable") {
-    throw admissionBusyRefusal({ utility: ctx.wake === undefined });
+    throw busyRefusal(ctx.busyLog, { utility: ctx.wake === undefined, leg: answer.leg });
   }
   throw wakeBoundRefusal(answer.phase, ctx, ctx.agents());
 }
@@ -693,10 +737,13 @@ function wakeBoundFor(options: RoutedCallOptions): number {
 
 async function askBroker(options: RoutedCallOptions, callId: string): Promise<EnsuredPod> {
   const releases = releasesOrFail(options, callId);
-  const sources = readAgentBrokerOriginSources();
+  const sources = options.broker?.originSources ?? readAgentBrokerOriginSources();
   const origin = options.broker?.origin ?? resolveAgentBrokerOrigin(options.env, sources);
   if (!origin) {
-    throw admissionBusyRefusal({ utility: options.target.harness === "utility" });
+    throw busyRefusal(busyLogOf(options), {
+      utility: options.target.harness === "utility",
+      leg: "no_origin",
+    });
   }
   const brokerOptions = {
     origin,
@@ -723,6 +770,7 @@ async function askBroker(options: RoutedCallOptions, callId: string): Promise<En
     box: boxOfNamespace(namespaceFromSources(sources)),
     wake: wakeOf(options),
     callId,
+    busyLog: busyLogOf(options),
   };
   return await brokerAnswerOutcome(answer, ctx);
 }
@@ -737,7 +785,10 @@ async function ensureOwnerPod(options: RoutedCallOptions, callId: string): Promi
   }
   const found = await options.lookup(options.key);
   if (found.state === "unknown") {
-    throw admissionBusyRefusal({ utility: options.target.harness === "utility" });
+    throw busyRefusal(busyLogOf(options), {
+      utility: options.target.harness === "utility",
+      leg: "lookup_unknown",
+    });
   }
   if (found.state === "exists" && found.ready) {
     // A-43 (b): a READY utility pod serves the key, so the broker is skipped and the release check in
@@ -781,7 +832,7 @@ async function resolvePod(
     return "no_pod";
   }
   if (found.state === "unknown") {
-    throw admissionBusyRefusal();
+    throw busyRefusal(busyLogOf(options), { leg: "lookup_unknown" });
   }
   return { uid: found.uid, ip: found.ip };
 }

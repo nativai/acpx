@@ -670,7 +670,7 @@ test("builders: a session's refusal DEFAULTS to the sentence that names no messa
   const defaults = [
     agentCapRefusal({ live: 3, cap: 3, box: "b", why: "cap", wake: "w1" }),
     podStartingRefusal({ phase: "pulling", wake: "w1" }),
-    admissionBusyRefusal(),
+    admissionBusyRefusal({ leg: "lookup_unknown" }),
   ];
   for (const error of defaults) {
     assert.equal(error.capacityRefusal.queued, false);
@@ -693,7 +693,7 @@ test("builders: a session's refusal DEFAULTS to the sentence that names no messa
     agentCapRefusal({ live: 3, cap: 3, box: "b", why: "waiting-line" }), // a create's refusal
     agentCapRefusal({ live: 3, cap: 3, box: "b", why: "cap" }), // utility pod: no wake
     podStartingRefusal({ phase: "starting" }),
-    admissionBusyRefusal({ utility: true }),
+    admissionBusyRefusal({ utility: true, leg: "lookup_unknown" }),
   ];
   for (const error of silent) {
     assert.equal(error.capacityRefusal.queued, undefined, "carries no queued");
