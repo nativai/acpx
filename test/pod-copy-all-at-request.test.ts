@@ -316,72 +316,100 @@ test("2def626e: a full copy of a NEVER-RUN session is refused AT THE REQUEST; no
 const CLAUDE_SOURCE = "2def626e-0000-4000-8000-0000000c1a0d";
 const CLAUDE_ACP = "c1a0de00-0000-4000-8000-000000000001";
 
-function claudeEntry(kind: "user" | "agent", n: number, partial = false): Record<string, unknown> {
-  return kind === "user"
-    ? { User: { id: `u-${n}`, content: [{ Text: `FACT-${n}` }], claude_uuid: `c-${n}` } }
-    : {
-        Agent: {
-          content: partial
-            ? [
-                {
-                  ToolUse: {
-                    id: `tool-${n}`,
-                    name: "Bash",
-                    raw_input: "{}",
-                    input: {},
-                    is_input_complete: true,
-                  },
-                },
-              ]
-            : [{ Text: `OK ${n}` }],
-          tool_results: {},
-          claude_uuid: `c-${n}`,
-        },
-      };
+type ClaudeShape = { calls: number; runningEntries: 1 | 2 };
+
+const toolUse = (id: string) => ({
+  ToolUse: { id, name: "Bash", raw_input: "{}", input: {}, is_input_complete: true },
+});
+
+/** One acpx Agent entry holding `ids`' tool calls (and, for a COMPLETE turn, its final reply). */
+function claudeAgent(uuid: string, ids: string[], reply?: string): Record<string, unknown> {
+  return {
+    Agent: {
+      content: [...ids.map(toolUse), ...(reply === undefined ? [] : [{ Text: reply }])],
+      tool_results: Object.fromEntries(
+        ids.map((id) => [
+          id,
+          { tool_use_id: id, tool_name: "Bash", is_error: false, content: { Text: "ok" } },
+        ]),
+      ),
+      claude_uuid: uuid,
+    },
+  };
 }
 
-/** A Claude source: 2 COMPLETE turns in its log (c-0..c-3), its running turn (c-4, c-5 partial) inline. */
-function writeWorkingClaudeSource(f: Fixture, agentCommand: string): void {
+const claudeUser = (n: number) => ({
+  User: { id: `u-${n}`, content: [{ Text: `FACT-${n}` }], claude_uuid: `c-${n}` },
+});
+
+/** `calls` tool-call pairs in Claude's transcript for the turn whose prompt is c-<turn>. */
+function toolRows(turn: number, calls: number): Array<Record<string, unknown>> {
+  return Array.from({ length: calls }, (_, i) => [
+    {
+      type: "assistant",
+      uuid: `c-${turn}-tu-${i}`,
+      message: {
+        content: [{ type: "tool_use", id: `tool-${turn}-${i}`, name: "Bash", input: {} }],
+      },
+    },
+    {
+      type: "user",
+      uuid: `c-${turn}-tr-${i}`,
+      message: {
+        content: [{ type: "tool_result", tool_use_id: `tool-${turn}-${i}`, content: "ok" }],
+      },
+    },
+  ]).flat();
+}
+
+/**
+ * A working Claude source: two COMPLETE turns logged (c-0..c-3; turn 2 runs `calls` tool calls before its
+ * reply c-3), and its RUNNING turn inline: prompt c-4 and `calls` tool calls with no reply yet, recorded in
+ * one Agent entry or split over two. Claude's transcript adds what W4 read on staging: the tool_results and a
+ * SYNTHETIC assistant "No response requested." closing the running turn.
+ */
+function writeWorkingClaudeSource(f: Fixture, agentCommand: string, shape: ClaudeShape): void {
   const dir = path.join(f.root, ".acpx", "sessions");
   const cwd = path.join(f.root, "work");
+  const turn2Tools = Array.from({ length: shape.calls }, (_, i) => `tool-2-${i}`);
   const logged = [
-    claudeEntry("user", 0),
-    claudeEntry("agent", 1),
-    claudeEntry("user", 2),
-    claudeEntry("agent", 3),
+    claudeUser(0),
+    claudeAgent("c-1", [], "OK 1"),
+    claudeUser(2),
+    claudeAgent("c-3", turn2Tools, "OK 3"),
   ];
   const payload = logged.map((entry) => `${JSON.stringify(entry)}\n`).join("");
   fs.writeFileSync(path.join(dir, `${CLAUDE_SOURCE}.messages.ndjson`), payload);
+  const running = Array.from({ length: shape.calls }, (_, i) => `tool-4-${i}`);
+  const half = Math.ceil(running.length / 2);
+  const runningAgents =
+    shape.runningEntries === 1
+      ? [claudeAgent("c-5", running)]
+      : [
+          claudeAgent(`c-4-tu-${half - 1}`, running.slice(0, half)),
+          claudeAgent("c-5", running.slice(half)),
+        ];
   const serialized = serializeSessionRecordForDisk(
     makeSessionRecord({
       acpxRecordId: CLAUDE_SOURCE,
       acpSessionId: CLAUDE_ACP,
       agentCommand,
       cwd,
-      messages: [claudeEntry("user", 4), claudeEntry("agent", 5, true)] as never,
+      messages: [claudeUser(4), ...runningAgents] as never,
     }),
   );
   serialized.messages_log = { v: 1, count: 4, base_index: 0, bytes: Buffer.byteLength(payload) };
   fs.writeFileSync(path.join(dir, `${CLAUDE_SOURCE}.json`), JSON.stringify(serialized));
-  // Claude's own layer, as W4 read it: the two complete turns, then the running one closed synthetically.
   const transcript = transcriptJsonlPath(path.join(f.root, ".claude"), cwd, CLAUDE_ACP);
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   const rows = [
     { type: "user", uuid: "c-0", message: { content: "FACT-0" } },
     { type: "assistant", uuid: "c-1", message: { content: [{ type: "text", text: "OK 1" }] } },
     { type: "user", uuid: "c-2", message: { content: "FACT-2" } },
+    ...toolRows(2, shape.calls),
     { type: "assistant", uuid: "c-3", message: { content: [{ type: "text", text: "OK 3" }] } },
     { type: "user", uuid: "c-4", message: { content: "FACT-4" } },
-    {
-      type: "assistant",
-      uuid: "c-5",
-      message: { content: [{ type: "tool_use", id: "tool-5", name: "Bash", input: {} }] },
-    },
-    {
-      type: "user",
-      uuid: "c-5r",
-      message: { content: [{ type: "tool_result", tool_use_id: "tool-5", content: "ok" }] },
-    },
+    ...toolRows(4, shape.calls),
     {
       type: "assistant",
       uuid: "c-synthetic",
@@ -391,52 +419,65 @@ function writeWorkingClaudeSource(f: Fixture, agentCommand: string): void {
   fs.writeFileSync(transcript, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
 }
 
-test("2def626e (Claude): a copy-all of a WORKING Claude source pins its cut at turn k — the anchor is the last complete reply's uuid, before the running turn's user entry and never the synthetic close", async () => {
-  const f = makeBox({ requestMib: 4000 });
-  const claude = `${f.agent} --claude-agent-acp`;
-  writeWorkingClaudeSource(f, claude);
-  const run = await runCli(
-    [
-      "--agent",
-      claude,
-      "--cwd",
-      path.join(f.root, "work"),
-      "--approve-all",
-      "--format",
-      "json",
-      "sessions",
-      "copy",
-      "--from",
-      CLAUDE_SOURCE,
-      "--record-id",
-      RECORD_ID,
-      "--created-by-call",
-      CALL_ID,
-    ],
-    pod(f),
-    f.root,
-  );
-  assert.equal(run.code, 0, `${run.stderr}${run.stdout}`);
-  const created = readRecord(f, RECORD_ID) as CopyRecord & {
-    acpx: { sleeping?: { fork?: { cut?: { harness_anchor?: string; expect_entry?: string } } } };
-  };
-  assert.equal(created.forked_at_message_index, 4, "acpx's layer ends at turn 2");
-  const cut = created.acpx.sleeping?.fork?.cut;
-  assert.equal(cut?.log_index, 4);
-  assert.equal(
-    cut?.harness_anchor,
-    "claude-uuid:c-3",
-    "Claude's layer is cut at the last COMPLETE reply",
-  );
-  const text = sidecarText(f, RECORD_ID);
-  for (const running of ["c-4", "c-5", "c-synthetic"]) {
-    assert.equal(
-      text.includes(`"${running}"`),
-      false,
-      `the running turn (${running}) leaked into the copy`,
+// G-CL-MULTI (GATE-PLAN.md, HoD #46): 12 tool calls per turn. The split shape is what a cut BETWEEN tool calls
+// would look like if a running turn's calls were recorded in more than one Agent entry.
+for (const shape of [
+  { calls: 1, runningEntries: 1 },
+  { calls: 12, runningEntries: 1 },
+  { calls: 12, runningEntries: 2 },
+] as const satisfies readonly ClaudeShape[]) {
+  test(`2def626e (Claude, ${shape.calls} tool call(s) per turn, running turn in ${shape.runningEntries} entr${shape.runningEntries === 1 ? "y" : "ies"}): a copy-all of a WORKING Claude source pins its cut at turn k — the anchor is the last complete reply's uuid, never a tool call, the running turn or the synthetic close`, async () => {
+    const f = makeBox({ requestMib: 4000 });
+    const claude = `${f.agent} --claude-agent-acp`;
+    writeWorkingClaudeSource(f, claude, shape);
+    const run = await runCli(
+      [
+        "--agent",
+        claude,
+        "--cwd",
+        path.join(f.root, "work"),
+        "--approve-all",
+        "--format",
+        "json",
+        "sessions",
+        "copy",
+        "--from",
+        CLAUDE_SOURCE,
+        "--record-id",
+        RECORD_ID,
+        "--created-by-call",
+        CALL_ID,
+      ],
+      pod(f),
+      f.root,
     );
-  }
-});
+    assert.equal(run.code, 0, `${run.stderr}${run.stdout}`);
+    const created = readRecord(f, RECORD_ID) as CopyRecord & {
+      acpx: { sleeping?: { fork?: { cut?: { harness_anchor?: string } } } };
+    };
+    assert.equal(created.forked_at_message_index, 4, "acpx's layer ends at turn 2");
+    const cut = created.acpx.sleeping?.fork?.cut;
+    assert.equal(cut?.log_index, 4);
+    assert.equal(
+      cut?.harness_anchor,
+      "claude-uuid:c-3",
+      "Claude's layer is cut at the last COMPLETE reply",
+    );
+    const text = sidecarText(f, RECORD_ID);
+    for (const running of ["c-4", "c-5", "c-4-tu-", "c-synthetic"]) {
+      assert.equal(
+        text.includes(`"${running}`),
+        false,
+        `the running turn (${running}) leaked into the copy`,
+      );
+    }
+    assert.equal(
+      text.includes("tool-2-0"),
+      shape.calls > 0,
+      "control: turn 2's tool calls ARE inherited",
+    );
+  });
+}
 
 // ─── the controls: pass on dev, must keep passing after the fix ────────────────────────────────────
 

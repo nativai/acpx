@@ -1882,7 +1882,8 @@ async function cutContextFor(
  * Brick 2def626e — a FULL copy of a non-template ends at the source's last COMPLETE turn, for every harness.
  * Wider than A-18 on purpose, and only for a full copy: A-18 keeps a by-the-way's in-flight user prompt (a
  * side thread about the running turn), a full copy keeps none of the running turn. Two shapes are dropped:
- * an in-progress Agent entry (the last entry, an Agent, in the unlogged inline tail — A-18's own test), and
+ * the running turn's in-progress Agent entries (the record ends in an Agent while it has an unlogged inline
+ * tail — A-18's own test — and every Agent entry before it back to the turn's user prompt), and
  * the User run `recordPromptStart` writes when a turn starts (logged or not). The cut then goes through the
  * ordinary `--at-log-index` resolution, so every harness snap, the expected entry and the Claude anchor are
  * the ones an at-index copy gets.
@@ -1906,12 +1907,17 @@ async function endedAtLastCompleteTurn(
     : { ...resolved, requestedForkAtMessageIndex: context.forkAtMessageIndex };
 }
 
-/** The position after the last COMPLETE turn of `messages` (see {@link endedAtLastCompleteTurn}). */
+/**
+ * The position after the last COMPLETE turn of `messages` (see {@link endedAtLastCompleteTurn}).
+ * ⚠️ EVERY trailing Agent entry of a running turn goes, not only the last one: a turn of many tool calls
+ * must never be cut BETWEEN them (G-CL-MULTI), whatever the number of Agent entries it is recorded in.
+ */
 function lastCompleteTurnEnd(messages: readonly SessionMessage[], inlineCount: number): number {
   let end = messages.length;
-  const last = messages[end - 1];
-  if (inlineCount > 0 && last !== undefined && last !== "Resume" && "Agent" in last) {
-    end -= 1; // the running turn's in-progress agent entry
+  if (inlineCount > 0 && isAgentMessage(messages[end - 1])) {
+    while (end > 0 && isAgentMessage(messages[end - 1])) {
+      end -= 1; // the running turn's in-progress agent entries
+    }
   }
   while (end > 0 && !isAgentMessage(messages[end - 1])) {
     end -= 1; // the running turn's user prompt (and any marker after the last reply)
