@@ -567,10 +567,12 @@ function handleSubmitQueueOwnerMessage(
 /**
  * The caller's declared admission class, for the request's one optional field (`admissionClass`). It is
  * the value `takeAdmissionClassFromEnv` captured at CLI start — never the environment, which acpx has
- * emptied by now, so a class cannot be inherited from a caller's shell: a prompt an AGENT sends with
- * `acpx` from its own shell carries none, whoever started the agent's turn. In an agent pod the in-pod
- * `acpx prompt` is the process that builds this request, and agent-exec forwarded the class to it
- * (`AGX_CALLER_ENV`, `buildTransportEnv`), so the same read serves the routed path.
+ * emptied by now, so a class cannot be inherited from a caller's shell. Only the EXPLICIT class is read here, not
+ * `callerAdmissionClass()`'s inference: the owner's one reader (`startedByPerson`) tests for `interactive`, which
+ * an inferred `spawn` can never be, so the inference would add a value nobody reads. A prompt an AGENT sends with
+ * `acpx` from a shell on the owner's box therefore carries none; in an agent pod the in-pod `acpx prompt` builds
+ * this request and the routed hop forwarded it the class (`buildTransportEnv`: atrium's, or the control's `spawn`
+ * for an agent caller), so the same read serves the routed path.
  */
 function declaredClassField(): { admissionClass: AdmissionClass } | Record<string, never> {
   const admissionClass = declaredAdmissionClass();

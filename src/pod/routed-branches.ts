@@ -562,7 +562,7 @@ async function liveDeps(): Promise<BranchDeps> {
       const base = authEnv.resolveAcpxUiBaseUrl(process.env);
       return base ? `${base}/?session=${encodeURIComponent(id)}` : undefined;
     },
-    admissionClass: () => admission.declaredAdmissionClass(),
+    admissionClass: () => admission.callerAdmissionClass(),
     run: routed.runRoutedCall,
     fail: failLikeAcpx,
     stderr: (text) => process.stderr.write(text),

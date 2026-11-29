@@ -127,8 +127,40 @@ export function declaredAdmissionClass(): AdmissionClass | undefined {
   return explicitClass?.value;
 }
 
+/**
+ * The value the control's entrypoint puts on the box's two person terminals — ttyd and VS Code's `serve-web` —
+ * and on nothing else (`NV_WORKBENCH_SEAT=terminal`, an `env` prefix on those two commands only: atrium, and so
+ * every agent's shell, never inherits it; a per-seat workbench carries a UUID there).
+ */
+const PERSON_TERMINAL_SEAT = "terminal";
+
+/**
+ * Is the caller an AGENT — the one rule the create gate, the wake gate and {@link callerAdmissionClass} share?
+ * `ACPX_SESSION_RECORD_ID` / `ACPX_SESSION_URL` present (non-blank), and the shell is not one of the box's person
+ * terminals. ⚠️ DO NOT DROP THE TERMINAL VETO: identity says "an agent's environment", and a person's terminal that
+ * ever carried it (a tmux server an agent started and the person attached to, a pasted `export`) would otherwise
+ * read as an agent — a person's prompt marked `spawn` at the broker. Nothing sets the two names there today; the
+ * veto holds when something does. Only a switched box (`ACPX_WORKBENCH_HOST_TEMPLATE`) marks its terminals.
+ * Held by test/agent-shell-class.test.ts.
+ */
 function hasAgentIdentity(env: NodeJS.ProcessEnv): boolean {
+  if (env.NV_WORKBENCH_SEAT?.trim() === PERSON_TERMINAL_SEAT) {
+    return false;
+  }
   return Boolean(env.ACPX_SESSION_RECORD_ID?.trim() || env.ACPX_SESSION_URL?.trim());
+}
+
+/**
+ * The class a CALL carries to the pod broker: the one atrium declared (`ACPX_ADMISSION_CLASS`, taken at CLI
+ * start) wins; absent that, an agent caller reads `spawn` — the wake gate's rule ({@link wakeClassOf}); absent
+ * both, `undefined` = a person at a bare terminal, which the broker reads as `interactive`. Identity alone NEVER
+ * yields `interactive`: only atrium's explicit word, or the absence of any mark, reaches the person's reserve.
+ * An older atrium runner strips the identity and sends no class: that stays unmarked (skew-safe).
+ */
+export function callerAdmissionClass(
+  env: NodeJS.ProcessEnv = process.env,
+): AdmissionClass | undefined {
+  return explicitClass?.value ?? (hasAgentIdentity(env) ? "spawn" : undefined);
 }
 
 /** The newcomer's harness; an unknown command is reserved at the LARGEST `r_new` (rounds up, §9). */
