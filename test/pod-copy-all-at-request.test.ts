@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { transcriptJsonlPath } from "../src/config/subscription-transcript.js";
+import { serializeSessionRecordForDisk } from "../src/session/persistence/serialize.js";
+import { makeSessionRecord } from "./runtime-test-helpers.js";
 import {
+  asAgent,
   type Fixture,
   makeBox,
   makeTarget,
@@ -25,9 +29,10 @@ import {
 // the cut is fixed at the request and the first wake builds it like an at-index copy; the record holds its
 // messages from creation; a template copy stays read-at-wake.
 //
-// ⚠️ THE ROWS MARKED "RED until the fix" FAIL ON acpx dev a9b2ed84 BY DESIGN. They are the committed
-// negative of brick 2def626e; the product change that turns them green is built only after atrium's answer
-// (sub-HoD's binding order). The two CONTROLS pass on dev and must keep passing after the fix.
+// ⚠️ Every row but the two CONTROLS failed on acpx dev a9b2ed84 (measured on this branch's first commit,
+// 6feb46a2: 6 !== 4, 5 !== 4, 6 !== 4, undefined !== 4). The fix is `createRecordOnlySession` →
+// `createCutRecordOnly(options, true)` → `endedAtLastCompleteTurn` (session-management.ts). The two
+// CONTROLS passed on dev and must keep passing.
 //
 // Harness half: the mock logs the fork request's `_meta` (`forkMeta`, test/mock-agent.ts). A cut fork of a
 // non-Claude harness carries `{acpx: {forkAtMessageIndex: n}}` (`client.ts` `resolveIndexForkMeta`); a
@@ -41,12 +46,12 @@ const NEXT_TURN_USER = "2def626e-0000-4000-8000-0000000000u1";
 /** Same switch the A-18 rows use (test/pod-create-plan.test.ts): rows write the source's record by hand. */
 const NO_OWNER_RELEASE = { ACPX_OWNER_IDLE_RELEASE_MS: "0" } as const;
 
-const pod = (f: Fixture): NodeJS.ProcessEnv => {
+const pod = (f: Fixture, env: NodeJS.ProcessEnv = f.env): NodeJS.ProcessEnv => {
   const sa = path.join(f.root, "serviceaccount");
   fs.mkdirSync(sa, { recursive: true });
   fs.writeFileSync(path.join(sa, "namespace"), "dev-devbox\n");
   return {
-    ...f.env,
+    ...env,
     ACPX_OWNER_PLACEMENT: "pod",
     ACPX_POD_TEST_HOME: f.root,
     ACPX_POD_SA_DIR: sa,
@@ -118,7 +123,12 @@ function startNextTurn(
   fs.writeFileSync(file, JSON.stringify(record));
 }
 
-async function copy(f: Fixture, source: string, extra: string[] = []): Promise<void> {
+async function copy(
+  f: Fixture,
+  source: string,
+  extra: string[] = [],
+  env: NodeJS.ProcessEnv = pod(f),
+): Promise<void> {
   const run = await runCli(
     [
       ...base(f),
@@ -132,7 +142,7 @@ async function copy(f: Fixture, source: string, extra: string[] = []): Promise<v
       "--created-by-call",
       CALL_ID,
     ],
-    pod(f),
+    env,
     f.root,
   );
   assert.equal(run.code, 0, run.stderr);
@@ -171,7 +181,7 @@ function forkAtIndexOf(meta: Record<string, unknown> | null | undefined): unknow
 // ─── the negative: RED until the fix ────────────────────────────────────────────────────────────────
 
 for (const shape of ["user-and-partial", "user-only"] as const) {
-  test(`2def626e (RED until the fix): copy-all at a completed turn while the source starts the next holds exactly the completed turns in both layers — next turn ${shape}`, async () => {
+  test(`2def626e: copy-all at a completed turn while the source starts the next holds exactly the completed turns in both layers — next turn ${shape}`, async () => {
     const f = makeBox({ requestMib: 4000 });
     const source = await workingSource(f, 2); // 4 entries: U A U A, all completed
     await copy(f, source); // copy-all, requested at the completed turn
@@ -200,7 +210,7 @@ for (const shape of ["user-and-partial", "user-only"] as const) {
   });
 }
 
-test("2def626e (RED until the fix): a copy-all requested WHILE the source is mid-turn ends at its last COMPLETE turn — the in-flight user prompt is not part of it", async () => {
+test("2def626e: a copy-all requested WHILE the source is mid-turn ends at its last COMPLETE turn — the in-flight user prompt is not part of it", async () => {
   const f = makeBox({ requestMib: 4000 });
   const source = await workingSource(f, 2);
   startNextTurn(f, source, "user-and-partial"); // the source is working AT the request
@@ -215,7 +225,7 @@ test("2def626e (RED until the fix): a copy-all requested WHILE the source is mid
   assert.equal(forkAtIndexOf(lastForkMeta(f)), 4);
 });
 
-test("2def626e (RED until the fix): the copy-all's record holds its messages FROM CREATION, with its cut pinned in the plan", async () => {
+test("2def626e: the copy-all's record holds its messages FROM CREATION, with its cut pinned in the plan", async () => {
   const f = makeBox({ requestMib: 4000 });
   const source = await workingSource(f, 2);
   await copy(f, source);
@@ -233,6 +243,199 @@ test("2def626e (RED until the fix): the copy-all's record holds its messages FRO
   );
   assert.equal(created.acpx.sleeping?.fork?.from, source);
   assert.equal(created.acpx.sleeping?.fork?.cut?.log_index, 4, "the cut is fixed at the request");
+});
+
+test("2def626e: an agent's SELF-fork (`acpx sessions copy --from <self>`, no cut) run inside its own running turn ends at its last COMPLETE turn", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  const source = await workingSource(f, 2);
+  // The agent is mid-turn: the turn that asks for the fork is the running one.
+  startNextTurn(f, source, "user-and-partial");
+  // The agent's own shell: its identity, as acpx hands every harness it starts (umq-rig `asAgent`).
+  await copy(f, source, [], pod(f, asAgent(f, { ACPX_SESSION_RECORD_ID: source })));
+  const created = readRecord(f, RECORD_ID) as CopyRecord;
+  assert.equal(
+    created.forked_at_message_index,
+    4,
+    "the self-fork does not take its own running turn",
+  );
+  assert.equal(created.acpx.sleeping?.fork?.cut?.log_index, 4);
+  startNextTurn(f, source, "user-and-partial"); // the running turn keeps growing until the copy wakes
+  await wake(f);
+  const woken = readRecord(f, RECORD_ID) as CopyRecord;
+  assert.equal(woken.forked_at_message_index, 4);
+  assert.equal(forkAtIndexOf(lastForkMeta(f)), 4, "the harness is cut where the record is");
+});
+
+// The ruling's "a never-run source is refused FORK_SOURCE_SLEEPING at the request": what holds is the refusal AT
+// THE REQUEST with nothing created. It comes from the PRE-EXISTING check every copy form passes first
+// (`command-handlers.ts` `assertCopyableSource`, UMQ K7 §6.3, already at f77a897a), whose message names it
+// `nothing to copy yet — it has never run`; the dispatch this fix changes is never reached for such a source.
+test("2def626e: a full copy of a NEVER-RUN session is refused AT THE REQUEST; nothing is created", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  // Never run = a pod-mode create that has not woken yet: a sleeping record with no adapter session id.
+  const created = await runCli([...base(f), "sessions", "new"], pod(f), f.root);
+  assert.equal(created.code, 0, created.stderr);
+  const neverRun = (
+    JSON.parse(created.stdout.trim().split("\n").at(-1) ?? "{}") as { acpxRecordId: string }
+  ).acpxRecordId;
+  assert.equal(
+    (readRecord(f, neverRun) as CopyRecord).acp_session_id,
+    "",
+    "control: the source never ran",
+  );
+  const run = await runCli(
+    [
+      ...base(f),
+      "sessions",
+      "copy",
+      "--from",
+      neverRun,
+      "--record-id",
+      RECORD_ID,
+      "--created-by-call",
+      CALL_ID,
+    ],
+    pod(f),
+    f.root,
+  );
+  assert.notEqual(run.code, 0, run.stdout);
+  assert.match(run.stdout + run.stderr, /nothing to copy yet — it has never run/u);
+  assert.equal(fs.existsSync(recordPath(f, RECORD_ID)), false, "no record was created");
+});
+
+// ─── Claude: both layers end at turn k, never after the running turn's synthetic close ─────────────
+//
+// Measured on staging (W4, 10 of 10): a Claude copy-all of a working source carried the UNFINISHED turn in
+// both layers — acpx a partial Agent entry (ToolUse, no final text), Claude's transcript user, tool_use,
+// tool_result and a SYNTHETIC assistant "No response requested." that Claude Code adds to close it. The fix
+// pins the Claude anchor at the request: the uuid of the last COMPLETE turn's reply, before the running
+// turn's user entry. The first wake forks Claude's transcript AT that uuid (`forkCutForSleepingSession` →
+// `materializeAnchoredFork`), so the anchor pinned here decides Claude's layer. ⚠️ The rig has no Claude
+// file fork to run that wake; the row asserts the pinned plan, which is what the wake executes.
+
+const CLAUDE_SOURCE = "2def626e-0000-4000-8000-0000000c1a0d";
+const CLAUDE_ACP = "c1a0de00-0000-4000-8000-000000000001";
+
+function claudeEntry(kind: "user" | "agent", n: number, partial = false): Record<string, unknown> {
+  return kind === "user"
+    ? { User: { id: `u-${n}`, content: [{ Text: `FACT-${n}` }], claude_uuid: `c-${n}` } }
+    : {
+        Agent: {
+          content: partial
+            ? [
+                {
+                  ToolUse: {
+                    id: `tool-${n}`,
+                    name: "Bash",
+                    raw_input: "{}",
+                    input: {},
+                    is_input_complete: true,
+                  },
+                },
+              ]
+            : [{ Text: `OK ${n}` }],
+          tool_results: {},
+          claude_uuid: `c-${n}`,
+        },
+      };
+}
+
+/** A Claude source: 2 COMPLETE turns in its log (c-0..c-3), its running turn (c-4, c-5 partial) inline. */
+function writeWorkingClaudeSource(f: Fixture, agentCommand: string): void {
+  const dir = path.join(f.root, ".acpx", "sessions");
+  const cwd = path.join(f.root, "work");
+  const logged = [
+    claudeEntry("user", 0),
+    claudeEntry("agent", 1),
+    claudeEntry("user", 2),
+    claudeEntry("agent", 3),
+  ];
+  const payload = logged.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+  fs.writeFileSync(path.join(dir, `${CLAUDE_SOURCE}.messages.ndjson`), payload);
+  const serialized = serializeSessionRecordForDisk(
+    makeSessionRecord({
+      acpxRecordId: CLAUDE_SOURCE,
+      acpSessionId: CLAUDE_ACP,
+      agentCommand,
+      cwd,
+      messages: [claudeEntry("user", 4), claudeEntry("agent", 5, true)] as never,
+    }),
+  );
+  serialized.messages_log = { v: 1, count: 4, base_index: 0, bytes: Buffer.byteLength(payload) };
+  fs.writeFileSync(path.join(dir, `${CLAUDE_SOURCE}.json`), JSON.stringify(serialized));
+  // Claude's own layer, as W4 read it: the two complete turns, then the running one closed synthetically.
+  const transcript = transcriptJsonlPath(path.join(f.root, ".claude"), cwd, CLAUDE_ACP);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  const rows = [
+    { type: "user", uuid: "c-0", message: { content: "FACT-0" } },
+    { type: "assistant", uuid: "c-1", message: { content: [{ type: "text", text: "OK 1" }] } },
+    { type: "user", uuid: "c-2", message: { content: "FACT-2" } },
+    { type: "assistant", uuid: "c-3", message: { content: [{ type: "text", text: "OK 3" }] } },
+    { type: "user", uuid: "c-4", message: { content: "FACT-4" } },
+    {
+      type: "assistant",
+      uuid: "c-5",
+      message: { content: [{ type: "tool_use", id: "tool-5", name: "Bash", input: {} }] },
+    },
+    {
+      type: "user",
+      uuid: "c-5r",
+      message: { content: [{ type: "tool_result", tool_use_id: "tool-5", content: "ok" }] },
+    },
+    {
+      type: "assistant",
+      uuid: "c-synthetic",
+      message: { content: [{ type: "text", text: "No response requested." }] },
+    },
+  ];
+  fs.writeFileSync(transcript, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+}
+
+test("2def626e (Claude): a copy-all of a WORKING Claude source pins its cut at turn k — the anchor is the last complete reply's uuid, before the running turn's user entry and never the synthetic close", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  const claude = `${f.agent} --claude-agent-acp`;
+  writeWorkingClaudeSource(f, claude);
+  const run = await runCli(
+    [
+      "--agent",
+      claude,
+      "--cwd",
+      path.join(f.root, "work"),
+      "--approve-all",
+      "--format",
+      "json",
+      "sessions",
+      "copy",
+      "--from",
+      CLAUDE_SOURCE,
+      "--record-id",
+      RECORD_ID,
+      "--created-by-call",
+      CALL_ID,
+    ],
+    pod(f),
+    f.root,
+  );
+  assert.equal(run.code, 0, `${run.stderr}${run.stdout}`);
+  const created = readRecord(f, RECORD_ID) as CopyRecord & {
+    acpx: { sleeping?: { fork?: { cut?: { harness_anchor?: string; expect_entry?: string } } } };
+  };
+  assert.equal(created.forked_at_message_index, 4, "acpx's layer ends at turn 2");
+  const cut = created.acpx.sleeping?.fork?.cut;
+  assert.equal(cut?.log_index, 4);
+  assert.equal(
+    cut?.harness_anchor,
+    "claude-uuid:c-3",
+    "Claude's layer is cut at the last COMPLETE reply",
+  );
+  const text = sidecarText(f, RECORD_ID);
+  for (const running of ["c-4", "c-5", "c-synthetic"]) {
+    assert.equal(
+      text.includes(`"${running}"`),
+      false,
+      `the running turn (${running}) leaked into the copy`,
+    );
+  }
 });
 
 // ─── the controls: pass on dev, must keep passing after the fix ────────────────────────────────────
