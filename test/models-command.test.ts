@@ -829,6 +829,35 @@ test("the list: pi rows print the wire id; no --agent and an unavailable row kee
   });
 });
 
+test("the list: claude and codex text rows STILL print the bare id — only a source-prefixed harness prints its wire id", async () => {
+  // Scope pin (sub-HoD ruling on brick 9ced8148): this lane is pi's defect, so
+  // `availability.<agent>.modelId` reaches list TEXT only where the DESCRIPTOR's
+  // idForm is `source-prefixed`. codex's carries a fused `[rung]` and must not appear.
+  const { renderModelsListForTesting } = await import("../src/cli/models-command.js");
+  const catalogue = catalogueWith();
+  const rowLine = (text: string, id: string) =>
+    text
+      .split("\n")
+      .find((line) => line.trim().split(/\s+/).includes(id) || line.includes(`${id}[`)) ?? "";
+
+  // CONTROL: the codex row DOES carry a bracketed wire id in availability (what --json
+  // prints), so the bare line below is the list declining to print it, not the
+  // catalogue lacking one.
+  const codexRow = catalogue.models.find((model) => model.id === "gpt-5.6-sol");
+  assert.match(codexRow?.availability.codex?.modelId ?? "", /^gpt-5\.6-sol\[[a-z]+\]$/);
+
+  const codexText = renderModelsListForTesting(catalogue, { agent: "codex" });
+  const codexLine = rowLine(codexText, "gpt-5.6-sol");
+  assert.ok(codexLine.length > 0, codexText);
+  assert.match(codexLine, / gpt-5\.6-sol {2,}/);
+  assert.ok(!codexLine.includes("gpt-5.6-sol["), codexLine);
+
+  const claudeText = renderModelsListForTesting(catalogue, { agent: "claude" });
+  const claudeLine = claudeText.split("\n").find((line) => / sonnet {2,}/.test(line)) ?? "";
+  assert.ok(claudeLine.length > 0, claudeText);
+  assert.ok(!claudeLine.includes("openrouter/") && !claudeLine.includes("["), claudeLine);
+});
+
 test("claude and codex are UNCHANGED by the pi fix — real adapter command shapes, descriptor-routed", async () => {
   // ⚠️ REAL SHAPES, NOT SYNTHETIC NAMES. Measured on this box's live records
   // (00005636-… claude, 019edbeb-… codex, 00158772-… pi): each `agent_command` is

@@ -1583,6 +1583,15 @@ export function modelMechanismForAgentCommand(
 }
 
 /**
+ * The model-id FORM of a harness named by its descriptor id (what an
+ * `availability.<id>` key and `acpx models list --agent <id>` carry).
+ * `undefined` for a name the table does not declare — "acpx cannot say".
+ */
+export function modelIdFormForHarnessId(harness: string): ModelIdForm | undefined {
+  return isHarnessId(harness) ? HARNESS_FACTS[harness].model.idForm : undefined;
+}
+
+/**
  * The model-id FORM a session's `agent_command` takes on the wire (`bare` /
  * `source-prefixed`), read from the descriptor — never from an agent NAME.
  * Same `undefined` contract as its neighbours: `undefined` is "acpx cannot say".

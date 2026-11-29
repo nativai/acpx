@@ -19,6 +19,7 @@
 
 import { Command, InvalidArgumentError, Option } from "commander";
 import { resolveAcpxUiBaseUrl } from "../acp/auth-env.js";
+import { modelIdFormForHarnessId } from "../acp/harness-capabilities.js";
 import { resolveOpenRouterBoxCredential } from "../acp/openrouter-routing.js";
 import { warmCatalogueInBackground } from "../models/catalogue-warm.js";
 import {
@@ -265,17 +266,24 @@ function formatBilling(model: CatalogueModel): string {
 }
 
 /**
- * The id a row PRINTS. Under `--agent <x>` it is the id that harness accepts
- * (`availability.<x>.modelId` — `openrouter/<slug>` on pi), the same one `--json`
- * carries and brick 9ced8148 found the text rows disagreeing with; the bare
- * `model.id` stays the fallback for an unavailable row, an agent acpx has no
- * capability table for, and every listing without `--agent` (which has no harness
- * to state a form for). Never truncated when it is the wire id: a clipped id is
- * one the harness refuses.
+ * The id a row PRINTS. Under `--agent <x>` where the harness's DESCRIPTOR says its
+ * id form is `source-prefixed` (pi: `openrouter/<slug>`), it is the id that harness
+ * accepts (`availability.<x>.modelId`), the same one `--json` carries and brick
+ * 9ced8148 found the text rows disagreeing with. Everything else prints the bare
+ * `model.id` exactly as before: no `--agent` (no harness to state a form for), an
+ * unavailable row, an agent acpx has no table for, and the `bare`-form harnesses —
+ * claude, and codex whose `availability.modelId` carries a fused `[rung]` that this
+ * lane deliberately does not put into list text. Never truncated when it is the wire
+ * id: a clipped id is one the harness refuses.
  */
 function printedId(model: CatalogueModel, agentType: string | undefined): string {
   const availability = agentType ? model.availability[agentType] : undefined;
-  if (availability?.ok === true && availability.modelId !== undefined) {
+  if (
+    agentType !== undefined &&
+    modelIdFormForHarnessId(agentType) === "source-prefixed" &&
+    availability?.ok === true &&
+    availability.modelId !== undefined
+  ) {
     return availability.modelId;
   }
   return truncate(model.id, 40);
