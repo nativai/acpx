@@ -105,6 +105,12 @@ export type RoutedCallTarget = {
   sessionUrl?: string | (() => string | undefined);
   sessionName?: string;
   brick?: string;
+  /**
+   * 8dc8170f: the session's display name and brick, read only when the broker is about to be asked
+   * (`askBroker`) — a call that never asks reads nothing — and bounded by {@link LABELS_BOUND_MS}: a read
+   * that fails, hangs or answers late leaves both fields out. Wins over `sessionName` / `brick` above.
+   */
+  labels?: () => Promise<{ sessionName?: string; brick?: string }>;
 };
 
 export type RoutedCallOptions = {
@@ -452,9 +458,56 @@ function wakeOf(options: RoutedCallOptions): string | undefined {
   return options.target.harness === "utility" ? undefined : options.target.sessionId;
 }
 
+/**
+ * How long a call waits for its labels before asking the broker without them. A label is cosmetic (the pod's
+ * `session-name` / `brick` annotations), so it must never cost the call: the read is ~30 ms warm, ~60 ms cold,
+ * measured on a 1 MB / 3,078-seat store on a box whose load swings 2-4x (TE of brick 8dc8170f) — 500 ms is a
+ * several-fold margin and, against a call that waits seconds for a pod, a cheap price for the one case that
+ * hangs (a seats.json that never answers). Measured on one box's local store; a slower store would lose its
+ * labels, never the call.
+ */
+export const LABELS_BOUND_MS = 500;
+
+/** The broker truncates these to 256 characters; so do we, by code point, so a surrogate pair is never split. */
+const LABEL_MAX_CODE_POINTS = 256;
+
+/** `text` as a label: trimmed, cut to 256 code points; `undefined` when nothing is left (the field is then ABSENT). */
+function labelOf(text: string | undefined): string | undefined {
+  const trimmed = text?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const points = Array.from(trimmed);
+  return points.length > LABEL_MAX_CODE_POINTS
+    ? points.slice(0, LABEL_MAX_CODE_POINTS).join("")
+    : trimmed;
+}
+
+type Labels = { sessionName?: string; brick?: string };
+
+async function boundedLabels(read: RoutedCallTarget["labels"]): Promise<Labels> {
+  if (!read) {
+    return {};
+  }
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      read().catch((): Labels => ({})),
+      new Promise<Labels>((resolve) => {
+        timer = setTimeout(() => resolve({}), LABELS_BOUND_MS);
+      }),
+    ]);
+  } catch {
+    return {};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function brokerRequestOf(
   options: RoutedCallOptions,
   releases: Record<string, string>,
+  labels: Labels,
 ): BrokerAgentRequest {
   const { target } = options;
   // A-10: a utility pod belongs to no session and no seat — neither field is sent.
@@ -469,8 +522,17 @@ function brokerRequestOf(
     class: brokerClassOf(target.admissionClass, options.class),
     releases,
     ...sessionUrlField(target.sessionUrl),
-    ...(target.sessionName ? { sessionName: target.sessionName } : {}),
-    ...(target.brick ? { brick: target.brick } : {}),
+    ...sessionLabelFields(
+      labelOf(labels.sessionName ?? target.sessionName),
+      labelOf(labels.brick ?? target.brick),
+    ),
+  };
+}
+
+function sessionLabelFields(sessionName: string | undefined, brick: string | undefined): Labels {
+  return {
+    ...(sessionName ? { sessionName } : {}),
+    ...(brick ? { brick } : {}),
   };
 }
 
@@ -642,7 +704,8 @@ async function askBroker(options: RoutedCallOptions, callId: string): Promise<En
     wakeBoundMs: wakeBoundFor(options),
   };
   let agentsRead: BrokerAgentsResult | undefined;
-  const answer = await ensureAgentPod(options.key, brokerRequestOf(options, releases), {
+  const labels = await boundedLabels(options.target.labels);
+  const answer = await ensureAgentPod(options.key, brokerRequestOf(options, releases, labels), {
     ...brokerOptions,
     // Started WHEN the pool is at its maximum, in parallel with the rest of the wait: it must not
     // run after the wake bound (L-3).

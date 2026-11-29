@@ -42,7 +42,12 @@ export type RoutedRecord = {
   acpxRecordId: string;
   agentCommand: string;
   seatId?: string;
+  /** The record's `metadata.brick` CACHE — only `sessionLabels` reads it (the seat decides, `seat-brick.ts`). */
+  metadata?: Record<string, string>;
 };
+
+/** What the broker writes on the agent pod as its `session-name` and `brick` annotations; a field is ABSENT when unknown. */
+export type SessionLabels = { sessionName?: string; brick?: string };
 
 export type BranchDeps = {
   argv: () => string[];
@@ -52,6 +57,12 @@ export type BranchDeps = {
   readStdin: () => Promise<string>;
   resolveTarget: (classification: Classified) => Promise<string | null>;
   loadRecord: (id: string) => Promise<RoutedRecord | undefined>;
+  /**
+   * 8dc8170f: the session's display name (its SEAT's name — a record has none) and its brick, for the broker
+   * request. Called ONLY when the broker is about to be asked, and bounded there (`routed-call.ts`
+   * `LABELS_BOUND_MS`). Optional: absent ⇒ the request carries neither.
+   */
+  sessionLabels?: (record: RoutedRecord) => Promise<SessionLabels>;
   harnessOf: (agentCommand: string) => string | undefined;
   lookup: AgentPodLookup;
   /**
@@ -218,6 +229,7 @@ function sessionTarget(record: RoutedRecord, deps: BranchDeps) {
   const admissionClass = deps.admissionClass();
   const harness = deps.harnessOf(record.agentCommand) as AgentHarness;
   const sessionUrl = deps.sessionUrl;
+  const { sessionLabels } = deps;
   return {
     sessionId: record.acpxRecordId,
     ...(sessionUrl ? { sessionUrl: () => sessionUrl(record.acpxRecordId) } : {}),
@@ -229,6 +241,8 @@ function sessionTarget(record: RoutedRecord, deps: BranchDeps) {
       ? ("home" as const)
       : ("auto" as const),
     ...(admissionClass ? { admissionClass } : {}),
+    // 8dc8170f: a thunk, like `sessionUrl` — read only when the broker is about to be asked (and bounded there).
+    ...(sessionLabels ? { labels: () => sessionLabels(record) } : {}),
   };
 }
 
@@ -516,6 +530,14 @@ async function liveDeps(): Promise<BranchDeps> {
         return await persistence.resolveSessionRecord(id);
       } catch {
         return undefined;
+      }
+    },
+    sessionLabels: async (record) => {
+      try {
+        return await (await import("../session/seat-display-name.js")).seatLabelsForRecord(record);
+      } catch {
+        // a label never fails a routed call: both fields stay absent
+        return {};
       }
     },
     harnessOf: (command) => agentCommand.acpAdapterKind(command),
