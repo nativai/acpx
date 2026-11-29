@@ -83,6 +83,17 @@ async function armedVerdictRun(): Promise<boolean> {
 }
 
 async function start(): Promise<void> {
+  // ⚠️ THE ADMISSION CLASS IS CAPTURED HERE, BEFORE THE PLACEMENT STEP — NOT ONLY IN `main()`. A session in a pool
+  // pod is routed INSIDE `runPlacementStep` (the routed branch reads `declaredAdmissionClass()` for the call's
+  // target), which runs before `main()` — so a take left to `main()` had not happened: the target carried no class,
+  // `buildTransportEnv` sent none, the in-pod acpx and its owner never saw atrium's `interactive`, and the pod
+  // broker was asked as a person for every routed call (staging row (a) RED, brick 07575918). The take is
+  // idempotent (`main()`'s own call finds the variable already gone and keeps the captured value). Dynamic and
+  // only when the variable is set: an ordinary invocation loads nothing, and this entry's static graph stays light.
+  // Held by test/pod-routed-class.test.ts "routed class".
+  if (process.env.ACPX_ADMISSION_CLASS !== undefined) {
+    (await import("./capacity/admission.js")).takeAdmissionClassFromEnv();
+  }
   registerRoutedBranches();
   registerUtilityBranch();
   const outcome = (await armedVerdictRun())
