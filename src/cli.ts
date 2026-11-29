@@ -90,7 +90,7 @@ async function start(): Promise<void> {
   // broker was asked as a person for every routed call (staging row (a) RED, brick 07575918). The take is
   // idempotent (`main()`'s own call finds the variable already gone and keeps the captured value). Dynamic and
   // only when the variable is set: an ordinary invocation loads nothing, and this entry's static graph stays light.
-  // Held by test/pod-routed-branches.test.ts "routed class".
+  // Held by test/pod-routed-class.test.ts "routed class".
   if (process.env.ACPX_ADMISSION_CLASS !== undefined) {
     (await import("./capacity/admission.js")).takeAdmissionClassFromEnv();
   }
