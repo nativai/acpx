@@ -67,6 +67,7 @@ import {
   forkSourceSleepingError,
   isRecordOnlyCreate,
 } from "../pod/create-plan.js";
+import { readStreamText } from "../pod/read-stream-text.js";
 import { admitRecordOnlyCreate } from "../pod/waiting-line.js";
 import { publicReap, type ReapReport } from "../process-tree-reap.js";
 import {
@@ -76,7 +77,6 @@ import {
   PromptInputValidationError,
   textPrompt,
 } from "../prompt-content.js";
-import { readStreamText } from "../read-stream-text.js";
 import { getResolvedProfile } from "../runtime/engine/account-seam.js";
 import { isAutoSubscriptionSentinel } from "../runtime/engine/auto-subscription.js";
 import { sessionOptionsFromRecord } from "../runtime/engine/session-options.js";

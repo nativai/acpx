@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readStreamText } from "../read-stream-text.js";
 import { callerIdentityFrom } from "./caller-identity.js";
 import type { Classification, OutputMode } from "./command-classes.js";
 import { isClaudePtyCommand } from "./harness-support.js";
@@ -9,6 +8,7 @@ import {
   type BranchContext,
   type PlacementDecision,
 } from "./placement-step.js";
+import { readStreamText } from "./read-stream-text.js";
 import {
   failLikeAcpx,
   planPayload,

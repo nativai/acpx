@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readStreamText } from "../read-stream-text.js";
 import { callerIdentityFrom } from "./caller-identity.js";
 import type { Classification, OutputMode } from "./command-classes.js";
 import { isClaudePtyCommand } from "./harness-support.js";
@@ -11,6 +10,7 @@ import {
   type PlacementDecision,
 } from "./placement-step.js";
 import { testRuntimeDir } from "./placement.js";
+import { readStreamText } from "./read-stream-text.js";
 import { isRoutedCall, refuseRoutedTwice } from "./routed-twice.js";
 
 // ⚠️ NO static import — not even a type-only one — of `routed-call.ts` / `broker-client.ts` here:
