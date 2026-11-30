@@ -69,7 +69,12 @@ async function withHome(prefix: string, body: (homeDir: string) => Promise<void>
 }
 
 async function newSession(homeDir: string, agent = MOCK_AGENT): Promise<string> {
-  const run = await runCli(["--format", "json", "--agent", agent, "sessions", "new"], homeDir);
+  // A NAMED seat (brick af61569e): an unnamed one is generic, and every turn on it would open with the
+  // ⟦SEAT-UNNAMED⟧ turn-context block — the golden frames here are the undecorated wire.
+  const run = await runCli(
+    ["--format", "json", "--agent", agent, "sessions", "new", "-s", "umq-batch"],
+    homeDir,
+  );
   assert.equal(run.code, 0, run.stderr);
   return (JSON.parse(run.stdout) as { acpxRecordId: string }).acpxRecordId;
 }

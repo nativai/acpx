@@ -17,6 +17,7 @@ import {
   seatStoreUnhealthyMessage,
   sessionBaseDir,
   withSeatStoreWrite,
+  writeSessionRecord,
   type SeatBrickLink,
   type SeatRecord,
   type SeatStore,
@@ -37,7 +38,11 @@ import {
   SeatBrickReassignRequiredError,
   writeBrickLink,
 } from "../session/seat-brick-write.js";
-import { seatNameIsGeneric } from "../session/seat-display-name.js";
+import {
+  SEAT_AUTO_NAME_KEY,
+  seatNameIsGeneric,
+  withoutSeatAutoName,
+} from "../session/seat-display-name.js";
 import { isSleepingRecord, SLEEPING_TEXT } from "../session/sleeping.js";
 import type { OutputFormat, SessionRecord } from "../types.js";
 import type { ResolvedAcpxConfig } from "./config.js";
@@ -87,6 +92,15 @@ import { BRICK_UUID_RE } from "./session/brick-link.js";
  * disk (its legacy name, read only by the backfill); `RN2′` in
  * `test/seats-mutation-verbs.test.ts` asserts the holder's record is UNCHANGED by a
  * rename.
+ *
+ * **One exception, and it is not a name write (brick af61569e F1, HoD 2026-11-30):** a rename
+ * removes `metadata.seat_auto_name` — the machine-made-name marker — from every holder of the
+ * seat that carries it, right after the seat write. Without that, a person who renames a seat
+ * back to the exact machine string (`tg-…`, `X (fork)`) makes it read GENERIC again
+ * (`seatNameIsGeneric`), the ⟦SEAT-UNNAMED⟧ line returns, and the agent renames over the
+ * person's choice. Any rename therefore ends genericness for good; a later handover carries
+ * nothing. A holder WITHOUT the marker is not read-modified-written at all, so RN2′ (a
+ * person-named seat) stays byte-identical; `test/seat-name-generic.test.ts` covers the marker.
  *
  * ## 🛑 `close` KEEPS THE ROW; `delete` REMOVES IT — the one thing a writer must
  * never collapse
@@ -551,6 +565,47 @@ async function handleSeatsSetBrick(
 
 // ─── rename ──────────────────────────────────────────────────────────────────
 
+/**
+ * Brick af61569e F1 — drop `metadata.seat_auto_name` from every holder of `seatId` that carries it
+ * (the index's holders, plus the row's raw active-holder pointer), so a rename ends genericness for
+ * good: renaming back to the machine string can no longer read generic. A holder without the marker
+ * is not written. The removal goes through `writeSessionRecord`'s baseline merge — the precedent of
+ * `sessions set-metadata` — so a running owner's later write keeps it (it never changed the key).
+ * A holder whose record is gone is skipped. Returns the record ids it cleared.
+ */
+async function clearSeatAutoNameMarkers(
+  seatId: string,
+  activeHolderId: string | null,
+): Promise<string[]> {
+  const holderIds = new Set(
+    (await listSessionIndexEntries())
+      .filter((entry) => entry.seatId === seatId)
+      .map((entry) => entry.acpxRecordId),
+  );
+  if (activeHolderId !== null) {
+    holderIds.add(activeHolderId);
+  }
+  const cleared: string[] = [];
+  for (const holderId of holderIds) {
+    let record: SessionRecord;
+    try {
+      record = await resolveSessionRecord(holderId);
+    } catch (error) {
+      if (error instanceof SessionNotFoundError) {
+        continue;
+      }
+      throw error;
+    }
+    if (record.metadata?.[SEAT_AUTO_NAME_KEY] === undefined) {
+      continue;
+    }
+    record.metadata = withoutSeatAutoName(record.metadata);
+    await writeSessionRecord(record);
+    cleared.push(holderId);
+  }
+  return cleared;
+}
+
 async function handleSeatsRename(
   seatRef: string,
   nameRef: string,
@@ -566,15 +621,16 @@ async function handleSeatsRename(
       refuseUnwritableStore(store, sessionDir);
       const row = requireSeatRow(store, seatId);
       const seats = new Map(store.seats);
-      // 🛑 THE SEAT ROW, AND NOTHING ELSE. No session record is read, resolved or
-      // written anywhere on this path — see the ruling-A note in this file's header.
-      // `RN3′` goes RED the moment a holder-record write is added here.
+      // 🛑 THE SEAT ROW, AND NOTHING ELSE, inside the hold. The one record write of this verb
+      // — dropping a holder's `seat_auto_name` marker — follows it, outside the hold (header:
+      // ruling A and its F1 exception); `RN2′` stays red for any OTHER holder-record write.
       seats.set(seatId, { ...row, name });
       return {
         mutation: { kind: "write", seats } as const,
         result: { previousName: row.name, activeHolderId: row.activeHolderId },
       };
     });
+    const markerClearedFrom = await clearSeatAutoNameMarkers(seatId, renamed.activeHolderId);
     if (
       emitJsonResult(format, {
         ok: true,
@@ -584,8 +640,10 @@ async function handleSeatsRename(
         previousName: renamed.previousName ?? null,
         activeHolderId: renamed.activeHolderId,
         // Stated in the payload, not only in prose: a caller reading this verb's JSON
-        // must not infer that the holder's record moved with it.
-        holderRecordUntouched: true,
+        // must not infer that the holder's record moved with it. `false` only when a
+        // holder's `seat_auto_name` marker was dropped (F1) — never a name write.
+        holderRecordUntouched: markerClearedFrom.length === 0,
+        seatAutoNameClearedFrom: markerClearedFrom,
       })
     ) {
       return;

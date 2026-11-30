@@ -5353,8 +5353,10 @@ test("prompt preserves structured ACP prompt blocks through the queue owner", as
     const cwd = path.join(homeDir, "workspace");
     await fs.mkdir(cwd, { recursive: true });
 
+    // A NAMED seat (brick af61569e): an unnamed one is generic, and its turn would open with the
+    // ⟦SEAT-UNNAMED⟧ turn-context block ahead of the blocks this row asserts.
     const created = await runCli(
-      ["--agent", MOCK_AGENT_COMMAND, "--cwd", cwd, "sessions", "new"],
+      ["--agent", MOCK_AGENT_COMMAND, "--cwd", cwd, "sessions", "new", "-s", "structured-blocks"],
       homeDir,
     );
     assert.equal(created.code, 0, created.stderr);
