@@ -260,3 +260,109 @@ test("370f C2 (codex control, the fused [rung]): the first turn's model is what 
     assert.equal(out.firstModel(out.messages[0]), out.storedModel);
   });
 });
+
+// ─── TE rows (independent test-engineer, brick 370fb13b) — cases nobody listed ───────────────────
+// Each row asserts the property the fix exists for: the model on the create's first message is the
+// model the create stored. TE1 is the one control above C1/C2 that DISCRIMINATES: C1 (`sonnet`) and C2
+// (`gpt-5.6-sol[medium]`) are typed exactly as stored, so they hold with or without the fix.
+
+function firstSessionOptions(m: RecordedRequest | undefined): Record<string, unknown> | undefined {
+  return (m?.body as { task_options?: { sessionOptions?: Record<string, unknown> } } | undefined)
+    ?.task_options?.sessionOptions;
+}
+
+test("370f TE1 (claude, DISCRIMINATING): `claude-subscription:sonnet` is stored as `sonnet` and the first turn carries `sonnet`, never the prefixed spelling", async () => {
+  await withRig({}, async (rig) => {
+    const out = await create(rig, ["--model", "claude-subscription:sonnet"], "claude", [
+      "--prompt",
+      "go",
+    ]);
+    assert.equal(out.storedModel, "sonnet", "the create resolved the source prefix away");
+    assert.equal(out.messages.length, 1);
+    assert.equal(out.firstModel(out.messages[0]), "sonnet");
+  });
+});
+
+test("370f TE2 (codex stands aside): `--model gpt-5.6-sol --reasoning-effort high` — the first turn carries no rung the record does not hold", async () => {
+  await withRig({}, async (rig) => {
+    const out = await create(
+      rig,
+      ["--model", "gpt-5.6-sol", "--reasoning-effort", "high"],
+      "codex",
+      ["--prompt", "go"],
+    );
+    assert.equal(out.messages.length, 1);
+    assert.equal(out.firstModel(out.messages[0]), out.storedModel);
+  });
+});
+
+test("370f TE3 (pi + --reasoning-effort beside --model): the first turn carries the composed id; the effort stays the record's", async () => {
+  await withRig({}, async (rig) => {
+    const out = await create(rig, ["--model", BARE, "--reasoning-effort", "high"], "pi", [
+      "--prompt",
+      "go",
+    ]);
+    assert.equal(out.storedModel, PREFIXED);
+    assert.equal(out.messages.length, 1);
+    const first = firstSessionOptions(out.messages[0]);
+    assert.equal(first?.model, PREFIXED, "the model follows the record");
+    // The record holds the effort; the queued first turn carries none, so the owner's merge keeps the
+    // record's value — effort cannot diverge from the record on this path.
+    const record = JSON.parse(
+      fs.readFileSync(path.join(rig.f.root, ".acpx", "sessions", `${out.id}.json`), "utf8"),
+    ) as { acpx?: { session_options?: { effort?: string } } };
+    assert.equal(record.acpx?.session_options?.effort, "high", "the record holds the effort");
+    assert.equal(first?.reasoningEffort, undefined, "the first turn carries no effort of its own");
+  });
+});
+
+test("370f TE4 (pi, whitespace around the id): ` <bare> ` is composed on the record and the first turn alike", async () => {
+  await withRig({}, async (rig) => {
+    const out = await create(rig, ["--model", ` ${BARE} `], "pi", ["--prompt", "go"]);
+    assert.equal(out.storedModel, PREFIXED);
+    assert.equal(out.firstModel(out.messages[0]), PREFIXED);
+  });
+});
+
+test("370f TE5 (pi, --model + --from + first prompt): refused before anything exists — no record, nothing queued, so no first turn can carry a model", async () => {
+  await withRig({}, async (rig) => {
+    const parent = await create(rig, ["--model", PREFIXED], "pi", []);
+    const sessionsDir = path.join(rig.f.root, ".acpx", "sessions");
+    const recordsBefore = fs
+      .readdirSync(sessionsDir)
+      .filter((n) => /^[0-9a-f-]{36}\.json$/u.test(n));
+    const { f } = rig;
+    const run = await runCli(
+      createArgs(f, ["--model", BARE], "pi", ["--from", parent.id, "--prompt", "go"]),
+      podEnv(f),
+      path.join(f.root, "work"),
+    );
+    assert.equal(run.code, 2, `${run.stderr}\n${run.stdout}`);
+    assert.match(`${run.stdout}${run.stderr}`, /cannot be combined with --from/u);
+    const recordsAfter = fs
+      .readdirSync(sessionsDir)
+      .filter((n) => /^[0-9a-f-]{36}\.json$/u.test(n));
+    assert.deepEqual(recordsAfter.toSorted(), recordsBefore.toSorted(), "no record was created");
+    assert.equal(
+      rig.atrium.requests.filter((r) => r.url.includes("/message")).length,
+      0,
+      "nothing was queued",
+    );
+  });
+});
+
+test("370f TE7 (json output): the pi bare create with a first prompt still answers one parseable line naming the record and promptQueued", async () => {
+  await withRig({}, async (rig) => {
+    const { f } = rig;
+    const run = await runCli(
+      createArgs(f, ["--model", BARE], "pi", ["--prompt", "go"]),
+      podEnv(f),
+      path.join(f.root, "work"),
+    );
+    assert.equal(run.code, 0, run.stderr);
+    const lines = run.stdout.trim().split("\n");
+    const last = JSON.parse(lines.at(-1) ?? "{}") as Record<string, unknown>;
+    assert.match(String(last.acpxRecordId), /^[0-9a-f-]{36}$/u);
+    assert.equal(last.promptQueued, true, run.stdout);
+  });
+});
