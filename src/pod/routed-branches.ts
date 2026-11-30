@@ -10,6 +10,7 @@ import {
   type PlacementDecision,
 } from "./placement-step.js";
 import { testRuntimeDir } from "./placement.js";
+import { readStreamText } from "./read-stream-text.js";
 import { isRoutedCall, refuseRoutedTwice } from "./routed-twice.js";
 
 // ⚠️ NO static import — not even a type-only one — of `routed-call.ts` / `broker-client.ts` here:
@@ -521,13 +522,7 @@ async function liveDeps(): Promise<BranchDeps> {
     env: process.env,
     cwd: () => process.cwd(),
     isTty: () => process.stdin.isTTY,
-    readStdin: async () => {
-      let data = "";
-      for await (const chunk of process.stdin) {
-        data += String(chunk);
-      }
-      return data;
-    },
+    readStdin: () => readStreamText(process.stdin),
     resolveTarget: (classification) => resolveTargetRecordId(classification.target),
     loadRecord: async (id) => {
       try {

@@ -8,6 +8,7 @@ import {
   type BranchContext,
   type PlacementDecision,
 } from "./placement-step.js";
+import { readStreamText } from "./read-stream-text.js";
 import {
   failLikeAcpx,
   planPayload,
@@ -311,13 +312,7 @@ async function liveUtilityDeps(): Promise<UtilityDeps> {
     env: process.env,
     cwd: () => process.cwd(),
     isTty: () => process.stdin.isTTY,
-    readStdin: async () => {
-      let data = "";
-      for await (const chunk of process.stdin) {
-        data += String(chunk);
-      }
-      return data;
-    },
+    readStdin: () => readStreamText(process.stdin),
     agentCommandOf: async (classification, argv) => {
       const override = flagValue(argv, "--agent")?.trim();
       if (override) {

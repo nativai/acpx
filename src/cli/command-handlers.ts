@@ -67,6 +67,7 @@ import {
   forkSourceSleepingError,
   isRecordOnlyCreate,
 } from "../pod/create-plan.js";
+import { readStreamText } from "../pod/read-stream-text.js";
 import { admitRecordOnlyCreate } from "../pod/waiting-line.js";
 import { publicReap, type ReapReport } from "../process-tree-reap.js";
 import {
@@ -303,11 +304,7 @@ function loadOutputRenderModule(): Promise<OutputRenderModule> {
 }
 
 async function readPromptInputFromStdin(): Promise<string> {
-  let data = "";
-  for await (const chunk of process.stdin) {
-    data += String(chunk);
-  }
-  return data;
+  return await readStreamText(process.stdin);
 }
 
 async function readPrompt(
