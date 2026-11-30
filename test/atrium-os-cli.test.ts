@@ -476,7 +476,9 @@ test("T10 a missing stored path falls back to the box default, says so once, and
   await withFixture(async (f) => {
     const box = await prepareBox(f);
     const c = makeOsRoot(f.osBase, "C");
-    const id = await create(f, ["--os", c], boxEnv(f));
+    // A NAMED seat (brick af61569e): an unnamed one is generic, so every turn would also carry the
+    // ⟦SEAT-UNNAMED⟧ turn context — this row is about the OS notice, not about naming.
+    const id = await create(f, ["--os", c, "-s", "t10-fallback"], boxEnv(f));
     await fs.rm(path.join(c, "agents.md"));
 
     const first = await prompt(f, id, "echo hi", boxEnv(f), "30");
@@ -501,7 +503,9 @@ test("T10 recovery: once the path is back, the next agent start applies it and c
   await withFixture(async (f) => {
     await prepareBox(f);
     const c = makeOsRoot(f.osBase, "C");
-    const id = await create(f, ["--os", c], boxEnv(f));
+    // A NAMED seat (brick af61569e): an unnamed one is generic, so every turn would also carry the
+    // ⟦SEAT-UNNAMED⟧ turn context — this row is about the OS notice, not about naming.
+    const id = await create(f, ["--os", c, "-s", "t10-recovery"], boxEnv(f));
     await fs.rm(path.join(c, "agents.md"));
     assert.equal((await prompt(f, id, "echo hi", boxEnv(f))).code, 0);
     assert.ok((await metadataOf(f, id)).atrium_os_fallback);
@@ -520,7 +524,9 @@ test("T18/T19 a failed primer render creates the session (real directory: alarm 
     const failing = boxEnv(f, {
       ACPX_SESSION_PRIMER_COMMAND: path.join(f.osBase, "no-such-primer.sh"),
     });
-    const id = await create(f, [], failing);
+    // A NAMED seat (brick af61569e): an unnamed one is generic, so every turn would also carry the
+    // ⟦SEAT-UNNAMED⟧ turn context — this row is about the OS notice, not about naming.
+    const id = await create(f, ["-s", "t18-primer"], failing);
     const stamped = (await metadataOf(f, id)).atrium_os_primer_error;
     assert.match(stamped ?? "", /^\d{4}-\d{2}-\d{2}T\S+ (spawn failed|exec error)/);
 
@@ -637,7 +643,9 @@ test("G2 a stored atrium_os_primer_error reaches the FIRST owner turn of a codex
     await prepareBox(f);
     const create = async (): Promise<string> => {
       const result = await runCli(
-        ["--cwd", f.cwd, "--format", "json", "codex", "sessions", "new"],
+        // A NAMED seat (brick af61569e): on an unnamed one every turn would also carry the
+        // ⟦SEAT-UNNAMED⟧ line, and the NEGATIVE below asserts an empty turn context.
+        ["--cwd", f.cwd, "--format", "json", "codex", "sessions", "new", "-s", "g2-codex"],
         f.home,
         boxEnv(f),
       );
