@@ -431,33 +431,34 @@ async function createLeg(rig: Rig, env: NodeJS.ProcessEnv) {
   return { stored: record.acpx?.session_options?.model, body };
 }
 
-test("370f L1: a bare Pi id + --prompt in pod mode queues the COMPOSED id (or none) from a control shell AND from inside an agent's session", async () => {
-  // leg (b) — inside an agent's session: the routed path, the one that carries task_options.
+test("370f L1b: a bare Pi id + --prompt in pod mode, from INSIDE an agent's session (the routed path) — the queued first message carries the COMPOSED id or none", async () => {
   await withRig({}, async (rig) => {
     const agent = await createLeg(rig, AGENT_IDENTITY);
-    assert.equal(agent.stored, PREFIXED, "(b) the record holds the composed id");
-    assert.ok(agent.body.task_options !== undefined || agent.body.text !== undefined);
-    const model = agent.body.task_options?.sessionOptions?.model;
-    assert.ok(
-      model === undefined || model === PREFIXED,
-      `(b) agent leg: first-turn model must be the composed id or none, got ${String(model)}`,
-    );
+    assert.equal(agent.stored, PREFIXED, "the record holds the composed id");
+    assert.equal(agent.body.text, "do the work");
     assert.notEqual(
       agent.body.from,
       "acpx:first-message",
-      "(b) went the agent-send route, not the notice",
+      "went the agent-send route, not the notice",
+    );
+    const model = agent.body.task_options?.sessionOptions?.model;
+    assert.ok(
+      model === undefined || model === PREFIXED,
+      `agent leg: first-turn model must be the composed id or none, got ${String(model)}`,
     );
   });
-  // leg (a) — a control shell: no caller, so the activation-notice path (no task_options on the wire).
+});
+
+test("370f L1a: the same create from a CONTROL SHELL (no ACPX_SESSION_* / seat / parent env; the activation-notice path) — the queued first message carries the COMPOSED id or none", async () => {
   await withRig({}, async (rig) => {
     const control = await createLeg(rig, controlShellEnv(rig.atrium.url));
-    assert.equal(control.stored, PREFIXED, "(a) the record holds the composed id");
-    assert.equal(control.body.from, "acpx:first-message", "(a) went the first-message notice path");
+    assert.equal(control.stored, PREFIXED, "the record holds the composed id");
+    assert.equal(control.body.from, "acpx:first-message", "went the first-message notice path");
     assert.equal(control.body.text, "do the work");
     const model = control.body.task_options?.sessionOptions?.model;
     assert.ok(
       model === undefined || model === PREFIXED,
-      `(a) control leg: first-turn model must be the composed id or none, got ${String(model)}`,
+      `control leg: first-turn model must be the composed id or none, got ${String(model)}`,
     );
   });
 });
