@@ -4071,9 +4071,10 @@ async function queueFirstTurn(
   kind: MessageLedgerKind,
   command: Command,
   config: ResolvedAcpxConfig,
+  createdModel?: string,
 ): Promise<FirstTurnOutcome> {
   try {
-    await deliverHandoffPrompt(created, firstTurn.prompt, kind, command, config);
+    await deliverHandoffPrompt(created, firstTurn.prompt, kind, command, config, createdModel);
     if (resolveGlobalFlags(command, config).format === "text") {
       // Names the file actually sent (TE F2): the line a caller reads to catch a wrong brief.
       const from = firstTurn.source ? ` (from ${firstTurn.source})` : "";
@@ -4386,12 +4387,8 @@ export async function handleSessionsNew(
     return;
   }
 
-  const { created, agentName, globalFlags, requestedCwd } = await createSessionFromNewFlags(
-    explicitAgentName,
-    flags,
-    command,
-    config,
-  );
+  const { created, agentName, globalFlags, requestedCwd, createdModel } =
+    await createSessionFromNewFlags(explicitAgentName, flags, command, config);
   const { printCreatedSessionBanner, printNewSessionByFormat } = await loadOutputRenderModule();
 
   printCreatedSessionBanner(created, agentName, globalFlags.format, globalFlags.jsonStrict);
@@ -4404,7 +4401,7 @@ export async function handleSessionsNew(
   // first turn starts through the owner's ordinary turn path — context alarm, pending-cancel
   // handling (bf3a4533) and the message ledger included. Never a side path.
   const outcome = firstTurn
-    ? await queueFirstTurn(created, firstTurn, "prompt", command, config)
+    ? await queueFirstTurn(created, firstTurn, "prompt", command, config, createdModel)
     : undefined;
   printNewSessionByFormat(created, globalFlags.format, outcome, requestedCwd);
 }
@@ -4424,6 +4421,12 @@ async function createSessionFromNewFlags(
   agentName: string;
   globalFlags: GlobalFlags;
   requestedCwd?: string;
+  /**
+   * The `--model` this create WROTE (validated, resolved, composed) — `undefined` when validation
+   * stood aside and the flag went to the record as typed. The create's first turn carries this and
+   * never the raw flag (brick 370fb13b).
+   */
+  createdModel: string | undefined;
 }> {
   const globalFlags = resolveGlobalFlags(command, config);
   validateExplicitCredentialFlags(globalFlags);
@@ -4535,6 +4538,7 @@ async function createSessionFromNewFlags(
     agentName: effectiveAgent.agentName,
     globalFlags,
     requestedCwd: effectiveAgent.requestedCwd,
+    createdModel: validatedModel,
   };
 }
 
@@ -4923,14 +4927,29 @@ function ledgerTargetOf(created: SessionRecord): { session: string; seat: string
   return { session: created.acpxRecordId, seat: created.seatId ?? null };
 }
 
+/**
+ * brick 370fb13b — the flags a create's FIRST TURN is delivered with. The turn re-reads the raw
+ * command line, so a `--model` the create validated and COMPOSED (pi: `openrouter/<id>`, brick
+ * 9ced8148) would ride the first message as typed, and the owner — which applies a per-turn model
+ * and refuses one the harness never advertised — would fail a turn on the very id the record
+ * already holds. When the create resolved a model, the first turn carries THAT one (the same value
+ * the record stores, so the owner's per-turn merge is a no-op); when validation stood aside
+ * (`undefined`: raw `--agent`, a cold cache, an unenumerated harness) the flag was written as typed
+ * and the first turn carries it as typed.
+ */
+function firstTurnGlobalFlags(globalFlags: GlobalFlags, createdModel: string | undefined) {
+  return createdModel === undefined ? globalFlags : { ...globalFlags, model: createdModel };
+}
+
 async function deliverHandoffPrompt(
   created: SessionRecord,
   prompt: PromptInput,
   kind: MessageLedgerKind,
   command: Command,
   config: ResolvedAcpxConfig,
+  createdModel?: string,
 ): Promise<void> {
-  const globalFlags = resolveGlobalFlags(command, config);
+  const globalFlags = firstTurnGlobalFlags(resolveGlobalFlags(command, config), createdModel);
   validateExplicitCredentialFlags(globalFlags);
   const permissionMode = resolvePermissionMode(globalFlags, config.defaultPermissions);
   const permissionPolicy = await resolvePermissionPolicyFromFlags(globalFlags);
