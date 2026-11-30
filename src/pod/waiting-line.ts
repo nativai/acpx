@@ -48,8 +48,42 @@ export function waitingLineRefusalError(refusal: WaitingLineRefusal): CapacityRe
   return agentCapRefusal({ ...refusal, why: "waiting-line" });
 }
 
-/** C1.3 — the create gate in pod mode: never "no room", only the waiting line. */
-export async function admitRecordOnlyCreate(): Promise<void> {
+/**
+ * A SUCCESSION is never refused (brick cd28a5d5): `sessions new --from <id>` — the `sessions handover`
+ * successor included — takes no ticket in the non-pod gate while `<id>` has a LIVE owner
+ * (`capacity/admission.ts` `notGatedReason`: `successorOf` is in the live-owner census). The waiting line
+ * is the pod-mode gate, so it must stand aside under the same rule, or a handover at the overload moment
+ * it exists for would leave the outgoing agent at its context alarm with no successor.
+ *
+ * "Live owner" in pod mode is the lease store's own read-only judgement of the predecessor's lease
+ * (`readQueueOwnerLiveness` — a fresh pod heartbeat, or the control pod's death proof answering
+ * `exists`), never the non-pod `/proc` census: an owner in another pod has no pid here. Only `alive ===
+ * true` stands the line aside; `false` (gone) and `null` ("cannot be told") leave the create gated, like
+ * the census, which counts only an owner it VERIFIED live. The lease store is imported inside the branch,
+ * so a create without `--from` loads nothing new.
+ */
+export async function predecessorOwnerIsLive(successorOf: string | undefined): Promise<boolean> {
+  if (successorOf === undefined) {
+    return false;
+  }
+  try {
+    const { readQueueOwnerLiveness } = await import("../cli/queue/lease-store.js");
+    return (await readQueueOwnerLiveness(successorOf)).alive === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * C1.3 — the create gate in pod mode: never "no room", only the waiting line — which a succession
+ * (a `--from` predecessor with a live owner, {@link predecessorOwnerIsLive}) is exempt from.
+ * ⚠️ `successorOf` is `--from`'s record id and NOTHING else: copy, fork, by-the-way and `--from-template`
+ * are not successions and call this without it (`admitCopyCreate`).
+ */
+export async function admitRecordOnlyCreate(options: { successorOf?: string } = {}): Promise<void> {
+  if (await predecessorOwnerIsLive(options.successorOf)) {
+    return;
+  }
   const refusal = await waitingLineRefusal();
   if (refusal) {
     throw waitingLineRefusalError(refusal);
