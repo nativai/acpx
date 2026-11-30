@@ -366,3 +366,98 @@ test("370f TE7 (json output): the pi bare create with a first prompt still answe
     assert.equal(last.promptQueued, true, run.stdout);
   });
 });
+
+// ─── brick 370fb13b, reopened (authority #19): the SAME create from a control shell and from inside an agent ───
+//
+// Which path each leg takes through `deliverHandoffPrompt` (src/cli/command-handlers.ts):
+//   both legs   → `isRecordOnlyCreate()` (pod placement, no pod file) → `postFirstMessageToAtrium`;
+//   (b) agent   → `resolveLedgerCaller()` finds ACPX_SESSION_URL / ACPX_SESSION_RECORD_ID and `readAtriumJson()`
+//                 finds a fresh atrium.json → `runRoutedPrompt` with `routedTaskOptions(...)`: the message carries
+//                 `task_options.sessionOptions.model` — the only place a raw `--model` could ride (the 370f defect);
+//   (a) control → no caller → `deliverActivationNotice`: POST `{text, from:"acpx:first-message"}` to the
+//                 internal origin — a body with NO `task_options` at all, so no model of any kind can ride it.
+// `maybeRouteAgentPrompt` is NOT reached by either leg in pod mode (it is the non-pod branch below the
+// `isRecordOnlyCreate()` return).
+
+/** The identity an agent's own shell carries into an `acpx … sessions new`. */
+const AGENT_IDENTITY: NodeJS.ProcessEnv = {
+  ACPX_SESSION_URL: SESSION_URL,
+  ACPX_SESSION_NAME: "an agent",
+  ACPX_SEAT_URL: "https://atrium.example.test/?seat=11111111-1111-4111-8111-111111111111",
+  ACPX_SESSION_RECORD_ID: "5e55c0de-0000-4000-8000-0000000000aa",
+};
+
+/** A control shell: no caller identity at all, as atrium's `withoutCallerIdentity` and a person's terminal have it. */
+function controlShellEnv(atriumUrl: string): NodeJS.ProcessEnv {
+  const gone = Object.fromEntries(
+    [
+      "ACPX_SESSION_URL",
+      "ACPX_SESSION_NAME",
+      "ACPX_SEAT_URL",
+      "ACPX_SESSION_RECORD_ID",
+      "ACPX_PARENT_SESSION_URL",
+      "ACPX_PARENT_SEAT_URL",
+    ].map((name) => [name, undefined]),
+  );
+  // The notice has no atrium.json to find: it resolves the internal origin from this variable.
+  return { ...gone, ACPX_UI_INTERNAL_URL: atriumUrl };
+}
+
+async function createLeg(rig: Rig, env: NodeJS.ProcessEnv) {
+  const { f, atrium } = rig;
+  const full = podEnv(f, env);
+  for (const [name, value] of Object.entries(full)) {
+    if (value === undefined) {
+      delete full[name];
+    }
+  }
+  const run = await runCli(
+    createArgs(f, ["--model", BARE], "pi", ["--prompt", "do the work"]),
+    full,
+    path.join(f.root, "work"),
+  );
+  assert.equal(run.code, 0, `${run.stderr}\n${run.stdout}`);
+  const created = JSON.parse(run.stdout.trim().split("\n").at(-1) ?? "{}") as Created;
+  const record = JSON.parse(
+    fs.readFileSync(path.join(f.root, ".acpx", "sessions", `${created.acpxRecordId}.json`), "utf8"),
+  ) as { acpx?: { session_options?: { model?: string } } };
+  const messages = atrium.requests.filter((r) => r.url.includes("/message"));
+  assert.equal(messages.length, 1, "exactly one first message was queued in atrium");
+  const body = messages[0]?.body as {
+    from?: string;
+    text?: string;
+    task_options?: FirstMessageOptions;
+  };
+  return { stored: record.acpx?.session_options?.model, body };
+}
+
+test("370f L1: a bare Pi id + --prompt in pod mode queues the COMPOSED id (or none) from a control shell AND from inside an agent's session", async () => {
+  // leg (b) — inside an agent's session: the routed path, the one that carries task_options.
+  await withRig({}, async (rig) => {
+    const agent = await createLeg(rig, AGENT_IDENTITY);
+    assert.equal(agent.stored, PREFIXED, "(b) the record holds the composed id");
+    assert.ok(agent.body.task_options !== undefined || agent.body.text !== undefined);
+    const model = agent.body.task_options?.sessionOptions?.model;
+    assert.ok(
+      model === undefined || model === PREFIXED,
+      `(b) agent leg: first-turn model must be the composed id or none, got ${String(model)}`,
+    );
+    assert.notEqual(
+      agent.body.from,
+      "acpx:first-message",
+      "(b) went the agent-send route, not the notice",
+    );
+  });
+  // leg (a) — a control shell: no caller, so the activation-notice path (no task_options on the wire).
+  await withRig({}, async (rig) => {
+    const control = await createLeg(rig, controlShellEnv(rig.atrium.url));
+    assert.equal(control.stored, PREFIXED, "(a) the record holds the composed id");
+    assert.equal(control.body.from, "acpx:first-message", "(a) went the first-message notice path");
+    assert.equal(control.body.text, "do the work");
+    const model = control.body.task_options?.sessionOptions?.model;
+    assert.ok(
+      model === undefined || model === PREFIXED,
+      `(a) control leg: first-turn model must be the composed id or none, got ${String(model)}`,
+    );
+  });
+});
