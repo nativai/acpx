@@ -156,11 +156,8 @@ async function create(
     storedModel: record.acpx?.session_options?.model,
     messages,
     firstModel: (m: RecordedRequest | undefined): string | undefined =>
-      (
-        (m?.body as { task_options?: FirstMessageOptions } | undefined)?.task_options as
-          | FirstMessageOptions
-          | undefined
-      )?.sessionOptions?.model,
+      (m?.body as { task_options?: FirstMessageOptions } | undefined)?.task_options?.sessionOptions
+        ?.model,
   };
 }
 
