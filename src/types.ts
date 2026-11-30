@@ -292,6 +292,13 @@ export type CapacityRefusalDetail = {
    * progress lines and warnings before it.
    */
   tokenLine?: string;
+  /**
+   * `admission_busy` of the pod plane only (brick 9c316c74 F4): WHICH leg of "the broker or the Kubernetes API server
+   * did not answer" refused — one of `ADMISSION_BUSY_LEGS` (`src/pod/pod-refusal.ts`; `admissionBusyLegOf` reads it
+   * back as that union). A plain string here because `types.ts` is the wire shape and cannot import from the pod
+   * plane. Never on the token line: the line is byte-identical to what it was before the field existed.
+   */
+  detail?: string;
 };
 
 /**
