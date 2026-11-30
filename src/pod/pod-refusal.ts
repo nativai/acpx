@@ -378,10 +378,12 @@ export class RoutedCallError extends AcpxOperationalError {
     callId: string;
     /** `release_unresolved` only (C9): the tool whose link could not be resolved. */
     tool?: string;
+    /** A sentence AFTER the token line (b10cf6a3: `closeNotClosedNote`); the token line and `stderrLine` never carry it. */
+    sentence?: string;
   }) {
     const tool = params.tool === undefined ? "" : ` tool=${params.tool}`;
     const line = `acpx: ROUTED outcome=${params.outcome} reason=${params.reason}${tool} call_id=${params.callId}`;
-    super(line, {
+    super(params.sentence === undefined ? line : `${line}\n${params.sentence}`, {
       outputCode: "RUNTIME",
       detailCode: `routed-${params.outcome}`,
       origin: "cli",
@@ -393,4 +395,38 @@ export class RoutedCallError extends AcpxOperationalError {
     this.callId = params.callId;
     this.tool = params.tool;
   }
+}
+
+/**
+ * brick b10cf6a3 — a routed `sessions close` that did NOT run says so in a second sentence: the session is NOT closed, its
+ * record is unchanged, repeat the close. Both shapes a close meets in a pod that is ending or cannot be reached carry it:
+ * a `CapacityRefusedError` (`REFUSED pod_starting phase=turnover`, `nothing_started=true`) and a `RoutedCallError` with
+ * `outcome=not_run` (`agent_unreachable`, its delete not confirmed). ⚠️ THE TOKEN LINE, `stderrLine`, the exit code, the
+ * reason and every `detail` field but `message` stay BYTE-IDENTICAL — atrium finds the line by its head and the code
+ * (A-53, A-79). An `outcome=unknown` call (a deadline, a broken connection) MAY have closed the session and is returned
+ * as it is: "NOT closed" would be a guess there. Anything that is neither is returned as it is.
+ * `test/close-truth.test.ts` holds each of these.
+ */
+export function closeNotClosedNote(error: unknown, sessionId: string): unknown {
+  const note =
+    `acpx: session ${sessionId} was NOT closed and its record is unchanged; ` +
+    `repeat \`acpx sessions close --session-id ${sessionId}\`.`;
+  if (error instanceof CapacityRefusedError) {
+    const sentence = `${error.message.slice(error.stderrLine.length + 1)} ${note}`;
+    return new CapacityRefusedError({
+      tokenLine: error.stderrLine,
+      sentence,
+      detail: { ...error.capacityRefusal, message: sentence },
+    });
+  }
+  if (error instanceof RoutedCallError && error.outcome === "not_run") {
+    return new RoutedCallError({
+      outcome: "not_run",
+      reason: error.reason,
+      callId: error.callId,
+      ...(error.tool === undefined ? {} : { tool: error.tool }),
+      sentence: note,
+    });
+  }
+  return error;
 }
