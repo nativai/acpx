@@ -118,6 +118,11 @@ type MockAgentOptions = {
    */
   logConfigOptionOps?: boolean;
   /**
+   * brick a3e0ca0c — also log `session/set_mode` (with its `modeId`, accepted or not) to the operation
+   * log. Opt-in for the same reason as `logConfigOptionOps`: rows asserting an exact method list.
+   */
+  logModeOps?: boolean;
+  /**
    * brick e0fc06d8 — `--push-config-on-set-model`: after a successful `session/set_model`, push
    * `config_option_update` with the full rebuilt list, as claude-agent-acp 356a1ed and pi-acp do.
    * Opt-in so every existing operation-log row stays byte-identical.
@@ -578,6 +583,7 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
   let envDumpExtra: string[] | undefined;
   let operationLogFile: string | undefined;
   let logConfigOptionOps = false;
+  let logModeOps = false;
   let parkConcurrentPrompts = false;
   let withdrawParkedOnCancel = false;
   let pushConfigOnSetModel = false;
@@ -783,6 +789,11 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
       continue;
     }
 
+    if (token === "--log-mode-ops") {
+      logModeOps = true;
+      continue;
+    }
+
     if (token === "--claude-agent-acp") {
       claudeAgentAcp = true;
       continue;
@@ -908,6 +919,7 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
     ...(envDumpExtra !== undefined ? { envDumpExtra } : {}),
     operationLogFile,
     logConfigOptionOps,
+    logModeOps,
     pushConfigOnSetModel,
     parkConcurrentPrompts,
     withdrawParkedOnCancel,
@@ -1768,6 +1780,13 @@ class MockAgent implements Agent {
 
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
     const session = this.ensureSession(params.sessionId);
+    if (this.options.logModeOps) {
+      this.recordOperation({
+        method: "session/set_mode",
+        sessionId: params.sessionId,
+        modeId: params.modeId,
+      });
+    }
     if (this.options.setSessionModeInvalidParams) {
       const error = new Error("Invalid params") as Error & {
         code: number;
