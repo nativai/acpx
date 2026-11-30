@@ -530,3 +530,105 @@ test("c005 WIRE-E2 NEGATIVE (RED before the fix): pi `exec --model <id>[high]` i
   assert.match(output(run), BRACKET_MESSAGE);
   assert.equal(fs.existsSync(wire.opsLog), false, "no adapter was started");
 });
+
+/** Polls the ops log: a `--no-wait` turn runs in a detached owner, after the CLI returned. */
+async function waitForSetModel(wire: Wire, id: string, timeoutMs = 60_000): Promise<string[]> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ids = setModelIds(wire);
+    if (ids.includes(id) || ids.includes(BARE)) {
+      return ids;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return setModelIds(wire);
+}
+
+test("c005 WIRE-SET (RED before the fix): pi `set model <bare>` on a live session — the record holds the COMPOSED id and the next turn's `session/set_model` carries it", async () => {
+  const wire = wireRig();
+  const id = await wireCreate(wire);
+  const set = await runCli(
+    ["--format", "json", "pi", "set", "model", BARE, "--session-id", id],
+    wire.env,
+    work(wire.f),
+  );
+  assert.equal(set.code, 0, output(set));
+  assert.equal(diskAcpx(wire.f, id).session_options?.model, PREFIXED);
+  const turn = await runCli(
+    ["--approve-all", "--format", "json", "pi", "prompt", "--session-id", id, "go"],
+    wire.env,
+    work(wire.f),
+  );
+  assert.equal(turn.code, 0, output(turn));
+  const ids = setModelIds(wire);
+  assert.ok(ids.includes(PREFIXED), `set_model ids: ${JSON.stringify(ids)}`);
+  assert.equal(ids.includes(BARE), false, `the bare id reached the wire: ${JSON.stringify(ids)}`);
+});
+
+test("c005 WIRE-B (RED before the fix): a `--batch-file` member whose own options carry a bare `--model` — `session/set_model` carries the COMPOSED id", async () => {
+  const wire = wireRig();
+  const id = await wireCreate(wire);
+  const batch = JSON.stringify({
+    v: 1,
+    messages: [
+      {
+        messageId: "11111111-1111-4111-8111-aaaaaaaaaaaa",
+        prompt: [{ type: "text", text: "go" }],
+        options: { sessionOptions: { model: BARE, modelSource: "explicit" } },
+      },
+    ],
+  });
+  const run = await runCli(
+    ["--approve-all", "--format", "json", "pi", "prompt", "--session-id", id].concat([
+      "--no-wait",
+      "--batch-file",
+      "-",
+    ]),
+    wire.env,
+    work(wire.f),
+    batch,
+  );
+  assert.equal(run.code, 0, output(run));
+  const ids = await waitForSetModel(wire, PREFIXED);
+  assert.ok(ids.includes(PREFIXED), `set_model ids: ${JSON.stringify(ids)}`);
+  assert.equal(ids.includes(BARE), false, `the bare id reached the wire: ${JSON.stringify(ids)}`);
+});
+
+test("c005 WIRE-F (RED before the fix): `flow run --model <bare>` with a pi node — `session/set_model` carries the COMPOSED id", async () => {
+  const wire = wireRig();
+  const flowPath = path.join(wire.f.root, "model.flow.ts");
+  fs.writeFileSync(
+    flowPath,
+    [
+      'import { acp, defineFlow } from "acpx/flows";',
+      "",
+      "export default defineFlow({",
+      '  name: "c005-model-flow",',
+      '  startAt: "ask",',
+      "  nodes: {",
+      "    ask: acp({",
+      '      prompt: () => "hello",',
+      "      parse: (text) => ({ reply: text }),",
+      "    }),",
+      "  },",
+      "  edges: [],",
+      "});",
+      "",
+    ].join("\n"),
+  );
+  const run = await runCli(
+    ["--approve-all", "--cwd", work(wire.f), "--format", "json", "--model", BARE].concat([
+      "flow",
+      "run",
+      flowPath,
+      "--default-agent",
+      "pi",
+    ]),
+    wire.env,
+    work(wire.f),
+  );
+  assert.equal(run.code, 0, output(run));
+  const ids = setModelIds(wire);
+  assert.ok(ids.includes(PREFIXED), `set_model ids: ${JSON.stringify(ids)}`);
+  assert.equal(ids.includes(BARE), false, `the bare id reached the wire: ${JSON.stringify(ids)}`);
+});
