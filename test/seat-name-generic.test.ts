@@ -351,16 +351,88 @@ test("REAL CLI: a copy without -s marks acpx's own `(fork)` default; with -s it 
   });
 });
 
-test("REAL CLI: `seats rename` ends genericness with no write to the marker", async () => {
+type RenamePayload = { holderRecordUntouched: boolean; seatAutoNameClearedFrom: string[] };
+
+async function renameJson(f: Fixture, seatId: string, name: string): Promise<RenamePayload> {
+  const renamed = await runCli(["--format", "json", "seats", "rename", seatId, name], f.home);
+  assert.equal(renamed.code, 0, renamed.stderr);
+  return JSON.parse(renamed.stdout.trim()) as RenamePayload;
+}
+
+test("REAL CLI (F1, af61569e): `seats rename` ends genericness AND drops the holder's marker", async () => {
   await withMockHome(async (f) => {
     const source = await create(f, ["-s", "base"]);
     const fork = await copy(f, source.id);
     assert.equal((await seatShow(f, fork.seatId)).nameGeneric, true, "control");
-    const renamed = await runCli(["seats", "rename", fork.seatId, "Umsatzsteuer Q3"], f.home);
-    assert.equal(renamed.code, 0, renamed.stderr);
+    assert.equal((await metadataOf(f, fork.id)).seat_auto_name, "base (fork)", "control: marked");
+    const payload = await renameJson(f, fork.seatId, "Umsatzsteuer Q3");
+    assert.deepEqual(payload.seatAutoNameClearedFrom, [fork.id]);
+    assert.equal(payload.holderRecordUntouched, false);
     assert.equal((await seatShow(f, fork.seatId)).nameGeneric, false);
-    assert.equal((await metadataOf(f, fork.id)).seat_auto_name, "base (fork)", "marker untouched");
+    assert.equal(Object.hasOwn(await metadataOf(f, fork.id), "seat_auto_name"), false, "dropped");
     assert.equal(await turnEnv(f, fork.id), undefined, "the next spawn no longer says generic");
+  });
+});
+
+test("REAL CLI (F1): renamed BACK to the exact machine string stays NOT generic — a person's choice is final", async () => {
+  await withMockHome(async (f) => {
+    const kept = await create(f, ["-s", "tg-x-1", "--metadata", "seat_auto_name=tg-x-1"]);
+    assert.equal((await seatShow(f, kept.seatId)).nameGeneric, true, "control: machine-named");
+    await renameJson(f, kept.seatId, "Mein Thema");
+    const back = await renameJson(f, kept.seatId, "tg-x-1");
+    assert.deepEqual(back.seatAutoNameClearedFrom, [], "nothing left to clear the second time");
+    assert.equal(back.holderRecordUntouched, true);
+    const shown = await seatShow(f, kept.seatId);
+    assert.deepEqual(
+      { name: shown.name, nameGeneric: shown.nameGeneric },
+      { name: "tg-x-1", nameGeneric: false },
+    );
+    assert.equal(
+      await turnEnv(f, kept.id),
+      undefined,
+      "no ACPX_SEAT_NAME_GENERIC on the next spawn",
+    );
+  });
+});
+
+test("REAL CLI (F1): a rename clears EVERY marked holder of the seat; a later handover carries nothing", async () => {
+  await withMockHome(async (f) => {
+    const source = await create(f, ["-s", "base"]);
+    const generic = await copy(f, source.id);
+    const successor = await create(f, ["--from", generic.id]);
+    assert.equal(successor.seatId, generic.seatId, "control: same seat");
+    assert.equal((await metadataOf(f, successor.id)).seat_auto_name, "base (fork)", "control");
+    const payload = await renameJson(f, generic.seatId, "Projekt Alpha");
+    assert.deepEqual(
+      payload.seatAutoNameClearedFrom.toSorted(),
+      [generic.id, successor.id].toSorted(),
+    );
+    for (const id of [generic.id, successor.id]) {
+      assert.equal(Object.hasOwn(await metadataOf(f, id), "seat_auto_name"), false, id);
+    }
+    const next = await create(f, ["--from", successor.id]);
+    assert.equal(next.seatId, generic.seatId);
+    assert.equal(
+      Object.hasOwn(await metadataOf(f, next.id), "seat_auto_name"),
+      false,
+      "carried nothing",
+    );
+    assert.equal((await seatShow(f, generic.seatId)).nameGeneric, false);
+  });
+});
+
+test("REAL CLI (F1, negative): renaming a person-named seat writes no holder record", async () => {
+  await withMockHome(async (f) => {
+    const named = await create(f, ["-s", "Person Choice"]);
+    const before = await fs.readFile(sessionFilePath(f.home, named.id), "utf8");
+    const payload = await renameJson(f, named.seatId, "Other Choice");
+    assert.deepEqual(payload.seatAutoNameClearedFrom, []);
+    assert.equal(payload.holderRecordUntouched, true);
+    assert.equal(
+      await fs.readFile(sessionFilePath(f.home, named.id), "utf8"),
+      before,
+      "byte-identical",
+    );
   });
 });
 

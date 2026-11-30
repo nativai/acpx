@@ -50,7 +50,12 @@ import {
   setSeatNameGenericFlag,
 } from "../src/session/seat-name-turn-line.js";
 import type { SessionRecord } from "../src/types.js";
-import { makeSessionRecord, withTempHome, writeSessionRecordFile } from "./runtime-test-helpers.js";
+import {
+  makeSessionRecord,
+  sessionFilePath,
+  withTempHome,
+  writeSessionRecordFile,
+} from "./runtime-test-helpers.js";
 
 const SEAT = "5eae5eae-5eae-4eae-8eae-5eae5eae5eae";
 const HOLDER = "seat-name-line-holder";
@@ -286,13 +291,20 @@ function rig(spawnEnv: NodeJS.ProcessEnv, during: Array<(() => Promise<void>) | 
   return { client: client as unknown as AcpClient, turnTops };
 }
 
-function task(requestId: string, text: string): QueueTask {
+/**
+ * A turn whose agent runs a COLD child CLI mid-turn (`acpx seats rename`) needs this much: under box load
+ * that cold start measured 28–64 s (TE, brick af61569e), and a 10 s turn timeout then failed rows whose
+ * product behaviour was right. Turns that spawn nothing keep the 10 s default.
+ */
+const MID_TURN_CLI_TIMEOUT_MS = 120_000;
+
+function task(requestId: string, text: string, timeoutMs = 10_000): QueueTask {
   return {
     requestId,
     message: text,
     prompt: textPrompt(text),
     permissionMode: "approve-all",
-    timeoutMs: 10_000,
+    timeoutMs,
     waitForCompletion: true,
     enqueuedAt: Date.now(),
     send: () => {},
@@ -312,6 +324,10 @@ type Scenario = {
   during?: (homeDir: string) => Array<(() => Promise<void>) | undefined>;
   /** Between turn i and i+1 (a person in atrium), by the index of the turn it follows. */
   between?: (homeDir: string) => Array<(() => Promise<void>) | undefined>;
+  /** Per-turn timeout; set {@link MID_TURN_CLI_TIMEOUT_MS} when `during` spawns a CLI. */
+  turnTimeoutMs?: number;
+  /** Runs after the last turn, inside the temp home (read the store and records back). */
+  inspect?: (homeDir: string) => Promise<void>;
 };
 
 async function runTurns(scenario: Scenario): Promise<(string | undefined)[]> {
@@ -348,9 +364,14 @@ async function runTurns(scenario: Scenario): Promise<(string | undefined)[]> {
       suppressSdkConsoleErrors: true,
     };
     for (let index = 0; index < scenario.turns; index += 1) {
-      await runQueuedTask(HOLDER, [task(`turn-${index + 1}`, `message ${index + 1}`)], options);
+      await runQueuedTask(
+        HOLDER,
+        [task(`turn-${index + 1}`, `message ${index + 1}`, scenario.turnTimeoutMs)],
+        options,
+      );
       await between[index]?.();
     }
+    await scenario.inspect?.(homeDir);
     return turnTops;
   });
 }
@@ -378,6 +399,7 @@ test("S2 the agent renames its OWN seat mid-turn 1 (acpx seats rename) ⇒ no li
   const tops = await runTurns({
     spawnGeneric: true,
     turns: 3,
+    turnTimeoutMs: MID_TURN_CLI_TIMEOUT_MS,
     during: (homeDir) => [async () => await renameSeat(homeDir, "Steuererklärung 2026")],
   });
   assert.deepEqual(tops.map(hasLine), [true, false, false]);
@@ -389,6 +411,7 @@ test("S2 a machine-named seat renamed mid-turn by its agent ⇒ no line from the
     autoName: "alpha (fork)",
     spawnGeneric: true,
     turns: 2,
+    turnTimeoutMs: MID_TURN_CLI_TIMEOUT_MS,
     during: (homeDir) => [async () => await renameSeat(homeDir, "Quarterly report")],
   });
   assert.deepEqual(tops.map(hasLine), [true, false]);
@@ -401,6 +424,68 @@ test("S3 a person renames the seat BETWEEN turns 1 and 2 ⇒ turn 2 has no line 
     between: (homeDir) => [async () => await renameSeat(homeDir, "Website relaunch")],
   });
   assert.deepEqual(tops.map(hasLine), [true, false, false]);
+});
+
+/** The holder record's `seat_auto_name` as stored on disk now (`undefined` = absent). */
+async function storedMarker(homeDir: string): Promise<string | undefined> {
+  const stored = JSON.parse(await fs.readFile(sessionFilePath(homeDir, HOLDER), "utf8")) as {
+    metadata?: Record<string, string>;
+  };
+  return stored.metadata?.[SEAT_AUTO_NAME_KEY];
+}
+
+async function shownNameGeneric(homeDir: string): Promise<boolean> {
+  const shown = await runCli(["--format", "json", "seats", "show", SEAT], homeDir);
+  assert.equal(shown.code, 0, shown.stderr);
+  return (JSON.parse(shown.stdout) as { nameGeneric: boolean }).nameGeneric;
+}
+
+test("F1 the agent's OWN mid-turn rename clears the marker, and the owner's turn-end write does not bring it back", async () => {
+  const observed: Record<string, unknown> = {};
+  const tops = await runTurns({
+    seatName: "tg-4711",
+    autoName: "tg-4711",
+    spawnGeneric: true,
+    turns: 2,
+    turnTimeoutMs: MID_TURN_CLI_TIMEOUT_MS,
+    during: (homeDir) => [
+      async () => {
+        observed.markerBeforeRename = await storedMarker(homeDir);
+        await renameSeat(homeDir, "Quarterly report");
+        observed.markerAfterRename = await storedMarker(homeDir);
+      },
+    ],
+    inspect: async (homeDir) => {
+      // Two turns of the owner writing its in-memory record (which still held the marker) later:
+      observed.markerAfterTurns = await storedMarker(homeDir);
+    },
+  });
+  assert.deepEqual(tops.map(hasLine), [true, false]);
+  // CONTROL: the marker really was there before the rename — otherwise "absent" proves nothing.
+  assert.equal(observed.markerBeforeRename, "tg-4711");
+  assert.equal(observed.markerAfterRename, undefined, "the rename dropped it");
+  assert.equal(observed.markerAfterTurns, undefined, "the owner's write-back did not restore it");
+});
+
+test("F1 a person renames the seat BACK to the exact machine string ⇒ still not generic, no line", async () => {
+  const observed: Record<string, unknown> = {};
+  const tops = await runTurns({
+    seatName: "tg-4711",
+    autoName: "tg-4711",
+    spawnGeneric: true,
+    turns: 3,
+    between: (homeDir) => [
+      async () => await renameSeat(homeDir, "Website relaunch"),
+      async () => await renameSeat(homeDir, "tg-4711"),
+    ],
+    inspect: async (homeDir) => {
+      observed.nameGeneric = await shownNameGeneric(homeDir);
+      observed.marker = await storedMarker(homeDir);
+    },
+  });
+  assert.deepEqual(tops.map(hasLine), [true, false, false], "turn 3 follows the rename-back");
+  assert.equal(observed.nameGeneric, false, "`seats show` agrees: the name is the person's now");
+  assert.equal(observed.marker, undefined);
 });
 
 test("S4 a named seat NEVER gets the line — env says not generic, and the store agrees", async () => {
@@ -461,6 +546,7 @@ test("S5 a failed refresh KEEPS the last value — a refreshed `named` beats a s
   const tops = await runTurns({
     spawnGeneric: true,
     turns: 2,
+    turnTimeoutMs: MID_TURN_CLI_TIMEOUT_MS,
     during: (homeDir) => [
       async () => {
         await renameSeat(homeDir, "Named mid-turn");
