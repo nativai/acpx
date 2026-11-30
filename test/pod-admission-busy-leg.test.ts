@@ -83,7 +83,7 @@ async function refusalOf(call: RoutedCallOptions): Promise<CapacityRefusedError>
 }
 
 function wireDetail(refusal: CapacityRefusedError): unknown {
-  return (refusal.capacityRefusal as Record<string, unknown>).detail;
+  return refusal.capacityRefusal.detail;
 }
 
 /** A routed call whose box log is a file of its own: the `payloadDir` seam moves `routed-calls.log` beside it. */
@@ -257,7 +257,7 @@ test("the token line of a leg-bearing refusal is byte-identical to the pre-F4 bu
     const named = admissionBusyRefusal({ leg });
     assert.equal(named.stderrLine, reference.stderrLine, leg);
     assert.equal(named.message.split("\n")[0], reference.stderrLine, `${leg}: first printed line`);
-    const { detail, ...rest } = named.capacityRefusal as Record<string, unknown>;
+    const { detail, ...rest } = named.capacityRefusal;
     assert.equal(detail, leg);
     assert.deepEqual(
       Object.keys(rest).toSorted(),
@@ -320,6 +320,53 @@ test("the wire: `error.data.detail` carries the leg in the JSON error the CLI pr
   assert.equal(data.detailCode, "admission-busy", "detailCode is another field and unchanged");
   assert.equal(data.tokenLine, TOKEN_LINE);
   assert.equal(data.reason, "admission_busy");
+});
+
+// Brick f7690fae (C10): `detail` is a field of `CapacityRefusalDetail`, so nothing reaches for it through a cast. A cast
+// is how a field that the type does not know slips past the compiler — the shape this brick removed from pod-refusal.ts.
+const CAST_AT_THE_REFUSAL = /\bcapacityRefusal\)?\s+as\s|\bas\s+CapacityRefusalDetail\b/u;
+
+test("the typed path: `detail` reaches the refusal line, the JSON wire and `admissionBusyLegOf` with no cast; a cast onto the refusal is flagged (negative case)", () => {
+  for (const leg of ADMISSION_BUSY_LEGS) {
+    const refusal = admissionBusyRefusal({ leg });
+    // The type itself: this line does not compile unless `detail?: string` is declared on CapacityRefusalDetail.
+    const typed: string | undefined = refusal.capacityRefusal.detail;
+    assert.equal(typed, leg);
+    assert.equal(admissionBusyLegOf(refusal), typed);
+    const normalized = normalizeOutputError(refusal);
+    assert.equal(normalized.capacityRefusal?.detail, leg, `${leg}: normalization keeps it`);
+    const response = buildJsonRpcErrorResponse({
+      outputCode: normalized.code,
+      detailCode: normalized.detailCode,
+      origin: normalized.origin,
+      message: normalized.message,
+      retryable: normalized.retryable,
+      capacityRefusal: normalized.capacityRefusal,
+    });
+    assert.equal((response.error.data as { detail?: string }).detail, leg, `${leg}: on the wire`);
+    // The printed line is still the token line alone: the leg is JSON-only.
+    assert.equal(refusal.message.split("\n")[0], TOKEN_LINE);
+    assert.doesNotMatch(refusal.message, new RegExp(leg, "u"), `${leg}: not in the printed text`);
+  }
+  // A well-formed refusal whose `detail` is NOT one of the legs (an old or foreign build's) reads as no leg.
+  const foreign = new CapacityRefusedError({
+    tokenLine: TOKEN_LINE,
+    sentence: "x",
+    detail: { ...admissionBusyRefusal({ leg: "no_origin" }).capacityRefusal, detail: "not_a_leg" },
+  });
+  assert.equal(admissionBusyLegOf(foreign), undefined);
+  // No file under src/ casts onto a refusal; the scan flags a fresh cast it was never told about.
+  const root = new URL("../../src/", import.meta.url);
+  for (const file of sourceFiles(root.pathname)) {
+    assert.doesNotMatch(
+      fs.readFileSync(file, "utf8"),
+      CAST_AT_THE_REFUSAL,
+      `${file} casts a refusal`,
+    );
+  }
+  assert.match("(error.capacityRefusal as { detail?: unknown })", CAST_AT_THE_REFUSAL);
+  assert.match("{ ...base, detail: leg } as CapacityRefusalDetail,", CAST_AT_THE_REFUSAL);
+  assert.doesNotMatch("const refusal: CapacityRefusalDetail = base;", CAST_AT_THE_REFUSAL);
 });
 
 // ───────────────────────── capacity admit-wake (the pod-plane wake probe) ─────────────────────────

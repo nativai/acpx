@@ -1,7 +1,6 @@
 import { listBuiltInAgents } from "../agent-registry.js";
 import { admissionClassDeclared, capacityRefusal } from "../capacity/admission.js";
 import { AcpxOperationalError, CapacityRefusedError } from "../errors.js";
-import type { CapacityRefusalDetail } from "../types.js";
 import { BROKER_UNAVAILABLE_LEGS } from "./broker-client.js";
 import { classifyArgv } from "./command-classes.js";
 
@@ -215,7 +214,7 @@ export type AdmissionBusyLeg = (typeof ADMISSION_BUSY_LEGS)[number];
 
 /** The `detail` of an `admission_busy` refusal, or undefined (the box plane's refusals and old builds carry none). */
 export function admissionBusyLegOf(error: CapacityRefusedError): AdmissionBusyLeg | undefined {
-  const { detail } = error.capacityRefusal as { detail?: unknown };
+  const { detail } = error.capacityRefusal;
   return ADMISSION_BUSY_LEGS.find((leg) => leg === detail);
 }
 
@@ -259,7 +258,7 @@ export function admissionBusyRefusal(options: {
       message: sentence,
       ...(options.utility ? {} : { queued: false }),
       detail: options.leg,
-    } as CapacityRefusalDetail,
+    },
   });
 }
 
