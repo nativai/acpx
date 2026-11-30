@@ -76,6 +76,7 @@ import {
   PromptInputValidationError,
   textPrompt,
 } from "../prompt-content.js";
+import { readStreamText } from "../read-stream-text.js";
 import { getResolvedProfile } from "../runtime/engine/account-seam.js";
 import { isAutoSubscriptionSentinel } from "../runtime/engine/auto-subscription.js";
 import { sessionOptionsFromRecord } from "../runtime/engine/session-options.js";
@@ -303,11 +304,7 @@ function loadOutputRenderModule(): Promise<OutputRenderModule> {
 }
 
 async function readPromptInputFromStdin(): Promise<string> {
-  let data = "";
-  for await (const chunk of process.stdin) {
-    data += String(chunk);
-  }
-  return data;
+  return await readStreamText(process.stdin);
 }
 
 async function readPrompt(

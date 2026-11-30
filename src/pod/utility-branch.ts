@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readStreamText } from "../read-stream-text.js";
 import { callerIdentityFrom } from "./caller-identity.js";
 import type { Classification, OutputMode } from "./command-classes.js";
 import { isClaudePtyCommand } from "./harness-support.js";
@@ -311,13 +312,7 @@ async function liveUtilityDeps(): Promise<UtilityDeps> {
     env: process.env,
     cwd: () => process.cwd(),
     isTty: () => process.stdin.isTTY,
-    readStdin: async () => {
-      let data = "";
-      for await (const chunk of process.stdin) {
-        data += String(chunk);
-      }
-      return data;
-    },
+    readStdin: () => readStreamText(process.stdin),
     agentCommandOf: async (classification, argv) => {
       const override = flagValue(argv, "--agent")?.trim();
       if (override) {
