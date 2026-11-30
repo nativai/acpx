@@ -57,10 +57,16 @@ export function waitingLineRefusalError(refusal: WaitingLineRefusal): CapacityRe
  *
  * "Live owner" in pod mode is the lease store's own read-only judgement of the predecessor's lease
  * (`readQueueOwnerLiveness` — a fresh pod heartbeat, or the control pod's death proof answering
- * `exists`), never the non-pod `/proc` census: an owner in another pod has no pid here. Only `alive ===
- * true` stands the line aside; `false` (gone) and `null` ("cannot be told") leave the create gated, like
- * the census, which counts only an owner it VERIFIED live. The lease store is imported inside the branch,
- * so a create without `--from` loads nothing new.
+ * `exists`), never the non-pod `/proc` census: an owner in another pod has no pid here.
+ *
+ * ⚠️ THIS RULE IS DELIBERATELY LOOSER THAN THE CENSUS, AND FAILS OPEN. The census counts only an owner
+ * it VERIFIED live. Here `alive: null` ("cannot be told": a stale heartbeat while the control pod's death
+ * proof cannot answer — a degraded platform) also stands the line aside, because the contract is that a
+ * successor is never refused: refusing then would strand the outgoing agent at its context alarm exactly
+ * when the platform is least able to help, and letting one record-only create past the line costs a
+ * record, no room. Only `alive === false` — no lease, or an owner PROVEN gone — leaves the create gated.
+ * A lookup that throws reads as no owner (gated). The lease store is imported inside the branch, so a
+ * create without `--from` loads nothing new.
  */
 export async function predecessorOwnerIsLive(successorOf: string | undefined): Promise<boolean> {
   if (successorOf === undefined) {
@@ -68,7 +74,7 @@ export async function predecessorOwnerIsLive(successorOf: string | undefined): P
   }
   try {
     const { readQueueOwnerLiveness } = await import("../cli/queue/lease-store.js");
-    return (await readQueueOwnerLiveness(successorOf)).alive === true;
+    return (await readQueueOwnerLiveness(successorOf)).alive !== false;
   } catch {
     return false;
   }
@@ -76,7 +82,7 @@ export async function predecessorOwnerIsLive(successorOf: string | undefined): P
 
 /**
  * C1.3 — the create gate in pod mode: never "no room", only the waiting line — which a succession
- * (a `--from` predecessor with a live owner, {@link predecessorOwnerIsLive}) is exempt from.
+ * (a `--from` predecessor whose owner is not proven absent, {@link predecessorOwnerIsLive}) is exempt from.
  * ⚠️ `successorOf` is `--from`'s record id and NOTHING else: copy, fork, by-the-way and `--from-template`
  * are not successions and call this without it (`admitCopyCreate`).
  */

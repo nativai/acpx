@@ -7,12 +7,15 @@ import path from "node:path";
 import test from "node:test";
 import { queueLockFilePath } from "../src/cli/queue/paths.js";
 import { predecessorOwnerIsLive } from "../src/pod/waiting-line.js";
+import { putNode, startKitApi } from "./pod-kit-api-helpers.js";
 import { type BrokerStatus, startFakeBroker } from "./pod-kit/fake-broker.js";
+import { KIT_TOKEN } from "./pod-kit/two-pods.js";
 import {
   admissionDir,
   createdRecordIds,
   makeBox,
   readRecord,
+  refusedUrl,
   runCli,
   type Fixture,
 } from "./umq-rig.js";
@@ -25,7 +28,8 @@ import {
 // waited for a pod, at exactly the overload moment a handover happens. The non-pod gate
 // (`capacity/admission.ts` `notGatedReason`) lets a `--from` create through while that predecessor has a LIVE
 // owner; the pod-mode analogue of "live owner" is the lease store's own read-only judgement
-// (`readQueueOwnerLiveness`: a fresh pod heartbeat, `alive === true`). Everything below drives the real CLI
+// (`readQueueOwnerLiveness`), standing the line aside for `alive !== false` — a fresh pod heartbeat, or "cannot
+// be told" (`null`, a degraded platform: fail OPEN); only no lease or a PROVEN-gone owner stays gated. Everything below drives the real CLI
 // in pod mode against the kit's fake broker and a waiting dir that shows the line FULL (21 waiting, cap 10).
 //
 // The predecessor is a real record made by the product's own pod-mode `sessions new` (on an EMPTY line, so
@@ -49,6 +53,7 @@ function podEnv(f: Fixture, brokerUrl: string, extra: NodeJS.ProcessEnv = {}): N
   const sa = path.join(f.root, "serviceaccount");
   fs.mkdirSync(sa, { recursive: true });
   fs.writeFileSync(path.join(sa, "namespace"), "dev-devbox\n");
+  fs.writeFileSync(path.join(sa, "token"), `${KIT_TOKEN}\n`);
   return {
     ...f.env,
     NODE_TEST_CONTEXT: "child",
@@ -138,8 +143,8 @@ function plantPodLease(f: Fixture, id: string, heartbeatAt: string): string {
 
 const fresh = (): string => new Date().toISOString();
 
-async function newFrom(f: Fixture, url: string, from: string) {
-  return await runCli(cliArgs(f, "sessions", "new", "--from", from), podEnv(f, url), f.root);
+async function newFrom(f: Fixture, url: string, from: string, extra: NodeJS.ProcessEnv = {}) {
+  return await runCli(cliArgs(f, "sessions", "new", "--from", from), podEnv(f, url, extra), f.root);
 }
 
 /** The acpx-ui stand-in a handover's one turn is POSTed to (the same shape `sessions-handover.test.ts` uses). */
@@ -161,11 +166,15 @@ async function withAcpxUi(run: (origin: string, posted: string[]) => Promise<voi
   }
 }
 
-async function handover(f: Fixture, url: string, callerId: string, origin: string) {
+function writeBrief(f: Fixture): string {
   const brief = path.join(f.root, "HANDOVER.md");
   fs.writeFileSync(brief, `# Handover\n${"x".repeat(2_000)}`);
+  return brief;
+}
+
+async function handover(f: Fixture, url: string, callerId: string, origin: string) {
   return await runCli(
-    cliArgs(f, "sessions", "handover", "--brief", brief),
+    cliArgs(f, "sessions", "handover", "--brief", writeBrief(f)),
     podEnv(f, url, {
       ACPX_SESSION_URL: `https://atrium.example.test/?session=${callerId}`,
       ACPX_UI_INTERNAL_URL: origin,
@@ -234,31 +243,32 @@ test("pod mode: `sessions handover` with the line FULL creates and activates its
   }
 });
 
-test("pod mode NEGATIVE: a `--from` predecessor that is not a live succession is still gated by the full line", async () => {
+test("pod mode NEGATIVE: a `--from` predecessor with NO owner (no lease, or one PROVEN gone) is still gated by the full line", async () => {
   const f = makeBox({ requestMib: 2048 });
   const broker = await BROKER(live);
+  const api = await startKitApi("dev-devbox");
   try {
     // (a) a record with no lease at all: no owner
     const noLease = await makePredecessor(f, broker.url);
-    // (b) a lease whose heartbeat is stale and whose pod cannot be proven anything about from here:
-    //     "cannot be told" is not "live"
-    const stale = await makePredecessor(f, broker.url);
-    plantPodLease(f, stale, STALE);
-    // (c) an id that names no session at all
+    // (b) a lease whose heartbeat is stale and whose pod the control pod's death proof finds GONE (the API
+    //     answers, no pod of that name, its node Ready): provably dead, not "cannot be told"
+    const gone = await makePredecessor(f, broker.url);
+    plantPodLease(f, gone, STALE);
+    putNode(api, AGENT_POD.node, "True");
     writeWaiting(f, WAITING_FULL);
     const before = createdRecordIds(f);
 
     for (const [label, from] of [
       ["no lease", noLease],
-      ["stale heartbeat", stale],
+      ["stale heartbeat, pod gone", gone],
     ] as const) {
-      const run = await newFrom(f, broker.url, from);
+      const run = await newFrom(f, broker.url, from, { ACPX_POD_API_URL: api.url });
       assert.equal(run.code, 75, `${label}: ${run.stdout}\n${run.stderr}`);
       assert.match(run.stderr.split("\n")[0] ?? "", REFUSAL, label);
     }
     assert.deepEqual(createdRecordIds(f), before, "nothing was created by either refusal");
 
-    // the handover of a caller with no live owner is refused the same way, and moves nothing
+    // the handover of a caller with no owner is refused the same way, and moves nothing
     const seatBefore = JSON.stringify(readRecord(f, noLease));
     await withAcpxUi(async (origin, posted) => {
       const run = await handover(f, broker.url, noLease, origin);
@@ -268,9 +278,46 @@ test("pod mode NEGATIVE: a `--from` predecessor that is not a live succession is
     assert.deepEqual(createdRecordIds(f), before, "the refused handover created no successor");
     assert.equal(JSON.stringify(readRecord(f, noLease)), seatBefore, "the caller is untouched");
 
-    // (c) the verdict itself, without the CLI: an unknown id is not live, nor is no `--from` at all
+    // the verdict itself, without the CLI: an unknown id has no owner, nor is there a `--from` at all
     assert.equal(await predecessorOwnerIsLive(undefined), false);
     assert.equal(await predecessorOwnerIsLive("no-such-session"), false);
+  } finally {
+    await api.close();
+    await broker.close();
+  }
+});
+
+test("pod mode FAILS OPEN: a stale-heartbeat predecessor whose death proof answers `unknown` is a succession — created, handover included", async () => {
+  const f = makeBox({ requestMib: 2048 });
+  const broker = await BROKER(live);
+  try {
+    const predecessor = await makePredecessor(f, broker.url);
+    plantPodLease(f, predecessor, STALE);
+    writeWaiting(f, WAITING_FULL);
+    // The degraded platform: the API server the death proof asks does not answer (connection refused), so
+    // the lease reads alive:null "cannot be told" — a successor is never refused for that.
+    const dead = { ACPX_POD_API_URL: await refusedUrl() };
+    const before = createdRecordIds(f);
+    const plain = await runCli(cliArgs(f, "sessions", "new"), podEnv(f, broker.url, dead), f.root);
+    assert.equal(plain.code, 75, "the control: a plain create on the same line is refused");
+
+    const run = await newFrom(f, broker.url, predecessor, dead);
+    assert.equal(run.code, 0, `${run.stdout}\n${run.stderr}`);
+    assert.equal(createdRecordIds(f).length, before.length + 1, "the successor was created");
+
+    await withAcpxUi(async (origin) => {
+      const h = await runCli(
+        cliArgs(f, "sessions", "handover", "--brief", writeBrief(f)),
+        podEnv(f, broker.url, {
+          ...dead,
+          ACPX_SESSION_URL: `https://atrium.example.test/?session=${predecessor}`,
+          ACPX_UI_INTERNAL_URL: origin,
+          ACPX_UI_BASE_URL: "https://atrium.example.test",
+        }),
+        f.root,
+      );
+      assert.equal(h.code, 0, `${h.stdout}\n${h.stderr}`);
+    });
   } finally {
     await broker.close();
   }
