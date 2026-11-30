@@ -56,7 +56,10 @@ import {
   SubscriptionUnknownError,
 } from "../errors.js";
 import { warmCatalogueInBackground } from "../models/catalogue-warm.js";
-import { validateSessionModelFlags } from "../models/model-slug-validation.js";
+import {
+  composeModelForSessionChange,
+  validateSessionModelFlags,
+} from "../models/model-slug-validation.js";
 import { loadPermissionPolicySpec } from "../permission-policy.js";
 import { inCallHomeMode } from "../pod/call-home.js";
 import {
@@ -2324,21 +2327,62 @@ async function handleBatchPrompt(
   const { printPromptSessionBanner, printQueuedPromptByFormat } = await loadOutputRenderModule();
   const selector = resolveSessionTargetSelector({ flags, command });
   const record = await requireExplicitSessionRecord(selector, agent.agentName, config);
+  const batchFlags = await withSessionChangeModel(globalFlags, record.agentCommand);
+  const batch = await withBatchMemberModels(members, record.agentCommand);
   await printPromptSessionBanner(record, agent.cwd, outputPolicy.format, outputPolicy.jsonStrict);
   const result = await deliverPrompt({
     sessionId: record.acpxRecordId,
-    prompt: members[0].prompt,
+    prompt: batch[0].prompt,
     waitForCompletion: false,
-    globalFlags,
+    globalFlags: batchFlags,
     permissionMode,
     permissionPolicy,
     outputPolicy,
     config,
-    batch: members,
+    batch,
   });
   if ("queued" in result) {
     printQueuedPromptByFormat(result, outputPolicy.format);
   }
+}
+
+/**
+ * brick c005f028 — the flags a turn on an EXISTING session is delivered with: its `--model` through
+ * the create's gate (`composeModelForSessionChange`), keyed on the session's own adapter. On pi a
+ * bare id becomes the wire id and a `[bracket]` is refused here, before anything is queued; every
+ * other harness gets the flags back as they were.
+ */
+async function withSessionChangeModel(
+  globalFlags: GlobalFlags,
+  agentCommand: string,
+): Promise<GlobalFlags> {
+  const model = await composeModelForSessionChange({ agentCommand, model: globalFlags.model });
+  return model === globalFlags.model ? globalFlags : { ...globalFlags, model };
+}
+
+/**
+ * brick c005f028 — a `--batch-file` member carries its OWN per-turn options (atrium's queue kept
+ * them from the sender's line), so its model goes through the same gate as a prompt line's.
+ */
+async function withBatchMemberModels(
+  members: BatchFileMember[],
+  agentCommand: string,
+): Promise<BatchFileMember[]> {
+  return await Promise.all(
+    members.map(async (member) => {
+      const sessionOptions = member.options?.sessionOptions;
+      const model = await composeModelForSessionChange({
+        agentCommand,
+        model: sessionOptions?.model,
+      });
+      return model === sessionOptions?.model
+        ? member
+        : {
+            ...member,
+            options: { ...member.options, sessionOptions: { ...sessionOptions, model } },
+          };
+    }),
+  );
 }
 
 async function readBatchMembersOrExit(
@@ -2429,6 +2473,7 @@ export async function handlePrompt(
     record,
     agentName: agent.agentName,
   });
+  const turnFlags = await withSessionChangeModel(globalFlags, record.agentCommand);
   const prompt = await readPrompt(promptParts, flags.file, globalFlags.cwd);
 
   await printPromptSessionBanner(record, agent.cwd, outputPolicy.format, outputPolicy.jsonStrict);
@@ -2437,7 +2482,7 @@ export async function handlePrompt(
     addressedSeat: addressedSeatIdFromSelector(selector),
     prompt,
     flags,
-    globalFlags,
+    globalFlags: turnFlags,
     permissionMode,
     permissionPolicy,
     outputPolicy,
@@ -2598,6 +2643,13 @@ export async function handleExec(
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
   warnReasoningEffortNotRoutable(globalFlags, agent.agentName);
   warnOutputStyleNotSupported(globalFlags, agent.agentName);
+  // brick c005f028 — an exec creates its session outside `sessions new`, so its `--model` takes the
+  // create's gate here (a raw `--agent` stands it aside, as it does there).
+  const execModel = await composeModelForSessionChange({
+    agentCommand: agent.agentCommand,
+    model: globalFlags.model,
+    hasRawAgentOverride: globalFlags.agent !== undefined,
+  });
   // §5.3: an exec is a new session — `--cwd` still bases `-f`, but the session starts at the root.
   const execCwd = resolveCreateCwdFromFlags({
     command,
@@ -2624,7 +2676,7 @@ export async function handleExec(
     promptRetries: globalFlags.promptRetries,
     codexSubscriptionCapWeeklyPercent: config.codexSubscriptionCapWeeklyPercent,
     sessionOptions: {
-      ...sessionOptionsFromGlobalFlags(globalFlags),
+      ...sessionOptionsFromGlobalFlags({ ...globalFlags, model: execModel }),
       disallowedTools: resolveClaudeDefaultDisallowedTools(
         agent.agentCommand,
         globalFlags.disallowedTools,
@@ -2888,9 +2940,14 @@ export async function handleSetModel(
   const { setSessionModel } = await loadSessionModule();
   const selector = resolveSessionTargetSelector({ flags, command });
   const record = await requireExplicitSessionRecord(selector, agent.agentName, config);
+  // brick c005f028 — the create's gate, keyed on the SESSION's adapter: on pi a bare id is
+  // composed into the wire id (or refused), never written as typed.
+  const model =
+    (await composeModelForSessionChange({ agentCommand: record.agentCommand, model: modelId })) ??
+    modelId;
   const result = await setSessionModel({
     sessionId: record.acpxRecordId,
-    modelId,
+    modelId: model,
     mcpServers: config.mcpServers,
     nonInteractivePermissions: globalFlags.nonInteractivePermissions,
     authCredentials: config.auth,
@@ -2909,7 +2966,7 @@ export async function handleSetModel(
     );
   }
 
-  printSetModelResultByFormat(modelId, result, globalFlags.format);
+  printSetModelResultByFormat(model, result, globalFlags.format);
 }
 
 // Dispatch table for config keys that are handled outside the generic ACP config-option
@@ -4127,7 +4184,7 @@ async function handleSessionsNewFromTemplate(
       `[acpx] --from-template '${fromTemplate}' → ${resolvedSource.acpxRecordId} via ${via}\n`,
     );
   }
-  const { created, source, requestedCwd } = await runSessionCopy(
+  const { created, source, requestedCwd, copyModel } = await runSessionCopy(
     explicitAgentName,
     templateCopyFlags(flags, resolvedSource.acpxRecordId),
     command,
@@ -4135,7 +4192,7 @@ async function handleSessionsNewFromTemplate(
     true,
   );
   const outcome = await queueTemplateFirstTurn(
-    { created, source, fromTemplate, flags, firstTurn },
+    { created, source, fromTemplate, flags, firstTurn, copyModel },
     command,
     config,
   );
@@ -4197,6 +4254,7 @@ async function queueTemplateFirstTurn(
     fromTemplate: string;
     flags: SessionsNewFlags;
     firstTurn: HandoffPrompt | undefined;
+    copyModel: string | undefined;
   },
   command: Command,
   config: ResolvedAcpxConfig,
@@ -4208,7 +4266,14 @@ async function queueTemplateFirstTurn(
   if (!prompt || templateFirstTurnIsNotOurs(spawn)) {
     return undefined;
   }
-  return await queueFirstTurn(spawn.created, prompt, "template-prompt", command, config);
+  return await queueFirstTurn(
+    spawn.created,
+    prompt,
+    "template-prompt",
+    command,
+    config,
+    spawn.copyModel,
+  );
 }
 
 /** A `spawn_key` reservation's publisher, or atrium (C1.3), queues this spawn's first turn itself. */
@@ -4616,7 +4681,7 @@ async function handleLiveSessionsCopy(
   config: ResolvedAcpxConfig,
 ): Promise<void> {
   const handoffPrompt = (await resolveHandoffPrompt(flags))?.prompt;
-  const { created, source, requestedCwd } = await runSessionCopy(
+  const { created, source, requestedCwd, copyModel } = await runSessionCopy(
     explicitAgentName,
     flags,
     command,
@@ -4645,7 +4710,7 @@ async function handleLiveSessionsCopy(
 
   if (!forkNotice) {
     // Byway / ephemeral path: no notice, deliver handoffPrompt as-is (may include images).
-    await deliverHandoffPrompt(created, handoffPrompt!, "prompt", command, config);
+    await deliverHandoffPrompt(created, handoffPrompt!, "prompt", command, config, copyModel);
     return;
   }
 
@@ -4655,7 +4720,14 @@ async function handleLiveSessionsCopy(
   // ignored (fork handoffs via --prompt don't carry images).
   const handoffText = handoffPrompt ? promptToDisplayText(handoffPrompt) : "";
   const deliverText = forkNotice + (handoffText ? handoffText : "");
-  await deliverHandoffPrompt(created, textPrompt(deliverText), "fork-notice", command, config);
+  await deliverHandoffPrompt(
+    created,
+    textPrompt(deliverText),
+    "fork-notice",
+    command,
+    config,
+    copyModel,
+  );
 }
 
 /**
@@ -5090,6 +5162,12 @@ async function runSessionCopy(
   created: Awaited<ReturnType<SessionModule["createSession"]>>;
   source: SessionRecord;
   requestedCwd?: string;
+  /**
+   * brick c005f028 — the `--model` this copy WROTE (through the create's gate: composed on pi), or
+   * `undefined` when none was given. The copy's first turn (fork notice, `--prompt`, a template's
+   * first message) carries THIS, never the raw flag — the 370fb13b defect on the copy paths.
+   */
+  copyModel: string | undefined;
 }> {
   const globalFlags = resolveGlobalFlags(command, config);
   validateExplicitCredentialFlags(globalFlags);
@@ -5106,6 +5184,9 @@ async function runSessionCopy(
   assertCopyAgentLock({ explicitAgentName, globalFlags, pathAgent, source, config });
   const destination = resolveCopyDestinationCwd(command, globalFlags, source);
   refuseUncopyablePiSource(source, destination.cwd);
+  // brick c005f028 — the copy's `--model` through the create's gate, keyed on the SOURCE's adapter
+  // (a copy always runs it); refused here, before the admission and before anything exists.
+  const copyFlags = await withSessionChangeModel(globalFlags, source.agentCommand);
 
   // GAP 1 — resolve the spawn parent the same way plain-`new` does (flag →
   // flag → ACPX_SESSION_URL env fallback). The copy/template/fork child then
@@ -5183,11 +5264,11 @@ async function runSessionCopy(
       terminal: globalFlags.terminal,
       timeoutMs: globalFlags.timeout,
       verbose: globalFlags.verbose,
-      sessionOptions: copySessionOptionsWithOverride(source, globalFlags, {
+      sessionOptions: copySessionOptionsWithOverride(source, copyFlags, {
         flags,
         requireTemplate,
       }),
-      desiredConfigOptions: copyDesiredConfigOptionsWithOverride(source, globalFlags),
+      desiredConfigOptions: copyDesiredConfigOptionsWithOverride(source, copyFlags),
     }),
   );
   await maybeStampBrickLink(created);
@@ -5196,7 +5277,7 @@ async function runSessionCopy(
   printCreatedSessionBanner(created, sourceType, globalFlags.format, globalFlags.jsonStrict);
   // The result line is the CALLER's: `sessions new --from-template` prints it only after the
   // first turn is queued, so it can carry `promptQueued`.
-  return { created, source, requestedCwd: destination.requestedCwd };
+  return { created, source, requestedCwd: destination.requestedCwd, copyModel: copyFlags.model };
 }
 
 /** The copy's source, refused before anything exists when it cannot be copied (or cut). */

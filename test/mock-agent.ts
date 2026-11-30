@@ -665,6 +665,16 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
       continue;
     }
 
+    // brick c005f028 — extra ids appended to the advertised model list (comma-separated), so a
+    // pi-classified mock can advertise pi's real `openrouter/<slug>` form and a row can read WHICH
+    // id reached `session/set_model`.
+    if (token === "--extra-models") {
+      AVAILABLE_MODELS.push(...parseOptionValue(argv, index + 1, token).split(","));
+      advertiseModels = true;
+      index += 1;
+      continue;
+    }
+
     if (token === "--advertise-config-options") {
       advertiseConfigOptions = true;
       continue;

@@ -16,6 +16,7 @@ import {
   cancelSessionPrompt,
   createSessionWithClient,
   runOnce,
+  type SessionAgentOptions,
   sendSessionDirect,
 } from "../session/session.js";
 import type { PermissionPolicy, PromptInput, SessionRecord } from "../types.js";
@@ -1086,7 +1087,7 @@ export class FlowRunner {
       authPolicy: this.authPolicy,
       timeoutMs,
       verbose: this.verbose,
-      sessionOptions: this.sessionOptions,
+      sessionOptions: await this.sessionOptionsFor(agent.agentCommand),
       // P3a §2.2 — a flow session has no parent and no source: creation rules 4/5.
       metadata: flowSessionOsMetadata(),
     });
@@ -1202,6 +1203,32 @@ export class FlowRunner {
     }
   }
 
+  /**
+   * brick c005f028 — the flow's `--model` for THIS node's agent, through the gate `sessions new`
+   * applies (`composeModelForSessionChange`): a flow session is created outside that gate, so a bare
+   * id would reach pi as typed and be served pi's default. Per node, because each node may name a
+   * different agent; every non-pi agent gets the options back unchanged.
+   *
+   * ⚠️ KEEP THE IMPORT DYNAMIC AND BEHIND THE `model` CHECK. A static import of the validation module
+   * here put its whole graph (catalogue, harness descriptors) on every CLI start in the unbundled
+   * build — measured +1.2 s per process — and three suite rows that spawn several CLIs timed out
+   * (cli.test "same-agent claude child inherits parent profile…", integration "flow run finalizes
+   * interrupted bundles on SIGHUP", "flow run fails ACP nodes promptly…").
+   */
+  private async sessionOptionsFor(agentCommand: string): Promise<SessionAgentOptions | undefined> {
+    if (!this.sessionOptions?.model?.trim()) {
+      return this.sessionOptions;
+    }
+    const { composeModelForSessionChange } = await import("../models/model-slug-validation.js");
+    const model = await composeModelForSessionChange({
+      agentCommand,
+      model: this.sessionOptions?.model,
+    });
+    return model === this.sessionOptions?.model
+      ? this.sessionOptions
+      : { ...this.sessionOptions, model };
+  }
+
   private async closePendingPersistentSessionClients(): Promise<void> {
     const pendingClients = [...this.pendingPersistentSessionClients.values()];
     this.pendingPersistentSessionClients.clear();
@@ -1258,7 +1285,7 @@ export class FlowRunner {
       suppressSdkConsoleErrors: this.suppressSdkConsoleErrors,
       timeoutMs,
       verbose: this.verbose,
-      sessionOptions: this.sessionOptions,
+      sessionOptions: await this.sessionOptionsFor(agent.agentCommand),
     });
     await Promise.all(pendingEventWrites);
     const sessionInfo: FlowSessionBinding = {
