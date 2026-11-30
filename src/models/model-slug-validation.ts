@@ -865,11 +865,11 @@ function assertNoBracketOnProvisioned(ref: ParsedModelRef, agentCommand: string 
  * ⚠️ `mode` (pi) NAMES `set-mode`, NEVER `--reasoning-effort` — and it is keyed on the
  * MECHANISM, NOT on {@link isDepthRequestRoutable}, which is true for pi in code and
  * was FALSE LIVE (TE row RC-HINT, brick 9ced8148): a pi create with `--reasoning-effort`
- * records `effort` but never sends `session/set_mode`, because a record-only create
- * never applies a mode-mechanism depth (brick a3e0ca0c). The measured working path is
- * `acpx pi set-mode --session-id <id> <level>`. ⇒ ONCE a3e0ca0c LANDS,
- * `--reasoning-effort` may be named again here; until then do not "simplify" this to
- * the routable check.
+ * recorded `effort` but never sent `session/set_mode`, because a record-only create
+ * never applied a mode-mechanism depth. Brick a3e0ca0c makes the first wake apply it
+ * (`applyFirstWakeDepth`, src/runtime/engine/reconnect.ts), so `--reasoning-effort`
+ * may be named here again — a separate decision, deliberately not taken in that lane;
+ * the measured working path `acpx pi set-mode --session-id <id> <level>` stays true.
  *
  * Other mechanisms keep their descriptor-derived branches. A harness the descriptor
  * does not classify gets no hint rather than a guessed one.

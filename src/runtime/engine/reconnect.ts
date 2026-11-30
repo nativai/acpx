@@ -1,3 +1,4 @@
+import type { SessionModeState } from "@agentclientprotocol/sdk";
 import { sessionUsesClaudeCredentials } from "../../acp/agent-command.js";
 import {
   ATRIUM_OS_FALLBACK_KEY,
@@ -14,6 +15,7 @@ import {
   isAcpResourceNotFoundError,
 } from "../../acp/error-normalization.js";
 import {
+  acpxRoutesDepthMechanism,
   depthMechanismForAgentCommand,
   harnessIdForAgentCommand,
 } from "../../acp/harness-capabilities.js";
@@ -40,6 +42,7 @@ import { isRecordedPidPossiblyAlive } from "../../process-identity.js";
 import { normalizeEffortLevelForModel } from "../../session/config-option-application.js";
 import { applyConfigOptionsToRecord } from "../../session/config-options.js";
 import { resolveContextWindowHint } from "../../session/conversation-model.js";
+import { applyDepthAsMode, applyDepthOutcomeToRecord } from "../../session/depth-application.js";
 import {
   getDesiredConfigOptions,
   getDesiredModeId,
@@ -49,7 +52,10 @@ import {
   setDesiredModelSource,
   syncAdvertisedModelState,
 } from "../../session/mode-preference.js";
-import { applyRequestedModelIfAdvertised } from "../../session/model-application.js";
+import {
+  applyRequestedModelIfAdvertised,
+  modesAfterModelApply,
+} from "../../session/model-application.js";
 import { guardServedModel, stampModelGuardBreadcrumb } from "../../session/model-guard.js";
 import { recordAppliedOutputStyleOutcome } from "../../session/output-style.js";
 import { writeSessionRecordAtBoundaryNow } from "../../session/persistence.js";
@@ -501,12 +507,12 @@ export async function connectAndLoadSession(
     await writeSessionRecordAtBoundaryNow(options.record);
   }
   if (!options.record.acpx?.sleeping) {
-    return await connectAndLoadSessionInner(options);
+    return await connectAndLoadSessionInner(options, false);
   }
   const before = structuredClone(options.record.acpx);
   const wakeRun = takeWakeRunState(options.record);
   try {
-    return await connectAndLoadSessionInner(options);
+    return await connectAndLoadSessionInner(options, true);
   } catch (error) {
     options.record.acpSessionId = "";
     options.record.agentSessionId = undefined;
@@ -576,6 +582,8 @@ function restoreWakeRunState(record: SessionRecord, saved: WakeRunState): void {
 
 async function connectAndLoadSessionInner(
   options: ConnectAndLoadSessionOptions,
+  /** The record never ran (`acpx.sleeping`): this connect materialises it (brick a3e0ca0c). */
+  firstWake: boolean,
 ): Promise<ConnectAndLoadSessionResult> {
   const record = options.record;
   const client = options.client;
@@ -642,6 +650,21 @@ async function connectAndLoadSessionInner(
     verbose: options.verbose,
   });
 
+  await applyFirstWakeDepth({
+    client,
+    record,
+    firstWake: firstWake && loadState.shouldReplayPreferences,
+    sessionId,
+    desiredModeId,
+    modes: () =>
+      modesAfterModelApply(
+        loadState.sessionModes,
+        client.advertisedConfigOptionsSince(advertisedMark),
+      ),
+    timeoutMs: options.timeoutMs,
+    verbose: options.verbose,
+  });
+
   // brick e0fc06d8 (DESIGN-R2 §B, GB1/GB2) — store the LAST list the adapter advertised during THIS
   // connect, the replay included. The resume/load response above advertises the adapter's own
   // default model, not the session's pin: measured on claude-agent-acp 356a1ed, `session/resume`
@@ -689,6 +712,68 @@ async function connectAndLoadSessionInner(
     resumed,
     loadError,
   };
+}
+
+/**
+ * brick a3e0ca0c — the depth of a record that NEVER RAN, on a `mode`-mechanism harness (pi).
+ *
+ * A live create applies `--reasoning-effort` through the mode arm (`persistAndApplyRequestedEffort`),
+ * which is what writes `desired_mode_id`. A record-only create — every create in pod mode, and
+ * `--sleeping` — has no adapter, so it records only the REQUEST (`desired_config_options.effort`), and
+ * the replay above restores nothing for it (`replayDesiredConfigOptions` skips `effort` on a mode
+ * harness; there is no `desired_mode_id` to replay). Measured live before this fix (TE of brick
+ * 9ced8148, RC-HINT): the first start's wire was `session/new, set_model, prompt` and the turn ran at
+ * pi's default depth, silently. So the first wake applies it here — the same mode arm a live create
+ * uses, and the same writer (`applyDepthOutcomeToRecord`): `desired_mode_id` from the id actually sent,
+ * plus the recorded outcome.
+ *
+ * ⚠️ DO NOT "SIMPLIFY" THIS INTO A `desired_mode_id` WRITTEN AT CREATE. Two reasons, both measured in
+ * code: (1) there is no ladder at create, so a request the harness cannot take (`ultra`, a typo — the pi
+ * create path does not validate effort) would become a mode id pi answers `-32602`, and the replay turns
+ * that into a failed wake on EVERY start, where this projects and records it; (2) the replay sends
+ * `set_mode` BEFORE `set_model`, and pi clamps the level to the CURRENT (default) model's ladder and
+ * keeps the clamped level across the model switch — a pinned model's `xhigh` would be served `high`.
+ * Running after the replay, this projects onto the PINNED model's ladder (`modes`, post-model).
+ *
+ * Only on a first wake (the record's `sleeping`), and only when no `desired_mode_id` exists — a record
+ * that carries one already had it replayed above, and a second set would be a double apply. A rejected
+ * or unservable request is a recorded outcome (`applyDepthAsMode` never throws for it), never a failed
+ * wake. A wake that fails LATER rolls `record.acpx` back whole (`connectAndLoadSession`), so the mode id
+ * is written only by a wake that succeeds. Tests: `test/first-wake-depth.test.ts`.
+ */
+async function applyFirstWakeDepth(params: {
+  client: AcpClient;
+  record: SessionRecord;
+  /** A first wake whose preferences were replayed (a fresh `session/new` or fork), never a resume. */
+  firstWake: boolean;
+  sessionId: string;
+  desiredModeId: string | undefined;
+  /** Read only when the depth is applied: the POST-model ladder, `session/new` modes as fallback. */
+  modes: () => SessionModeState | undefined;
+  timeoutMs?: number;
+  verbose?: boolean;
+}): Promise<void> {
+  if (!params.firstWake || params.desiredModeId !== undefined) {
+    return;
+  }
+  const mechanism = depthMechanismForAgentCommand(params.record.agentCommand);
+  if (mechanism !== "mode" || !acpxRoutesDepthMechanism(mechanism)) {
+    return;
+  }
+  const requested = getDesiredConfigOptions(params.record.acpx).effort;
+  if (!requested?.trim()) {
+    return;
+  }
+  const projection = await applyDepthAsMode({
+    client: params.client,
+    sessionId: params.sessionId,
+    requested,
+    modes: params.modes(),
+    harness: harnessIdForAgentCommand(params.record.agentCommand),
+    timeoutMs: params.timeoutMs,
+    verbose: params.verbose,
+  });
+  applyDepthOutcomeToRecord(params.record, projection);
 }
 
 function applyReconnectedModelState(
@@ -808,6 +893,8 @@ type RuntimeSessionLoadState = {
   loadError?: string;
   /** A sleeping COPY's first wake: what the template contributed (applied once the wake succeeds). */
   sleepingFork?: SleepingForkInherited;
+  /** The ACP mode advertisement of a session this wake CREATED (or forked) — the first-wake depth's fallback ladder. */
+  sessionModes?: SessionModeState;
 };
 
 async function loadOrCreateRuntimeSession(params: {
@@ -889,6 +976,7 @@ async function materialiseSleepingRuntimeSession(params: {
     resumed: false,
     shouldReplayPreferences: true,
     sleepingFork: inherited,
+    sessionModes: forked.modes,
   };
 }
 
@@ -1395,5 +1483,6 @@ async function createFreshRuntimeSession(
     sessionModels: createdSession.models,
     resumed: false,
     shouldReplayPreferences: true,
+    sessionModes: createdSession.modes,
   };
 }

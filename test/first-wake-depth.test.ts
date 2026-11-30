@@ -383,7 +383,7 @@ test("a3e0 C1: pi in POD MODE — record-only create with --reasoning-effort low
 test("a3e0 C2: pi in POD MODE — an effort that is no depth at all (`bogus`) is refused at create, as before this lane: exit 2, no record", async () => {
   const f = makeBox({ requestMib: 4000 });
   const agent = piAgent(f);
-  const before = fs.readdirSync(path.join(f.root, ".acpx", "sessions")).sort();
+  const before = fs.readdirSync(path.join(f.root, ".acpx", "sessions")).toSorted();
   const run = await runCli(
     [
       ...cliBase(f, agent, ["--model", "smart-model", "--reasoning-effort", "bogus"]),
@@ -395,7 +395,7 @@ test("a3e0 C2: pi in POD MODE — an effort that is no depth at all (`bogus`) is
   );
   assert.equal(run.code, 2, `${run.stderr}\n${run.stdout}`);
   assert.match(`${run.stderr}${run.stdout}`, /Invalid reasoning effort "bogus"/u);
-  assert.deepEqual(fs.readdirSync(path.join(f.root, ".acpx", "sessions")).sort(), before);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, ".acpx", "sessions")).toSorted(), before);
   assert.deepEqual(operations(f), []);
 });
 
