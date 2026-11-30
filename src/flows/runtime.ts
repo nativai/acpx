@@ -3,7 +3,6 @@ import { ATRIUM_OS_KEY, resolveOsChoiceForCreate } from "../acp/atrium-os.js";
 import type { AcpClient } from "../acp/client.js";
 import { InterruptedError, TimeoutError, withInterrupt, withTimeout } from "../async-control.js";
 import { resolveSessionRoot } from "../config/session-root.js";
-import { composeModelForSessionChange } from "../models/model-slug-validation.js";
 import { promptToDisplayText } from "../prompt-content.js";
 import {
   cloneSessionAcpxState,
@@ -1209,8 +1208,18 @@ export class FlowRunner {
    * applies (`composeModelForSessionChange`): a flow session is created outside that gate, so a bare
    * id would reach pi as typed and be served pi's default. Per node, because each node may name a
    * different agent; every non-pi agent gets the options back unchanged.
+   *
+   * ⚠️ KEEP THE IMPORT DYNAMIC AND BEHIND THE `model` CHECK. A static import of the validation module
+   * here put its whole graph (catalogue, harness descriptors) on every CLI start in the unbundled
+   * build — measured +1.2 s per process — and three suite rows that spawn several CLIs timed out
+   * (cli.test "same-agent claude child inherits parent profile…", integration "flow run finalizes
+   * interrupted bundles on SIGHUP", "flow run fails ACP nodes promptly…").
    */
   private async sessionOptionsFor(agentCommand: string): Promise<SessionAgentOptions | undefined> {
+    if (!this.sessionOptions?.model?.trim()) {
+      return this.sessionOptions;
+    }
+    const { composeModelForSessionChange } = await import("../models/model-slug-validation.js");
     const model = await composeModelForSessionChange({
       agentCommand,
       model: this.sessionOptions?.model,
