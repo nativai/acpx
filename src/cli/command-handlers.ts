@@ -4543,7 +4543,7 @@ async function admitNewSessionCreate(params: {
   successorOf: string | undefined;
 }): Promise<AdmissionTicket | undefined> {
   if (params.recordOnly) {
-    await admitRecordOnlyCreate();
+    await admitRecordOnlyCreate({ successorOf: params.successorOf });
     return undefined;
   }
   if (params.flags.sleeping === true) {
