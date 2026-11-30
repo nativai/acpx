@@ -984,3 +984,46 @@ export async function validateSessionModelFlags(params: {
     depthFusedIntoId,
   });
 }
+
+/**
+ * brick c005f028 — the model a path OTHER than `sessions new` hands a session: `set model`,
+ * `--model` on a prompt (direct, routed, and atrium's `--batch-file`), `sessions copy` / fork /
+ * `--from-template` (the record AND their first turn), `exec`, and a flow's sessions. Returns the
+ * id to use: on a harness acpx PROVISIONS the catalogue for (pi) it is the create gate's own
+ * answer — a bare id composed into the wire id (`deepseek/x` → `openrouter/deepseek/x`), a
+ * `[bracket]` refused `MODEL_BRACKET_NOT_SUPPORTED`, an unknown or unavailable id refused exactly
+ * as the create refuses it, and an already-prefixed id byte-identical. Every other harness gets
+ * `model` back AS TYPED, without a catalogue read.
+ *
+ * ⚠️ DO NOT WIDEN THIS TO CLAUDE OR CODEX. Their change paths were never gated, and gating them
+ * now would refuse values that work today (a `set model` alias their adapter resolves) — a
+ * behaviour change with no defect behind it. The defect is pi's alone: pi advertises only
+ * `openrouter/<slug>` and `session/set_model` needs an exact match, so a bare id reaches pi as
+ * typed and the turn is served pi's default ("Model floor not met"). Pinned by
+ * `test/model-change-compose.test.ts` (the claude/codex rows).
+ *
+ * ⚠️ THE CREATE'S GATE, NOT A COPY OF IT: this calls {@link validateSessionModelFlags}, so a
+ * later change to the create's composition or refusals reaches every change path with no edit.
+ * `undefined` from it (a cold cache, an already-prefixed id) means "as typed", as on the create.
+ */
+export async function composeModelForSessionChange(params: {
+  agentCommand: string | undefined;
+  model: string | undefined;
+  /** `exec` only: a raw `--agent` stands validation aside, exactly as it does on `sessions new`. */
+  hasRawAgentOverride?: boolean;
+}): Promise<string | undefined> {
+  if (!params.model?.trim()) {
+    return params.model;
+  }
+  if (!harnessProvisionsModelCatalogue(harnessIdForAgentCommand(params.agentCommand))) {
+    return params.model;
+  }
+  const composed = await validateSessionModelFlags({
+    agentName: undefined,
+    agentCommand: params.agentCommand,
+    hasRawAgentOverride: params.hasRawAgentOverride === true,
+    model: params.model,
+    reasoningEffort: undefined,
+  });
+  return composed ?? params.model;
+}
