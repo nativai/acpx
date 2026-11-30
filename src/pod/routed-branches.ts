@@ -367,8 +367,12 @@ async function dispatchRouted(
  * `--batch-file`); every other caller is told nothing was queued. Token line and exit code unchanged.
  */
 async function refusalForCaller(error: unknown, ready: Ready): Promise<unknown> {
-  const { refusalForCaller: choose } = await import("./pod-refusal.js");
-  return choose(error, ready.argv);
+  const { refusalForCaller: choose, closeNotClosedNote } = await import("./pod-refusal.js");
+  const chosen = choose(error, ready.argv);
+  // b10cf6a3: a close that did not run says the session is NOT closed (a second sentence; the token line is untouched).
+  return ready.classification.path === "sessions close"
+    ? closeNotClosedNote(chosen, ready.record.acpxRecordId)
+    : chosen;
 }
 
 /**

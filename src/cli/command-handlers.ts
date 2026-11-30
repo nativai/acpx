@@ -238,6 +238,7 @@ import {
   warnIfBrickDoesNotResolve,
 } from "./session/brick-link.js";
 import { type BywayCloseRefusal, bywayCloseRefusal } from "./session/byway-close-guard.js";
+import { recordReadsClosed } from "./session/close-record-state.js";
 import type { SessionListResult } from "./session/contracts.js";
 import { composeForkDivergenceNotice } from "./session/fork-handoff.js";
 import { HANDOVER_FROM_KEY, type PreparedHolder } from "./session/handover.js";
@@ -3741,11 +3742,16 @@ export async function handleSessionsList(
 // regression — the thing that was missing here was SIGNAL, not exit status.
 const UNDELIVERED_CUSTODY_EXIT_CODE = 3;
 
-// The close itself landed (closeSession did not throw); this fires only when
-// the immediate post-write re-read of `<id>.json` (brick 1bfb95ed deliverable
-// 4) could not be performed — missing file, invalid JSON. Distinct from
-// UNDELIVERED_CUSTODY_EXIT_CODE: that is a default-off opt-in signal about
-// messages, this is never silent because there is no flag that suppresses it.
+// brick b10cf6a3 — THE CLOSE'S EXIT TELLS WHAT THE RECORD SAYS, NOT THAT closeSession() RETURNED. Exit 0 only when
+// the immediate post-write re-read of `<id>.json` (brick 1bfb95ed deliverable 4) reads `closed: true`. Anything else
+// exits this code: the re-read FAILED (missing file, invalid JSON — we closed it but could not verify what landed), or
+// it READ `closed:false` / an absent key / a non-boolean (a writer put it back, or the write never landed — the
+// session is NOT closed). One code for both because the caller's move is the same — do not assume it is closed,
+// read the record, repeat the close — and it is the code a fleet caller already learned for "the close is not
+// confirmed". Not 1 (a generic failure names nothing), not 3/4/5/7 (taken: custody, no session, permission, live
+// background tasks), not 75 (temporary-and-NOTHING-RAN: a close that wrote scalars did run). There is no flag that
+// suppresses it, and `printClosedSessionByFormat` says which of the two it was, on stderr and in `--format json`.
+// Distinct from UNDELIVERED_CUSTODY_EXIT_CODE: that is a default-off opt-in signal about messages.
 const CLOSE_READBACK_FAILED_EXIT_CODE = 6;
 
 export async function handleSessionsClose(
@@ -3923,13 +3929,13 @@ function emitBywayCloseRefusal(refusal: BywayCloseRefusal, format: OutputFormat)
 // what landed — and must surface as its own non-zero, never a silent exit 0
 // (brick 1bfb95ed deliverable 4). Split out of handleSessionsClose to keep
 // that function's own complexity under the lint ceiling.
-function applyCloseExitCode(
+export function applyCloseExitCode(
   closed: Awaited<ReturnType<SessionModule["closeSession"]>>,
   record: SessionRecord,
   flags: SessionsCloseFlags,
   warnUndeliveredCustody: OutputRenderModule["warnUndeliveredCustody"],
 ): void {
-  if (closed.recordClosedState.status === "read_failed") {
+  if (!recordReadsClosed(closed.recordClosedState)) {
     process.exitCode = CLOSE_READBACK_FAILED_EXIT_CODE;
   }
 

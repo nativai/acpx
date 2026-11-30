@@ -13,6 +13,7 @@ import type {
 import { backgroundTasksField, type BackgroundTasksJson } from "../background-task-gate.js";
 import type { MessageRouteAnswer } from "../prompt-routing.js";
 import { probeQueueOwnerHealth } from "../queue/ipc.js";
+import { recordReadsClosed } from "../session/close-record-state.js";
 import { refuseWakeWhilePodNotGone } from "../session/pod-wake-guard.js";
 import type {
   SessionCloseDrainReport,
@@ -175,6 +176,22 @@ function recordClosedStateForJson(state: SessionCloseRecordState): Record<string
   };
 }
 
+/**
+ * brick b10cf6a3 — WHY a close that returned is nonetheless NOT closed, in one sentence that names the session and
+ * the way out. Said on stderr (text) and as `closeVerified:false` + `notClosedReason` (json); the exit is
+ * `applyCloseExitCode`'s. Only for a read-back that READ and did not say `closed:true`: an unreadable record
+ * (`read_failed`) keeps its own "could not read the record back" message — nothing is known about it either way.
+ * A not-proven-stopped owner is the one live writer that could have put `closed` back.
+ */
+function notClosedReason(
+  state: Extract<SessionCloseRecordState, { status: "read" }>,
+  processReport: SessionCloseProcessReport | undefined,
+): string {
+  return processReport && !processReport.ownerStopped
+    ? `the record reads closed: ${formatRawFieldForText(state.closed)} after the close, and its owner was not proven stopped (${processReport.ownerStopSkipped ?? "unknown"}), so a live writer may have rewritten it`
+    : `the record reads closed: ${formatRawFieldForText(state.closed)} after the close`;
+}
+
 function formatRawFieldForText(field: { present: boolean; value?: unknown }): string {
   return field.present ? String(field.value) : "(absent)";
 }
@@ -197,6 +214,26 @@ function processReportForJson(
     ...(processReport.ownerStopSkipped ? { ownerStopSkipped: processReport.ownerStopSkipped } : {}),
     adapterKill: processReport.adapterKill,
   };
+}
+
+function notClosedForJson(
+  state: SessionCloseRecordState,
+  processReport: SessionCloseProcessReport | undefined,
+): Record<string, unknown> {
+  return state.status === "read" && !recordReadsClosed(state)
+    ? { closeVerified: false, notClosedReason: notClosedReason(state, processReport) }
+    : {};
+}
+
+function notClosedLine(
+  id: string,
+  state: Extract<SessionCloseRecordState, { status: "read" }>,
+  processReport: SessionCloseProcessReport | undefined,
+): string {
+  return (
+    `[acpx] session ${id} was NOT closed: ${notClosedReason(state, processReport)}. ` +
+    `Exit 6. Repeat \`acpx sessions close --session-id ${id}\`.\n`
+  );
 }
 
 export function printClosedSessionByFormat(
@@ -226,6 +263,7 @@ export function printClosedSessionByFormat(
         undelivered: drain.undelivered,
       },
       ...recordClosedStateForJson(recordClosedState),
+      ...notClosedForJson(recordClosedState, processReport),
       // brick ae547131 §8.4 — TOP-LEVEL on the `session_closed` line (cross-repo contract with
       // acpx-ui, test/close-json-contract.test.ts). `ownerStopped:false` + `ownerStopSkipped`
       // (e.g. "foreign-owner") means the close landed but the owner was deliberately not signalled.
@@ -240,6 +278,14 @@ export function printClosedSessionByFormat(
     return;
   }
 
+  printClosedText(record, recordClosedState, processReport);
+}
+
+function printClosedText(
+  record: SessionRecord,
+  recordClosedState: SessionCloseRecordState,
+  processReport: SessionCloseProcessReport | undefined,
+): void {
   process.stdout.write(`${record.acpxRecordId}\n`);
   if (recordClosedState.status === "read_failed") {
     process.stderr.write(
@@ -250,6 +296,9 @@ export function printClosedSessionByFormat(
   process.stdout.write(
     `closed: ${formatRawFieldForText(recordClosedState.closed)} (read back from record ${record.acpxRecordId})\n`,
   );
+  if (!recordReadsClosed(recordClosedState)) {
+    process.stderr.write(notClosedLine(record.acpxRecordId, recordClosedState, processReport));
+  }
   if (processReport && !processReport.ownerStopped) {
     process.stderr.write(
       `[acpx] queue owner of ${record.acpxRecordId} was NOT stopped (${processReport.ownerStopSkipped ?? "unknown"}); it refuses new turns on the closed record\n`,
