@@ -60,6 +60,7 @@
  * `requires-mitigation` because it cannot honestly claim neutrality for text it never inspects.
  */
 import { contextAlarmLineForTurnStart } from "../session/context-alarm-detector.js";
+import { seatUnnamedLineForTurnStart } from "../session/seat-name-turn-line.js";
 import { takeAtriumOsNotice } from "./atrium-os.js";
 import { harnessIdForAgentCommand, type HarnessId } from "./harness-capabilities.js";
 
@@ -235,9 +236,29 @@ const atriumOsNoticeProvider: TurnContextProvider = {
   resolve: (request) => takeAtriumOsNotice(request.sessionEnv.ACPX_SESSION_RECORD_ID),
 };
 
+/**
+ * Brick af61569e — THE SEAT-NAME LINE: while the seat's name is still machine-made
+ * (`seatNameIsGeneric`), every turn opens with the fixed `⟦SEAT-UNNAMED⟧` line; from the turn after
+ * a rename, nothing (CE-NOTE-2-salience.md, brick 408ec26e).
+ *
+ * `requires-mitigation` like the context alarm: it tells the agent to rename its seat before
+ * answering, so read as the user's own words it WOULD change what the agent does.
+ *
+ * Synchronous, no I/O: one map lookup on a per-session flag the runtime refreshes from the seat
+ * store at turn start and after every turn, outside this channel's budget
+ * (`refreshSeatNameTurnFlag`) — an overrun here would drop the whole turn context, ⟦CONTEXT-ALARM⟧
+ * included.
+ */
+const seatNameProvider: TurnContextProvider = {
+  id: "seat-name",
+  attribution: { kind: "requires-mitigation", evidence: `M1e/${TURN_CONTEXT_ENVELOPE_ID}` },
+  resolve: (request) => seatUnnamedLineForTurnStart(request.sessionEnv),
+};
+
 const SHIPPED_PROVIDERS: readonly TurnContextProvider[] = [
   contextAlarmProvider,
   atriumOsNoticeProvider,
+  seatNameProvider,
 ];
 
 let registeredProviders: readonly TurnContextProvider[] = SHIPPED_PROVIDERS;

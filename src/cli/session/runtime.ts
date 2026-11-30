@@ -171,6 +171,7 @@ import {
   writeSessionRecordAtBoundary,
   type PersistedSessionLifecycle,
 } from "../../session/persistence.js";
+import { refreshSeatNameTurnFlag } from "../../session/seat-display-name.js";
 import { withoutSettingsFlags } from "../../session/settings-binding.js";
 import {
   SESSION_RECORD_SCHEMA,
@@ -4836,8 +4837,11 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     }
     const turnPrompt = composeTurnPrompt(mainMembers, options.split);
     // The seat's level as of this turn, and the detector visible to the turn-context
-    // channel while this turn's prompt is composed (brick 4f3fa88c).
-    await contextAlarm.refreshLevel();
+    // channel while this turn's prompt is composed (brick 4f3fa88c). Beside it, whether the
+    // seat's name is still generic (brick af61569e): read HERE, outside the turn-context
+    // budget, so a person's rename between turns ends the ⟦SEAT-UNNAMED⟧ line on the very next
+    // turn — the `seat-name` provider only reads the flag.
+    await Promise.all([contextAlarm.refreshLevel(), refreshSeatNameTurnFlag(record)]);
     const unregisterContextAlarm = registerContextAlarmDetector(sessionId, contextAlarm);
     const response = await measurePerf("runtime.prompt.agent_turn", async () => {
       const turnPromise = runPromptTurn({
@@ -4994,14 +4998,21 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
   const runPromptWithRetries = async (sessionId: string) => {
     promptTurnActive = true;
     promptEverSubmitted = true;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await runPromptAttempt(sessionId, attempt);
-      } catch (error) {
-        if ((await handlePromptFailure(error, attempt)) === "retry") {
-          continue;
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await runPromptAttempt(sessionId, attempt);
+        } catch (error) {
+          if ((await handlePromptFailure(error, attempt)) === "retry") {
+            continue;
+          }
         }
       }
+    } finally {
+      // Brick af61569e — after every turn ends, success or failure: an agent that renamed its own
+      // seat mid-turn gets no ⟦SEAT-UNNAMED⟧ line on the next turn even if that turn's own
+      // start-of-turn read fails (a failed read keeps the last value). Never throws.
+      await refreshSeatNameTurnFlag(record);
     }
   };
 

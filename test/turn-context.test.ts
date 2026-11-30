@@ -183,10 +183,10 @@ test("D3 a provider returning whitespace only contributes nothing, not an empty 
 // The registry ships EMPTY, and the synchronous guard.
 // ---------------------------------------------------------------------------
 
-test("the shipped registry holds exactly the context alarm and the OS notice (4f3fa88c, P3a §4.4)", () => {
+test("the shipped registry holds exactly the context alarm, the OS notice and the seat-name line (4f3fa88c, P3a §4.4, af61569e)", () => {
   assert.deepEqual(
     turnContextProviders().map((entry) => entry.id),
-    ["context-alarm", "atrium-os-notice"],
+    ["context-alarm", "atrium-os-notice", "seat-name"],
   );
 });
 

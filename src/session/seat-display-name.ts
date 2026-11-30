@@ -10,6 +10,7 @@ import {
   type SeatStore,
 } from "./persistence/seat-store.js";
 import { decideBrick } from "./seat-brick.js";
+import { setSeatNameGenericFlag } from "./seat-name-turn-line.js";
 
 /** The seat's trimmed, non-empty name from an already-read store; `undefined` otherwise. */
 export function seatNameFromStore(
@@ -121,21 +122,55 @@ export async function seatDisplayName(
 export async function seatNamingForRecord(
   record: Pick<SessionRecord, "seatId" | "metadata">,
 ): Promise<{ seatName: string | undefined; generic: boolean }> {
+  try {
+    return await readSeatNaming(record);
+  } catch {
+    // display-only: a label never fails a spawn
+    return { seatName: undefined, generic: false };
+  }
+}
+
+/**
+ * {@link seatNamingForRecord} without the fail-safe: a seat-less record and an absent row answer
+ * `generic: false`, but a store that cannot be read (unreadable, malformed, a malformed row) THROWS —
+ * so a caller that must tell "not generic" from "could not tell" can.
+ */
+async function readSeatNaming(
+  record: Pick<SessionRecord, "seatId" | "metadata">,
+): Promise<{ seatName: string | undefined; generic: boolean }> {
   if (record.seatId !== undefined) {
-    try {
-      const seat = seatFromStore(await readSeatStore(sessionBaseDir()), record.seatId);
-      if (seat) {
-        const trimmed = seat.name?.trim();
-        return {
-          seatName: trimmed ? trimmed : undefined,
-          generic: seatNameIsGeneric(seat, record),
-        };
-      }
-    } catch {
-      // display-only: a label never fails a spawn
+    const seat = seatFromStore(await readSeatStore(sessionBaseDir()), record.seatId);
+    if (seat) {
+      const trimmed = seat.name?.trim();
+      return {
+        seatName: trimmed ? trimmed : undefined,
+        generic: seatNameIsGeneric(seat, record),
+      };
     }
   }
   return { seatName: undefined, generic: false };
+}
+
+/**
+ * Brick af61569e — re-read whether the seat's name is still generic, for the ⟦SEAT-UNNAMED⟧ line
+ * (`seat-name-turn-line.ts`). The runtime awaits it at every turn start and after every turn ends,
+ * OUTSIDE the turn-context budget; the provider then reads the result synchronously.
+ *
+ * A failed read KEEPS THE LAST VALUE (the previous refresh's, else the spawn env's snapshot) and never
+ * throws into the turn. ⚠️ Do not swap {@link seatNamingForRecord} in here: its fail-safe answers
+ * `generic: false` on a failed read, which would silently end the line on one bad store read
+ * (`test/seat-name-turn-line.test.ts` → "a failed refresh keeps the last value").
+ */
+export async function refreshSeatNameTurnFlag(
+  record: Pick<SessionRecord, "acpxRecordId" | "seatId" | "metadata">,
+): Promise<void> {
+  let generic: boolean;
+  try {
+    ({ generic } = await readSeatNaming(record));
+  } catch {
+    return;
+  }
+  setSeatNameGenericFlag(record.acpxRecordId, generic);
 }
 
 /**
