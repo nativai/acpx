@@ -16,7 +16,7 @@ import {
 } from "../src/cli/seats-command.js";
 import { readSeatStore, withSeatStoreWrite, type SeatRecord } from "../src/session/persistence.js";
 import { withTempHome as withTempHomeFixture } from "./runtime-test-helpers.js";
-
+import { seatStoreFileIn, stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 /**
  * B2b — `acpx seats set-brick` / `rename` / `delete`. Brick 03bc080b.
  *
@@ -177,7 +177,7 @@ function withRig(run: (homeDir: string) => Promise<void>): Promise<void> {
 }
 
 function storePath(homeDir: string): string {
-  return path.join(homeDir, ".acpx", "sessions", "seats.json");
+  return stampedSeatStoreFileIn(path.join(homeDir, ".acpx", "sessions"));
 }
 
 type PersistedRow = Record<string, unknown>;
@@ -656,7 +656,11 @@ test("RN5 · the SEAT is the subject — a pre-existing disagreement is not cons
       [SEAT_A]: seatRow(SEAT_A, { name: "alpha", active_holder_id: holderId }),
     });
     const recordFile = path.join(homeDir, ".acpx", "sessions", `${holderId}.json`);
-    const record = JSON.stringify({ acpx_record_id: holderId, name: "beta", seat_id: SEAT_A });
+    const record = JSON.stringify({
+      acpx_record_id: holderId,
+      name: "beta",
+      seat_id: SEAT_A,
+    });
     await fs.writeFile(recordFile, record, "utf8");
 
     const result = await runCli(["seats", "rename", SEAT_A, "gamma"], homeDir);
@@ -937,12 +941,17 @@ test("FV6 · a seat row written before `favorite` existed (no key on disk) start
   await withRig(async (homeDir) => {
     // `favorite: undefined` is dropped by JSON.stringify — the shape of every seat
     // on the fleet before this block's migration runs.
-    await writeStore(homeDir, { [SEAT_A]: seatRow(SEAT_A, { favorite: undefined }) });
+    await writeStore(homeDir, {
+      [SEAT_A]: seatRow(SEAT_A, { favorite: undefined }),
+    });
     assert.ok(!Object.hasOwn((await readStoreJson(homeDir))[SEAT_A] as object, "favorite"));
 
     const result = await runCli(["--format", "json", "seats", "favorite", SEAT_A, "--on"], homeDir);
     assert.equal(result.code, 0, result.output);
-    const payload = JSON.parse(result.stdout.trim()) as { changed: boolean; favorite: boolean };
+    const payload = JSON.parse(result.stdout.trim()) as {
+      changed: boolean;
+      favorite: boolean;
+    };
     assert.equal(payload.changed, true, "absence must read as false, so --on is a real change");
     assert.equal((await readStoreJson(homeDir))[SEAT_A]?.favorite, true);
   });
@@ -1527,6 +1536,11 @@ test("CL5 · decideSeatClose — the pure CAS decision, all four branches, width
   });
   // AC16 (ii): a null vetted holder against a row that has since gained one is ALSO
   // a holder-changed — the same branch, entered from the vacant side.
+  assert.deepEqual(decideSeatClose(row, { id: null, open: false }), {
+    kind: "holder-changed",
+  });
+  // AC16 (ii): a null vetted holder against a row that has since gained one is ALSO
+  // a holder-changed — the same branch, entered from the vacant side.
   assert.deepEqual(decideSeatClose(row, { id: null, open: false }), { kind: "holder-changed" });
 
   // Branch 3 — R1: the (still-current) vetted holder was open.
@@ -1535,6 +1549,9 @@ test("CL5 · decideSeatClose — the pure CAS decision, all four branches, width
   // Branch 4 — the unchanged, not-open path closes. AC16 (i)'s second half and (ii)'s
   // first half, both reached here: a real holder that is now closed, and vacancy.
   assert.deepEqual(decideSeatClose(row, { id: "holder-1", open: false }), { kind: "close" });
+  assert.deepEqual(decideSeatClose({ ...row, activeHolderId: null }, { id: null, open: false }), {
+    kind: "close",
+  });
   assert.deepEqual(decideSeatClose({ ...row, activeHolderId: null }, { id: null, open: false }), {
     kind: "close",
   });
@@ -1572,7 +1589,9 @@ test("CL6 · a DANGLING active_holder_id (record unresolvable) still closes — 
 test("CL7 · store health: MALFORMED/UNREADABLE refuses SEAT_STORE_UNWRITABLE, never SEAT_ROW_MISSING — unfaulted control arm", async () => {
   await withRig(async (homeDir) => {
     // §3a-bis control arm FIRST.
-    await writeStore(homeDir, { [SEAT_A]: seatRow(SEAT_A, { active_holder_id: null }) });
+    await writeStore(homeDir, {
+      [SEAT_A]: seatRow(SEAT_A, { active_holder_id: null }),
+    });
     const control = await runCli(["--format", "json", "seats", "close", SEAT_A], homeDir);
     assert.equal(control.code, 0, control.output);
 
@@ -1871,7 +1890,9 @@ test("SH2 · a CLOSED holder's pointer shows as HELD BY A CLOSED SESSION, never 
 test("SH3 · a DANGLING active_holder_id (record unresolvable) shows as HOLDER RECORD MISSING", async () => {
   await withRig(async (homeDir) => {
     const danglingId = "dddddddd-0000-4000-8000-dddddddddddd";
-    await writeStore(homeDir, { [SEAT_A]: seatRow(SEAT_A, { active_holder_id: danglingId }) });
+    await writeStore(homeDir, {
+      [SEAT_A]: seatRow(SEAT_A, { active_holder_id: danglingId }),
+    });
     const result = await runCli(["--format", "json", "seats", "show", SEAT_A], homeDir);
     assert.equal(result.code, 0, result.output);
     const payload = JSON.parse(result.stdout.trim()) as {
@@ -1894,7 +1915,9 @@ test("SH4 · show on an ABSENT row refuses SEAT_ROW_MISSING", async () => {
 
 test("SH5 · show on a MALFORMED row refuses SEAT_ROW_MALFORMED", async () => {
   await withRig(async (homeDir) => {
-    await writeStore(homeDir, { [SEAT_A]: { seat_id: SEAT_A, created_at: "x", next_ordinal: 0 } });
+    await writeStore(homeDir, {
+      [SEAT_A]: { seat_id: SEAT_A, created_at: "x", next_ordinal: 0 },
+    });
     const result = await runCli(["--format", "json", "seats", "show", SEAT_A], homeDir);
     assert.equal(result.code, 1);
     assert.equal(refusalOf(result).code, "SEAT_ROW_MALFORMED");
@@ -1904,7 +1927,9 @@ test("SH5 · show on a MALFORMED row refuses SEAT_ROW_MALFORMED", async () => {
 test("SH6 · show against a MALFORMED STORE refuses SEAT_STORE_UNHEALTHY, never SEAT_ROW_MISSING — unfaulted control arm", async () => {
   await withRig(async (homeDir) => {
     // §3a-bis control arm FIRST — the healthy case must actually succeed.
-    await writeStore(homeDir, { [SEAT_A]: seatRow(SEAT_A, { active_holder_id: null }) });
+    await writeStore(homeDir, {
+      [SEAT_A]: seatRow(SEAT_A, { active_holder_id: null }),
+    });
     const control = await runCli(["--format", "json", "seats", "show", SEAT_A], homeDir);
     assert.equal(control.code, 0, control.output);
 
@@ -2083,7 +2108,9 @@ test("LS2 · holder count reflects the session index, one pass — not one scan 
 
 test("LS3 · list against a MALFORMED STORE refuses SEAT_STORE_UNHEALTHY — unfaulted control arm", async () => {
   await withRig(async (homeDir) => {
-    await writeStore(homeDir, { [SEAT_A]: seatRow(SEAT_A, { active_holder_id: null }) });
+    await writeStore(homeDir, {
+      [SEAT_A]: seatRow(SEAT_A, { active_holder_id: null }),
+    });
     const control = await runCli(["--format", "json", "seats", "list"], homeDir);
     assert.equal(control.code, 0, control.output);
 
@@ -2407,7 +2434,7 @@ test("H1 · the delete mutator's hold is ONE seats.json read and ONE write — w
     const sessionDir = path.join(homeDir, ".acpx", "sessions");
     await fs.mkdir(sessionDir, { recursive: true });
     await fs.writeFile(
-      path.join(sessionDir, "seats.json"),
+      stampedSeatStoreFileIn(sessionDir),
       `${JSON.stringify({ [SEAT_A]: seatRow(SEAT_A), [SEAT_B]: seatRow(SEAT_B) })}\n`,
       "utf8",
     );
@@ -2451,7 +2478,7 @@ test("H1 control · the op counter CATCHES a forbidden extra read — it is not 
     const sessionDir = path.join(homeDir, ".acpx", "sessions");
     await fs.mkdir(sessionDir, { recursive: true });
     await fs.writeFile(
-      path.join(sessionDir, "seats.json"),
+      stampedSeatStoreFileIn(sessionDir),
       `${JSON.stringify({ [SEAT_A]: seatRow(SEAT_A) })}\n`,
       "utf8",
     );
@@ -2472,8 +2499,11 @@ test("H1 control · the op counter CATCHES a forbidden extra read — it is not 
         // ⚠️ THE FORBIDDEN OPERATION, PERFORMED HERE IN THE TEST — never in `src/`.
         // A synchronous mutator cannot `await`, so sync fs is the only residue it can
         // still reach; this proves the instrument would see it if a future mutator did.
-        fsSync.default.readFileSync(path.join(sessionDir, "seats.json"), "utf8");
-        return { mutation: { kind: "write", seats: new Map(store.seats) } as const, result: 0 };
+        fsSync.default.readFileSync(seatStoreFileIn(sessionDir), "utf8");
+        return {
+          mutation: { kind: "write", seats: new Map(store.seats) } as const,
+          result: 0,
+        };
       });
     } finally {
       mock.restoreAll();

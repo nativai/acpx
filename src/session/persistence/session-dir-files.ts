@@ -55,6 +55,12 @@ export const SESSION_INDEX_FILE = "index.json";
  * directory and not `~/.acpx/`, so a store one level up would not be watched at all. */
 export const SEAT_STORE_FILE = "seats.json";
 
+/** The directory the seat store now lives in: `SESSIONS_DIR/control/seats.json` (brick 201a9307).
+ * A DIRECTORY so that infra can mount it read-only in agent pods — the store is written by temp + rename,
+ * which a single-file mount cannot follow. The pre-move file `SESSIONS_DIR/seats.json` (same
+ * {@link SEAT_STORE_FILE} name) stays listed above as a fallback/migration source. See `seat-store-location.ts`. */
+export const CONTROL_DIR = "control";
+
 /**
  * True when `filename` is a file acpx keeps in `SESSIONS_DIR` that is NOT a session
  * record — so an enumerator must skip it rather than derive an id from its stem.

@@ -6,6 +6,15 @@ import { assertBoxWideWriteAllowed } from "../../pod/foreign-write-guard.js";
 import { isContextAlarmLevel } from "../context-alarm.js";
 import { withIdentityFileLock } from "./identity-file-lock.js";
 import { isSessionIndexLockHeld, withSessionIndexLock } from "./index-lock.js";
+import {
+  legacySeatStorePath,
+  seatStoreIsStamped,
+  seatStorePath,
+  seatStoreStampPath,
+  sessionDirOfSeatStorePath,
+  seatStoreStampPayload,
+  type SeatStoreLocation,
+} from "./seat-store-location.js";
 import { SEAT_STORE_FILE, SESSION_INDEX_FILE } from "./session-dir-files.js";
 
 /**
@@ -110,7 +119,7 @@ import { SEAT_STORE_FILE, SESSION_INDEX_FILE } from "./session-dir-files.js";
  * definition in the repo and every enumerator of `SESSIONS_DIR` consults the same
  * registry. A filename hand-copied per call site is §E72's shape — and worse, a
  * deny-list that spells it breaks again the next time a file joins that directory. */
-export { SEAT_STORE_FILE };
+export { SEAT_STORE_FILE, seatStorePath };
 
 /**
  * A seat. **THE FIELD SET IS CLOSED AND COMPLETE AT SEVEN** — Daniel, 2026-09-28
@@ -356,10 +365,6 @@ export type SeatStore = {
    */
   readonly storePath: string;
 };
-
-export function seatStorePath(sessionDir: string): string {
-  return path.join(sessionDir, SEAT_STORE_FILE);
-}
 
 /** A seat id is a UUID (C1). Deliberately anchored and case-sensitive-lowercase:
  * every seat id in existence is a `crypto.randomUUID()`, which is lowercase. */
@@ -650,7 +655,13 @@ function contextAlarmFromRow(row: Record<string, unknown>): Pick<SeatRecord, "co
 }
 
 function emptyStore(fileState: SeatStore["fileState"], storePath: string): SeatStore {
-  return { seats: new Map(), malformedSeatIds: [], unparsedRows: new Map(), fileState, storePath };
+  return {
+    seats: new Map(),
+    malformedSeatIds: [],
+    unparsedRows: new Map(),
+    fileState,
+    storePath,
+  };
 }
 
 /**
@@ -704,22 +715,68 @@ export function parseSeatStore(payload: string, storePath: string): SeatStore {
  * `parseSeatStore` for the read/write asymmetry.
  */
 export async function readSeatStore(sessionDir: string): Promise<SeatStore> {
-  let payload: string;
+  return (await readSeatStoreResolved(sessionDir)).store;
+}
+
+type ResolvedSeatStore = {
+  readonly store: SeatStore;
+  readonly location: SeatStoreLocation;
+  /** The bytes of the file that was read, when one was (for the migration — no second read of the legacy file). */
+  readonly payload: string | undefined;
+};
+
+/** `readFile`, with the ENOENT / other split every reader needs. */
+async function readStoreFile(
+  file: string,
+  absentPath: string,
+): Promise<{ store?: SeatStore; payload?: string }> {
   try {
-    payload = await fs.readFile(seatStorePath(sessionDir), "utf8");
+    const payload = await fs.readFile(file, "utf8");
+    return { payload, store: parseSeatStore(payload, file) };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       // (a) STORE ABSENT — not an error. The first write creates the file.
-      return emptyStore("absent", seatStorePath(sessionDir));
+      return { store: emptyStore("absent", absentPath) };
     }
     // (c) UNREADABLE (EACCES, EIO, …) — THE READER DOES NOT THROW, and that is what
     // "reader fails open" means: routing continues via the `holder_active` mirror
     // rather than the whole box becoming unroutable over one bad permission bit. What
     // it must NOT do is pretend the store is empty, so the state travels with the
     // result and every caller can tell the two apart.
-    return emptyStore("unreadable", seatStorePath(sessionDir));
+    return { store: emptyStore("unreadable", file) };
   }
-  return parseSeatStore(payload, seatStorePath(sessionDir));
+}
+
+/**
+ * Read the store by the transition rules of `seat-store-location.ts`, READ FIRST: the store file's own read tells
+ * whether it exists, so the common case is ONE read of the store file (AP11's bound) and no probe. ENOENT ⇒ the
+ * legacy file; any other failure ⇒ the store file's own `unreadable` (never a fallback); a file without acpx's
+ * stamp ⇒ refused, the legacy file instead.
+ */
+async function readSeatStoreResolved(sessionDir: string): Promise<ResolvedSeatStore> {
+  const file = seatStorePath(sessionDir);
+  const legacy = legacySeatStorePath(sessionDir);
+  const first = await readStoreFile(file, file);
+  if (first.payload === undefined) {
+    if (first.store?.fileState !== "absent") {
+      return { store: first.store!, location: { kind: "store", file }, payload: undefined };
+    }
+    const fallback = await readStoreFile(legacy, file);
+    return {
+      store: fallback.store!,
+      location: { kind: "legacy-fallback", file: legacy },
+      payload: fallback.payload,
+    };
+  }
+  if (await seatStoreIsStamped(sessionDir)) {
+    return { store: first.store!, location: { kind: "store", file }, payload: first.payload };
+  }
+  const refused = await readStoreFile(legacy, legacy);
+  return {
+    store: refused.store!,
+    location: { kind: "legacy-refused", file: legacy },
+    payload: refused.payload,
+  };
 }
 
 /**
@@ -742,7 +799,9 @@ async function reprojectChangedSeatNames(
   }
   const indexPath = path.join(sessionDir, SESSION_INDEX_FILE);
   try {
-    const index = JSON.parse(await fs.readFile(indexPath, "utf8")) as { entries?: unknown };
+    const index = JSON.parse(await fs.readFile(indexPath, "utf8")) as {
+      entries?: unknown;
+    };
     if (!Array.isArray(index.entries) || !patchEntryNames(index.entries, changed)) {
       return;
     }
@@ -876,11 +935,10 @@ export type SeatStoreMutation =
   | { readonly kind: "write"; readonly seats: ReadonlyMap<string, SeatRecord> };
 
 async function writeSeatStoreAtomically(
-  sessionDir: string,
+  filePath: string,
   seats: ReadonlyMap<string, SeatRecord>,
   unparsedRows: ReadonlyMap<string, unknown>,
 ): Promise<void> {
-  const filePath = seatStorePath(sessionDir);
   assertBoxWideWriteAllowed("seat-store", filePath);
   // Per-call randomUUID for the reason `writeSessionIndex` documents:
   // `${pid}.${Date.now()}` alone is NOT unique, so two writes from this process in
@@ -946,7 +1004,8 @@ export async function withSeatStoreWrite<T>(
   assertBoxWideWriteAllowed("seat-store", seatStorePath(sessionDir));
   // OUTSIDE the hold, deliberately: directory creation is I/O, and the hold's body
   // is operations on one file and nothing else.
-  await fs.mkdir(sessionDir, { recursive: true });
+  // The store lives in its own directory (brick 201a9307), and the lock file is created inside it.
+  await fs.mkdir(path.dirname(seatStorePath(sessionDir)), { recursive: true });
   if (isSessionIndexLockHeld()) {
     throw new LockOrderError();
   }
@@ -961,7 +1020,10 @@ export async function withSeatStoreWrite<T>(
       label: "seat store lock",
       budgetMs: SEAT_LOCK_BUDGET_MS,
       staleMs: SEAT_LOCK_STALE_MS,
-      legacyBody: () => ({ pid: process.pid, acquiredAt: new Date().toISOString() }),
+      legacyBody: () => ({
+        pid: process.pid,
+        acquiredAt: new Date().toISOString(),
+      }),
       makeTimeoutError: (lockPath, holder) => new SeatLockTimeoutError(lockPath, holder),
     },
     async () =>
@@ -972,11 +1034,71 @@ export async function withSeatStoreWrite<T>(
   );
 }
 
+/**
+ * Inside the seat lock: read the store and decide which file this write goes to, migrating first when it must
+ * (brick 201a9307).
+ *
+ * - `store`            the stamped store file. Write there.
+ * - `legacy-refused`   an unstamped file sits at the store path: DEGRADED — read and write the legacy file, never the
+ *                      planted one (the refusal is already on stderr).
+ * - `legacy-fallback`  the store file does not exist. If the legacy file holds a store that PARSES, copy it over
+ *                      (the migration, idempotent: once the store file exists this branch is never taken again) and
+ *                      continue on the store file. A legacy file that does not parse is NOT migrated: the write fails
+ *                      closed on it exactly as before, and the operator repairs it where it is. With no legacy file
+ *                      the box is fresh; the store file is created by the write, stamp first.
+ *
+ * The OLD FILE IS LEFT IN PLACE: a rollback to a pre-move acpx finds its data there (stale from this point on).
+ */
+async function readForWrite(sessionDir: string): Promise<ResolvedSeatStore> {
+  const resolved = await readSeatStoreResolved(sessionDir);
+  if (
+    resolved.location.kind !== "legacy-fallback" ||
+    resolved.payload === undefined ||
+    resolved.store.fileState !== "ok"
+  ) {
+    return resolved;
+  }
+  await migrateLegacyStore(sessionDir, resolved.payload);
+  return {
+    ...resolved,
+    store: { ...resolved.store, storePath: seatStorePath(sessionDir) },
+    location: { kind: "store", file: seatStorePath(sessionDir) },
+  };
+}
+
+/** Stamp first, then the file by temp + LINK (fails EEXIST rather than replacing a file that appeared since
+ * the read saw none). A crash between the two leaves a stamp and no file, which reads as absent and
+ * migrates again — idempotent. */
+async function migrateLegacyStore(sessionDir: string, legacyPayload: string): Promise<void> {
+  const target = seatStorePath(sessionDir);
+  assertBoxWideWriteAllowed("seat-store", target);
+  await writeSeatStoreStamp(sessionDir);
+  const tempFile = `${target}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+  await fs.writeFile(tempFile, legacyPayload, "utf8");
+  try {
+    await fs.link(tempFile, target);
+  } finally {
+    await fs.rm(tempFile, { force: true });
+  }
+}
+
+async function writeSeatStoreStamp(sessionDir: string): Promise<void> {
+  const stampFile = seatStoreStampPath(sessionDir);
+  const tempFile = `${stampFile}.${process.pid}.${randomUUID()}.tmp`;
+  await fs.writeFile(tempFile, seatStoreStampPayload(), "utf8");
+  try {
+    await fs.rename(tempFile, stampFile);
+  } catch (error) {
+    await fs.rm(tempFile, { force: true });
+    throw error;
+  }
+}
+
 async function writeSeatStoreHold<T>(
   sessionDir: string,
   mutate: (store: SeatStore) => { mutation: SeatStoreMutation; result: T },
 ): Promise<T> {
-  const store = await readSeatStore(sessionDir);
+  const { store, location } = await readForWrite(sessionDir);
   const { mutation, result } = mutate(store);
   if (mutation.kind === "no-change") {
     return result;
@@ -995,9 +1117,17 @@ async function writeSeatStoreHold<T>(
   // already taken, so the bound now holds UNCONDITIONALLY rather than only when the
   // store happens to be non-empty.
   if (store.fileState === "malformed" || store.fileState === "unreadable") {
-    throw new SeatStoreUnwritableError(seatStorePath(sessionDir), store.fileState);
+    throw new SeatStoreUnwritableError(store.storePath, store.fileState);
   }
-  await writeSeatStoreAtomically(sessionDir, mutation.seats, store.unparsedRows);
+  if (location.kind === "legacy-fallback") {
+    // Fresh box (no legacy file): this write creates the store file, so the stamp goes first.
+    await writeSeatStoreStamp(sessionDir);
+  }
+  await writeSeatStoreAtomically(
+    location.kind === "legacy-refused" ? location.file : seatStorePath(sessionDir),
+    mutation.seats,
+    store.unparsedRows,
+  );
   await reprojectChangedSeatNames(sessionDir, store.seats, mutation.seats);
   return result;
 }
@@ -1520,7 +1650,7 @@ export function seatRowMissingMessage(
     // one that only lives in the archive) is invisible to the scan and may well be the
     // seat's holder (L4 verification case C, 2026-10-03).
     return (
-      `${subject}, and no readable session record in ${path.dirname(storePath)} carries that ` +
+      `${subject}, and no readable session record in ${sessionDirOfSeatStorePath(storePath)} carries that ` +
       `seat id. Check the id for a typo (\`acpx seats list\` shows the seats that exist).`
     );
   }

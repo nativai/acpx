@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { withTempHome as withTempHomeFixture } from "./runtime-test-helpers.js";
-
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 /**
  * L4 — seat-store refusals (container 4b12e368; bricks bf454a2c, 6391b51b, 92c4f30a,
  * a18c822f). R21 is the rule: a refusal names the PROPERTY that makes a case safe, never
@@ -92,7 +92,7 @@ function withRig(run: (homeDir: string) => Promise<void>): Promise<void> {
 }
 
 function storePath(homeDir: string): string {
-  return path.join(homeDir, ".acpx", "sessions", "seats.json");
+  return stampedSeatStoreFileIn(path.join(homeDir, ".acpx", "sessions"));
 }
 
 function seatRow(seatId: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {

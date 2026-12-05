@@ -19,6 +19,7 @@ import { serializeSessionRecordForDisk } from "../src/session/persistence/serial
 import { agentPodEnv, agentPodHome, CLI, runCli, type ChildRun } from "./pod-a3-helpers.js";
 import { startRecordedAtrium } from "./pod-kit/recorded-atrium.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 
 // K5 round 4 follow-ups (brick 3543498a; source: the K5R4 TE round 2, brick 46b827ba). Three guarantees of the armed
 // verdict child's READ EVIDENCE (`src/pod/armed-guards.ts`) that no row could fail on:
@@ -123,7 +124,7 @@ function evidenceBlindToSeats(): () => void {
 
 async function seatLookupOnTruncatedSeatFile(seam: boolean): Promise<Told> {
   const home = await makeHome();
-  await fs.writeFile(path.join(sessionsOf(home), "seats.json"), '{"2222');
+  await fs.writeFile(stampedSeatStoreFileIn(sessionsOf(home)), '{"2222');
   return await armedRead(home, () => resolveSeatActiveHolder("--seat", SEAT), {
     install: seam ? evidenceBlindToSeats : undefined,
   });
@@ -210,13 +211,13 @@ async function podStatusOfSeatWithTruncatedSeatFile(
   const { home } = agentPodHome();
   await fs.mkdir(sessionsOf(home), { recursive: true });
   if (seatFile === "file") {
-    await fs.writeFile(path.join(sessionsOf(home), "seats.json"), '{"2222');
+    await fs.writeFile(stampedSeatStoreFileIn(sessionsOf(home)), '{"2222');
   } else {
     // the seat file is ITSELF a symlink, under its canonical name, to a truncated file outside the store
     await fs.writeFile(path.join(home, "elsewhere-seats.json"), '{"2222');
     await fs.symlink(
       path.join(home, "elsewhere-seats.json"),
-      path.join(sessionsOf(home), "seats.json"),
+      stampedSeatStoreFileIn(sessionsOf(home)),
     );
   }
   const entry = path.join(
@@ -496,10 +497,12 @@ const SPELLINGS: Spelling[] = [
     name: "seats.json through a symlinked HOME",
     expectFlagged: true,
     setup: async (home) => {
-      await fs.writeFile(path.join(sessionsOf(home), "seats.json"), '{"2222');
+      await fs.writeFile(stampedSeatStoreFileIn(sessionsOf(home)), '{"2222');
       const link = `${home}-link`;
       await fs.symlink(home, link);
-      return { read: () => fs.readFile(path.join(sessionsOf(link), "seats.json"), "utf8") };
+      return {
+        read: () => fs.readFile(stampedSeatStoreFileIn(sessionsOf(link)), "utf8"),
+      };
     },
   },
   {
@@ -509,7 +512,9 @@ const SPELLINGS: Spelling[] = [
       await fs.writeFile(path.join(sessionsOf(home), "index.json"), '{"entries":[');
       const link = `${home}-link`;
       await fs.symlink(home, link);
-      return { read: () => fs.readFile(path.join(sessionsOf(link), "index.json"), "utf8") };
+      return {
+        read: () => fs.readFile(path.join(sessionsOf(link), "index.json"), "utf8"),
+      };
     },
   },
   {
@@ -532,7 +537,9 @@ const SPELLINGS: Spelling[] = [
     setup: async (home) => {
       await fs.mkdir(path.join(home, "elsewhere"));
       await fs.writeFile(path.join(home, "elsewhere", `${ID}.json`), TRUNCATED_RECORD);
-      return { read: () => fs.readFile(path.join(home, "elsewhere", `${ID}.json`), "utf8") };
+      return {
+        read: () => fs.readFile(path.join(home, "elsewhere", `${ID}.json`), "utf8"),
+      };
     },
   },
   {
@@ -564,8 +571,10 @@ const SPELLINGS: Spelling[] = [
     expectFlagged: true,
     setup: async (home) => {
       await fs.writeFile(path.join(home, "target.json"), '{"2222');
-      await fs.symlink(path.join(home, "target.json"), path.join(sessionsOf(home), "seats.json"));
-      return { read: () => fs.readFile(path.join(sessionsOf(home), "seats.json"), "utf8") };
+      await fs.symlink(path.join(home, "target.json"), stampedSeatStoreFileIn(sessionsOf(home)));
+      return {
+        read: () => fs.readFile(stampedSeatStoreFileIn(sessionsOf(home)), "utf8"),
+      };
     },
   },
   {
@@ -577,7 +586,9 @@ const SPELLINGS: Spelling[] = [
         path.join(home, "elsewhere-index.txt"),
         path.join(sessionsOf(home), "index.json"),
       );
-      return { read: () => fs.readFile(path.join(sessionsOf(home), "index.json"), "utf8") };
+      return {
+        read: () => fs.readFile(path.join(sessionsOf(home), "index.json"), "utf8"),
+      };
     },
   },
   {

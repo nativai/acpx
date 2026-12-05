@@ -21,7 +21,7 @@ import {
   withTempHome as withTempHomeFixture,
   writeSessionRecordFile,
 } from "./runtime-test-helpers.js";
-
+import { seatStoreFileIn, stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 // Brick 5ad22d5d, GATE-B1-FALSIFIABILITY §G2 — "Any path yields a record read
 // back from disk with seat_id absent/empty" is the falsifying observation, and
 // THREE SEPARATE tests are required: a shared test exercising one path is
@@ -482,7 +482,7 @@ test("item 8 · a CORRUPT store still creates a USABLE session, keeps the seat_i
     const sessionDir = path.join(homeDir, ".acpx", "sessions");
     await fs.mkdir(sessionDir, { recursive: true });
     // A store that EXISTS and cannot be parsed — the writer must refuse to overwrite it.
-    await fs.writeFile(path.join(sessionDir, "seats.json"), "{ not json at all", "utf8");
+    await fs.writeFile(stampedSeatStoreFileIn(sessionDir), "{ not json at all", "utf8");
 
     const created = await runCli(
       [
@@ -530,7 +530,7 @@ test("item 8 · a CORRUPT store still creates a USABLE session, keeps the seat_i
     );
 
     // 4. AND THE CORRUPT BYTES SURVIVE — a corrupt store may hold hand-recoverable rows.
-    assert.match(await fs.readFile(path.join(sessionDir, "seats.json"), "utf8"), /not json at all/);
+    assert.match(await fs.readFile(seatStoreFileIn(sessionDir), "utf8"), /not json at all/);
 
     // 5. 🛑 AND IT REACHED THE DURABLE LEG — the SESSION STREAM, not only stderr (F8).
     // The ruling is "stderr AND the stream, never a silent catch", and assertion 3 above
@@ -598,7 +598,7 @@ test("item 8 / fork-copy · a CORRUPT store still produces a USABLE COPY, keeps 
     const sourceSeat = String((await readRecordJson(homeDir, sourceId)).seat_id);
 
     // NOW corrupt it, so the COPY's mint is the one that fails.
-    await fs.writeFile(path.join(sessionDir, "seats.json"), "{ not json at all", "utf8");
+    await fs.writeFile(stampedSeatStoreFileIn(sessionDir), "{ not json at all", "utf8");
 
     const copied = await runCli(
       ["--format", "json", "sessions", "copy", "--from", sourceId, "--name", "fc-copy"],
@@ -778,7 +778,7 @@ test("AP17 · a seat with no row is refused with the CAUSE and the REMEDY, not a
       (JSON.parse(founding.stdout.trim()) as { acpxRecordId?: unknown }).acpxRecordId,
     );
     const founderSeatId = String((await readRecordJson(homeDir, founderId)).seat_id);
-    const storeFile = path.join(homeDir, ".acpx", "sessions", "seats.json");
+    const storeFile = stampedSeatStoreFileIn(path.join(homeDir, ".acpx", "sessions"));
     const rows = JSON.parse(await fs.readFile(storeFile, "utf8")) as Record<string, unknown>;
     assert.ok(rows[founderSeatId], "fixture precondition: the product minted a row to remove");
     delete rows[founderSeatId];
@@ -1108,7 +1108,7 @@ test("item 8 / path 3 · an UNWRITABLE store still leaves a usable shadow record
     const sessionDir = path.join(homeDir, ".acpx", "sessions");
     await fs.mkdir(sessionDir, { recursive: true });
     // EXISTS and does not parse — the writer refuses rather than destroying it.
-    await fs.writeFile(path.join(sessionDir, "seats.json"), "{ not json at all", "utf8");
+    await fs.writeFile(stampedSeatStoreFileIn(sessionDir), "{ not json at all", "utf8");
 
     const parentRecord: SessionRecord = makeSessionRecordFixture({
       acpxRecordId: "parent-session",
@@ -1175,7 +1175,7 @@ test("item 8 / path 3 · an UNWRITABLE store still leaves a usable shadow record
     //    hand-recoverable rows, so the writer must never clear it to make itself work).
     const store = await readSeatStore(sessionDir);
     assert.equal(store.fileState, "malformed", "the store was overwritten or repaired");
-    assert.match(await fs.readFile(path.join(sessionDir, "seats.json"), "utf8"), /not json at all/);
+    assert.match(await fs.readFile(seatStoreFileIn(sessionDir), "utf8"), /not json at all/);
 
     // 4. THE DIAGNOSTIC WAS EMITTED AND NAMES THE REAL REMEDY. Never a bare catch — and for
     //    a CORRUPT store the remedy is quarantine-then-backfill, not "run the backfill",
@@ -1631,7 +1631,7 @@ async function runOrderingDiscriminator(homeDir: string, forkLeg: boolean): Prom
   const seedId = String(
     (JSON.parse(seed.stdout.trim()) as { acpxRecordId?: unknown }).acpxRecordId,
   );
-  const storePath = path.join(sessionDir, "seats.json");
+  const storePath = stampedSeatStoreFileIn(sessionDir);
   const before = JSON.parse(await fs.readFile(storePath, "utf8")) as Record<string, unknown>;
 
   // 1 · THE FAULT.
@@ -2120,7 +2120,7 @@ test(
       // Same induction as "item 8" above: a store that EXISTS and cannot be
       // parsed, so `withSeatStoreWrite` refuses to overwrite it (fail-closed)
       // while the create path itself fails OPEN (item 8's ruling).
-      const storePath = path.join(sessionDir, "seats.json");
+      const storePath = stampedSeatStoreFileIn(sessionDir);
       await fs.writeFile(storePath, "{ not json at all", "utf8");
 
       const created = await runCli(

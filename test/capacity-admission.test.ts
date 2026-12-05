@@ -28,6 +28,7 @@ import {
   readProcessBirthIdentity,
   serializeProcessBirthIdentity,
 } from "../src/process-identity.js";
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 
 // brick 8622b752 — the v1 create gate (CONCEPTION f7587c86 §5, §6.1 A2, §8.2; AMENDMENT
 // 2026-10-29). Every memory source is a FIXTURE tree (podinfo, cgroup, /proc, leases), so no row
@@ -225,7 +226,7 @@ function createdRecords(f: Fixture): string[] {
 }
 
 /** The seat store sits beside the records. */
-const seatStore = (f: Fixture) => path.join(f.root, ".acpx", "sessions", "seats.json");
+const seatStore = (f: Fixture) => stampedSeatStoreFileIn(path.join(f.root, ".acpx", "sessions"));
 
 function agentStarts(f: Fixture): Array<{ pid: number; classPresent: boolean }> {
   try {
@@ -561,6 +562,10 @@ test("pending: a dead admitter with no owner, an expired entry, and another cont
       admitterPid: dead.pid!,
       ...(identity ? { admitterIdentity: serializeProcessBirthIdentity(identity) } : {}),
     }),
+    entryFor({
+      key: "expired",
+      expiresAt: new Date(Date.now() - 1).toISOString(),
+    }),
     entryFor({ key: "expired", expiresAt: new Date(Date.now() - 1).toISOString() }),
     entryFor({ key: "other-container", instance: "pid:[1]:1" }),
   ]);
@@ -768,7 +773,10 @@ function publishWaiting(f: Fixture, count = 2, ageMs = 0): void {
 
 async function probeJson(f: Fixture, env: NodeJS.ProcessEnv, args: string[]) {
   const run = await runCli(["--format", "json", "capacity", ...args], env, f.root);
-  return { code: run.code, json: JSON.parse(run.stdout) as Record<string, unknown> };
+  return {
+    code: run.code,
+    json: JSON.parse(run.stdout) as Record<string, unknown>,
+  };
 }
 
 function decisionLog(f: Fixture): Array<Record<string, unknown>> {

@@ -44,7 +44,7 @@ import {
   writeQueueOwnerLock,
 } from "./queue-test-helpers.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
-
+import { seatStoreFileIn, stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 const CLI_PATH = fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const OWNER_PATH = fileURLToPath(new URL("./close-caller-owner.js", import.meta.url));
 
@@ -95,14 +95,16 @@ async function seedStore(
     closed_at: null,
   });
   await fs.writeFile(
-    path.join(dir, "seats.json"),
+    stampedSeatStoreFileIn(dir),
     `${JSON.stringify({
       [PARENT_SEAT]: seatRow(PARENT_SEAT, PARENT_ID),
       [CHILD_SEAT]: seatRow(CHILD_SEAT, CHILD_ID),
     })}\n`,
     "utf8",
   );
-  return { parentFileBefore: await fs.readFile(path.join(dir, recordFileName(PARENT_ID)), "utf8") };
+  return {
+    parentFileBefore: await fs.readFile(path.join(dir, recordFileName(PARENT_ID)), "utf8"),
+  };
 }
 
 // The CHILD's owner: a real keeper process (not an ancestor of the CLI) behind a recording socket.
@@ -342,7 +344,7 @@ for (const [selectorName, selectorArgs] of Object.entries(SELECTORS)) {
         );
         const { lockPath } = queuePaths(rig.homeDir, PARENT_ID);
         assert.equal(await fs.readFile(lockPath, "utf8"), rig.parentLeaseBefore);
-        const seats = JSON.parse(await fs.readFile(path.join(dir, "seats.json"), "utf8")) as Record<
+        const seats = JSON.parse(await fs.readFile(seatStoreFileIn(dir), "utf8")) as Record<
           string,
           { closed_at: unknown; active_holder_id: unknown }
         >;

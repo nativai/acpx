@@ -23,7 +23,7 @@ import {
   withTempHome,
   writeSessionRecordFile,
 } from "./runtime-test-helpers.js";
-
+import { seatStoreFileIn } from "./seat-store-fixture.js";
 /**
  * Brick 87497c17 (Daniel's Option A, 2026-10-07): A SEAT IS ARCHIVED WITH ITS ACTIVE HOLDER.
  *
@@ -105,7 +105,7 @@ async function plantRows(rig: Rig, rows: readonly RowSpec[]): Promise<void> {
 }
 
 async function seatsJson(rig: Rig): Promise<Record<string, Record<string, unknown>>> {
-  return JSON.parse(await fs.readFile(path.join(rig.hot, "seats.json"), "utf8")) as Record<
+  return JSON.parse(await fs.readFile(seatStoreFileIn(rig.hot), "utf8")) as Record<
     string,
     Record<string, unknown>
   >;
@@ -345,8 +345,14 @@ test("A5: an archived active holder of a STARRED seat is not folded — the seat
 
 test("A6: an archived seat whose RETIRED holder is still hot ⇒ `seats backfill --apply` mints nothing and reports it archived", async () => {
   await withRig(async (rig) => {
-    await writeHolder(rig, "holder-retired", SEAT_A, { ordinal: 1, active: false });
-    await writeHolder(rig, "holder-active", SEAT_A, { ordinal: 2, active: true });
+    await writeHolder(rig, "holder-retired", SEAT_A, {
+      ordinal: 1,
+      active: false,
+    });
+    await writeHolder(rig, "holder-active", SEAT_A, {
+      ordinal: 2,
+      active: true,
+    });
     await plantRows(rig, [{ seatId: SEAT_A, holder: "holder-active", nextOrdinal: 3 }]);
     await wave(rig, ["holder-active"]);
     assert.equal((await seatsJson(rig))[SEAT_A], undefined);
@@ -414,11 +420,11 @@ test("dry run: a wave's dry run writes nothing and predicts the seats it would f
   await withRig(async (rig) => {
     await writeHolder(rig, "holder-a", SEAT_A);
     await plantRows(rig, [{ seatId: SEAT_A, holder: "holder-a" }]);
-    const bytes = await fs.readFile(path.join(rig.hot, "seats.json"), "utf8");
+    const bytes = await fs.readFile(seatStoreFileIn(rig.hot), "utf8");
 
     const result = await wave(rig, ["holder-a"], true);
     assert.equal(result.applied, false);
-    assert.equal(await fs.readFile(path.join(rig.hot, "seats.json"), "utf8"), bytes);
+    assert.equal(await fs.readFile(seatStoreFileIn(rig.hot), "utf8"), bytes);
     await assert.rejects(fs.access(path.join(rig.hot, "seat-archive")));
     assert.deepEqual(
       result.seatArchive?.folded.map((seat) => seat.seatId),

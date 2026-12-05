@@ -1,11 +1,11 @@
 import fs from "node:fs/promises";
 import type { SessionRecord } from "../types.js";
 import { sessionBaseDir } from "./persistence.js";
+import { locateSeatStore } from "./persistence/seat-store-location.js";
 import {
   parseSeatStore,
   readSeatStore,
   seatFromStore,
-  seatStorePath,
   type SeatRecord,
   type SeatStore,
 } from "./persistence/seat-store.js";
@@ -203,7 +203,7 @@ export async function seatLabelsForRecord(
   let seat: SeatRecord | undefined;
   if (record.seatId !== undefined) {
     try {
-      const file = seatStorePath(sessionBaseDir());
+      const file = (await locateSeatStore(sessionBaseDir())).file;
       seat = seatFromStore(parseSeatStore(await readSeatStorePayload(file), file), record.seatId);
     } catch {
       seat = undefined;

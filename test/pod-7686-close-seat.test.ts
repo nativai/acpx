@@ -8,7 +8,7 @@ import { ownTargetRecordId } from "../src/pod/own-target.js";
 import { routeFor } from "../src/pod/placement-step.js";
 import { agentPodName } from "../src/pod/placement.js";
 import { makeSessionRecord, withTempHome, writeSessionRecordFile } from "./runtime-test-helpers.js";
-
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 // brick 7686016f — `acpx sessions close --seat <child seat> --after-turn` inside an agent pod was refused
 // `pass_through_refused … class-not-passable … target-unresolved`: "sessions close" named no `--seat` target flag.
 // The conformance row (every verb that registers --seat lists it) lives in test/pod-command-classes.test.ts.
@@ -28,7 +28,7 @@ function seatsDir(): string {
     closed_at: closedAt,
   });
   fs.writeFileSync(
-    path.join(dir, "seats.json"),
+    stampedSeatStoreFileIn(dir),
     JSON.stringify({
       [OWN_SEAT]: row(OWN, null),
       [CHILD_SEAT]: row(CHILD, null),
@@ -55,7 +55,11 @@ function ownOf(argv: string[], dir: string): string | null {
 test("7686 · `sessions close --seat <seat>` classifies WITH a target: the flag `--seat`, the seat value (red on 85fd1875: no target)", () => {
   const c = classify(["sessions", "close", "--seat", CHILD_SEAT, "--after-turn"]);
   assert.equal(c.path, "sessions close");
-  assert.deepEqual(c.target, { via: "flag", flag: "--seat", value: CHILD_SEAT });
+  assert.deepEqual(c.target, {
+    via: "flag",
+    flag: "--seat",
+    value: CHILD_SEAT,
+  });
   const viaUrl = classify(["sessions", "close", "--seat", url(`seat=${CHILD_SEAT}`)]);
   assert.deepEqual(viaUrl.target, {
     via: "flag",
@@ -68,6 +72,10 @@ test("7686 · the pair: `sessions close --session-id` and the operand form still
   assert.deepEqual(classify(["sessions", "close", "--session-id", CHILD]).target, {
     via: "flag",
     flag: "--session-id",
+    value: CHILD,
+  });
+  assert.deepEqual(classify(["sessions", "close", CHILD]).target, {
+    via: "operand",
     value: CHILD,
   });
   assert.deepEqual(classify(["sessions", "close", CHILD]).target, { via: "operand", value: CHILD });
@@ -140,7 +148,7 @@ test("7686 · atrium's door: classifyCall RESOLVES the seat to the holder's reco
     const sessions = path.join(home, ".acpx", "sessions");
     fs.mkdirSync(sessions, { recursive: true });
     fs.writeFileSync(
-      path.join(sessions, "seats.json"),
+      stampedSeatStoreFileIn(sessions),
       JSON.stringify({
         [CHILD_SEAT]: {
           seat_id: CHILD_SEAT,

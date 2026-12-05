@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { locateSeatStoreSync } from "../session/persistence/seat-store-location.js";
 import { acpxStateRoot } from "../session/persistence/session-base-dir.js";
 import type { TargetSelector } from "./command-classes.js";
 import { agentPodName } from "./placement.js";
@@ -118,7 +119,7 @@ function readJson(file: string): unknown {
 type SeatRow = { active_holder_id?: unknown; closed_at?: unknown };
 
 function readSeatRow(sessionsDir: string, seatId: string): SeatRow | undefined {
-  const store = readJson(path.join(sessionsDir, "seats.json"));
+  const store = readJson(locateSeatStoreSync(sessionsDir).file);
   const row =
     store && typeof store === "object" ? (store as Record<string, unknown>)[seatId] : undefined;
   return row && typeof row === "object" ? (row as SeatRow) : undefined;

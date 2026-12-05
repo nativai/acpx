@@ -14,7 +14,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
-import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AcpClient } from "../src/acp/client.js";
@@ -51,7 +50,7 @@ import {
 } from "../src/session/persistence/seat-store.js";
 import type { SessionContextFill, SessionRecord } from "../src/types.js";
 import { makeSessionRecord, withTempHome, writeSessionRecordFile } from "./runtime-test-helpers.js";
-
+import { seatStoreFileIn } from "./seat-store-fixture.js";
 const fill = (used: number, window: number, compactAt?: number): ContextFill => ({
   used,
   window,
@@ -561,11 +560,11 @@ test("the seat row carries the level; `default` removes it from disk; a wrong va
     assert.equal(seatFromStore(await readSeatStore(dir), SEAT)?.contextAlarm, undefined);
     assert.equal(await setSeatContextAlarm(dir, SEAT, 75), "set");
     assert.equal(await setSeatContextAlarm(dir, SEAT, 75), "unchanged");
-    const raw = JSON.parse(await fs.readFile(path.join(dir, "seats.json"), "utf8"));
+    const raw = JSON.parse(await fs.readFile(seatStoreFileIn(dir), "utf8"));
     assert.equal(raw[SEAT].context_alarm, 75);
     assert.equal(seatFromStore(await readSeatStore(dir), SEAT)?.contextAlarm, 75);
     assert.equal(await setSeatContextAlarm(dir, SEAT, undefined), "set");
-    const after = JSON.parse(await fs.readFile(path.join(dir, "seats.json"), "utf8"));
+    const after = JSON.parse(await fs.readFile(seatStoreFileIn(dir), "utf8"));
     assert.equal("context_alarm" in after[SEAT], false);
   });
   for (const bad of [150, 90.5, "90", null]) {
@@ -777,7 +776,9 @@ async function runTwoTurns(params: {
 }
 
 test("mid-turn: the crossing report injects ⟦CONTEXT-ALARM⟧ into the running turn — once — and the next turn opens with it", async () => {
-  const rig = await runTwoTurns({ usages: [850_000, 905_000, 930_000, 950_000] });
+  const rig = await runTwoTurns({
+    usages: [850_000, 905_000, 930_000, 950_000],
+  });
   assert.equal(rig.injected.length, 1, `exactly one mid-turn notice, got ${rig.injected.length}`);
   assert.match(
     rig.injected[0] ?? "",
@@ -802,7 +803,10 @@ test("bbe2bc47 — through the real runtime: the alarm, then a compaction, injec
 });
 
 test("bbe2bc47 — through the real runtime (negative): a dip just below the alarm injects no cleared notice", async () => {
-  const rig = await runTwoTurns({ usages: [905_000, 880_000, 920_000, 600_000], tailMs: 500 });
+  const rig = await runTwoTurns({
+    usages: [905_000, 880_000, 920_000, 600_000],
+    tailMs: 500,
+  });
   assert.equal(rig.injected.length, 1, `only the alarm, got ${JSON.stringify(rig.injected)}`);
   assert.match(rig.injected[0] ?? "", /is past your 90 % alarm/);
 });

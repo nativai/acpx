@@ -1491,7 +1491,7 @@ export type SessionRecord = {
    *
    * 🛑 THIS FIELD IS A MIRROR, NOT THE AUTHORITY — changed by Cluster A on
    * 2026-09-28. The authority is `active_holder_id` ON THE SEAT RECORD in
-   * `~/.acpx/sessions/seats.json` (`seat-store.ts`). This flag is a
+   * `~/.acpx/sessions/control/seats.json` (`seat-store.ts`). This flag is a
    * write-both projection of it with EXACTLY ONE WRITER — B2's activation
    * flip — kept only until every box reads the store. **Where the two
    * disagree, THE SEAT WINS**, and the disagreement is reported rather than

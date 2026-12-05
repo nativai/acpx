@@ -8,7 +8,7 @@ import { composeForkDivergenceNotice } from "../src/cli/session/fork-handoff.js"
 import { SEAT_STORE_NO_CHANGE, withSeatStoreWrite } from "../src/session/persistence.js";
 import { decideBrick, decideSessionBrick } from "../src/session/seat-brick.js";
 import { makeSessionRecord, withTempHome } from "./runtime-test-helpers.js";
-
+import { seatStoreFileIn } from "./seat-store-fixture.js";
 // Brick 155e1d8a (V1, P5-SEAT-VERIFY holes #1 #2 #4 #5 #7 #16 #18 + F6): every acpx CLI
 // surface where an agent names or reads another agent is seat-first. Every row drives the
 // REAL compiled CLI against the mock agent and reads the outcome back from the record on
@@ -695,9 +695,10 @@ async function shimEnv(rig: Rig, tag: string): Promise<{ env: NodeJS.ProcessEnv;
 }
 
 async function seatRowBrick(rig: Rig, seatId: string): Promise<unknown> {
-  const store = JSON.parse(
-    await fs.readFile(path.join(rig.sessionDir, "seats.json"), "utf8"),
-  ) as Record<string, { brick_id?: unknown }>;
+  const store = JSON.parse(await fs.readFile(seatStoreFileIn(rig.sessionDir), "utf8")) as Record<
+    string,
+    { brick_id?: unknown }
+  >;
   return store[seatId]?.brick_id ?? undefined;
 }
 

@@ -10,6 +10,7 @@ import {
   seatStorePath,
   withSeatStoreWrite,
 } from "../src/session/persistence/seat-store.js";
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 
 // AP11 — "THE PHASE-2 HOLD CANNOT ACQUIRE A THIRD OPERATION."
 // (ACTIVATION-PROTOCOL.md §2.6.1 / §10.)
@@ -50,7 +51,10 @@ const SEAT_ID = "11111111-1111-4111-8111-111111111111";
  * the next state is BUILT rather than mutated in place; that is deliberate in the
  * module and it is what stops a mutator from half-editing a shared object. */
 function bumpOrdinal(store: Parameters<Parameters<typeof withSeatStoreWrite<number>>[1]>[0]): {
-  mutation: { readonly kind: "write"; readonly seats: ReadonlyMap<string, SeatRecordLike> };
+  mutation: {
+    readonly kind: "write";
+    readonly seats: ReadonlyMap<string, SeatRecordLike>;
+  };
   result: number;
 } {
   const seat = seatFromStore(store, SEAT_ID);
@@ -100,8 +104,13 @@ function classify(sessionDir: string, value: string): string {
   if (!value.startsWith(sessionDir)) {
     return "outside";
   }
-  if (value === sessionDir) {
+  if (value === sessionDir || value === path.join(sessionDir, "control")) {
     return "session-dir";
+  }
+  // The PRE-MOVE file (brick 201a9307): read only while the store file does not exist, so it is the transition's
+  // own I/O and not the store's — the bound below counts store I/O on the store file.
+  if (value === path.join(sessionDir, "seats.json")) {
+    return "legacy-store";
   }
   const base = path.basename(value);
   // brick ae547131 §6.3 — the seat store now has its own `seats.json.lock` (and every lock is
@@ -110,6 +119,10 @@ function classify(sessionDir: string, value: string): string {
   // which would otherwise count the lock's temp file as a second store write.
   if (/\.json\.lock(?:\.\d+\.[0-9a-f-]+\.tmp)?$/.test(base)) {
     return "lock";
+  }
+  // The stamp (and its temp file) beside the store file — brick 201a9307. Not store I/O, not a record.
+  if (base.startsWith(".migrated-by-acpx")) {
+    return "stamp";
   }
   if (base === SEAT_STORE_BASENAME) {
     return "seat-store";
@@ -172,7 +185,7 @@ async function withStoreDir<T>(run: (sessionDir: string) => Promise<T>): Promise
   // through `withSeatStoreWrite`, so the fixture cannot mask a defect in the very
   // writer under test.
   await fsp.writeFile(
-    seatStorePath(sessionDir),
+    stampedSeatStoreFileIn(sessionDir),
     `${JSON.stringify({
       [SEAT_ID]: {
         seat_id: SEAT_ID,

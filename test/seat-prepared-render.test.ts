@@ -9,7 +9,7 @@ import {
   withTempHome as withTempHomeFixture,
   writeSessionRecordFile,
 } from "./runtime-test-helpers.js";
-
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 /**
  * Brick 9956d212 item (2) — the holders line of `seats show` names a PREPARED holder (a
  * placement with no ordinal yet) `prepared`, never `#?`. A `?` reads as a bug in the
@@ -60,7 +60,7 @@ async function withRig(run: (homeDir: string) => Promise<void>): Promise<void> {
     const sessions = path.join(homeDir, ".acpx", "sessions");
     await fs.mkdir(sessions, { recursive: true });
     await fs.writeFile(
-      path.join(sessions, "seats.json"),
+      stampedSeatStoreFileIn(sessions),
       `${JSON.stringify({
         [SEAT]: {
           seat_id: SEAT,

@@ -22,8 +22,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { seatStoreFileIn } from "./seat-store-fixture.js";
 import { withTempHome as sharedWithTempHome } from "./temp-home.js";
-
 const CLI_PATH = fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const MOCK_AGENT_PATH = fileURLToPath(new URL("./mock-agent.js", import.meta.url));
 const MOCK_AGENT_COMMAND = `node ${JSON.stringify(MOCK_AGENT_PATH)}`;
@@ -138,9 +138,10 @@ async function newSession(
 
 // seats.json is a flat map: seat id → persisted row.
 async function seatRows(homeDir: string): Promise<Record<string, { name?: string }>> {
-  return JSON.parse(
-    await fs.readFile(path.join(sessionsDir(homeDir), "seats.json"), "utf8"),
-  ) as Record<string, { name?: string }>;
+  return JSON.parse(await fs.readFile(seatStoreFileIn(sessionsDir(homeDir)), "utf8")) as Record<
+    string,
+    { name?: string }
+  >;
 }
 
 async function workdir(homeDir: string, name: string): Promise<string> {

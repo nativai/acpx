@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { withTempHome as withTempHomeFixture } from "./runtime-test-helpers.js";
-
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 /**
  * Brick a6884bb9 — `seats show` / `seats list` RENDER `favorite`, which `seats favorite
  * --on|--off` already sets.
@@ -80,7 +80,7 @@ function withRig(run: (homeDir: string) => Promise<void>): Promise<void> {
 }
 
 function storePath(homeDir: string): string {
-  return path.join(homeDir, ".acpx", "sessions", "seats.json");
+  return stampedSeatStoreFileIn(path.join(homeDir, ".acpx", "sessions"));
 }
 
 function seatRow(seatId: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {

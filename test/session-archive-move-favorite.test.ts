@@ -5,7 +5,7 @@ import test from "node:test";
 import { revalidateBeforeApply } from "../src/session/archive/move.js";
 import { withSeatStoreWrite } from "../src/session/persistence/seat-store.js";
 import { withTempDir } from "./runtime-test-helpers.js";
-
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 /**
  * `revalidateBeforeApply` / `revalidateRecord` — the APPLY-TIME twin of
  * `retention.ts`'s seat-aware `favorite` blocker (D-STAR, brick `6adabe72`).
@@ -252,7 +252,7 @@ const SEAT_DANGLING = "ffffffff-3333-4333-8333-333333333333";
 const SEAT_OTHER = "99999999-4444-4444-8444-444444444444";
 
 async function writeRawSeatStore(hotDir: string, payload: string): Promise<void> {
-  await fs.writeFile(path.join(hotDir, "seats.json"), payload, "utf8");
+  await fs.writeFile(stampedSeatStoreFileIn(hotDir), payload, "utf8");
 }
 
 const HEALTHY_STORE_WITHOUT_THE_SEAT = JSON.stringify({

@@ -19,7 +19,7 @@ import { dispatchUtility, type UtilityDeps } from "../src/pod/utility-branch.js"
 import { startFakeApiServer } from "./pod-kit/fake-apiserver.js";
 import { RELEASE_TOOLS, startFakeBroker } from "./pod-kit/fake-broker.js";
 import { makeSessionRecord, writeSessionRecordFile } from "./runtime-test-helpers.js";
-
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 // Brick 8dc8170f — acpx puts the session's display name and brick in the broker request, so the broker's
 // `session-name` / `brick` annotations on the agent pod are no longer "" (Atlas names the pod with them).
 // The rows drive the REAL CLI in pod mode (A1's seam) against the kit's fake broker and read the POST body
@@ -109,12 +109,12 @@ async function fixture(opts: {
         : { brick_id: opts.seat.brickRef, brick_id_validated: true }),
     };
     fs.writeFileSync(
-      path.join(home, ".acpx", "sessions", "seats.json"),
+      stampedSeatStoreFileIn(path.join(home, ".acpx", "sessions")),
       `${JSON.stringify({ [SEAT]: row })}\n`,
     );
   }
   if (opts.seatStoreFifo) {
-    execFileSync("mkfifo", [path.join(home, ".acpx", "sessions", "seats.json")]);
+    execFileSync("mkfifo", [stampedSeatStoreFileIn(path.join(home, ".acpx", "sessions"))]);
   }
   const env: NodeJS.ProcessEnv = {
     ...process.env,

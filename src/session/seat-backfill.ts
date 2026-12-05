@@ -22,6 +22,7 @@ import { writeSessionRecordAuthorizingSeatHolderWithoutIndex } from "./persisten
 import { archivedSeatRefusal, readSeatArchiveLedger } from "./persistence/seat-archive.js";
 import { seatFieldsToIndexEntry } from "./persistence/seat-fields.js";
 import { findHolderlessSeats, reapHolderlessSeats } from "./persistence/seat-holderless.js";
+import { locateSeatStore, sessionDirOfSeatStorePath } from "./persistence/seat-store-location.js";
 import {
   backfillSeatRow,
   fillSeatActiveHolder,
@@ -35,7 +36,6 @@ import {
   type SeatBrickLink,
   type SeatRecord,
   SEAT_STORE_FILE,
-  seatStorePath,
   SeatStoreUnwritableError,
 } from "./persistence/seat-store.js";
 
@@ -728,7 +728,7 @@ async function preflight(sessionDir: string): Promise<Map<string, SessionIndexEn
   }
   const store = await readSeatStore(sessionDir);
   if (store.fileState === "malformed" || store.fileState === "unreadable") {
-    throw new SeatStoreUnwritableError(seatStorePath(sessionDir), store.fileState);
+    throw new SeatStoreUnwritableError(store.storePath, store.fileState);
   }
   const index = await readSessionIndex(sessionDir);
   if (!index) {
@@ -792,7 +792,9 @@ function backupSuffixFor(now: Date): string {
  */
 async function takeStoreBackups(sessionDir: string, suffix: string): Promise<string[]> {
   const made: string[] = [];
-  for (const target of [sessionIndexPath(sessionDir), seatStorePath(sessionDir)]) {
+  // The seat store: the file a read would use (the store file, or the pre-move one on a box not yet migrated).
+  const seatStoreFile = (await locateSeatStore(sessionDir)).file;
+  for (const target of [sessionIndexPath(sessionDir), seatStoreFile]) {
     const copy = await copyAside(target, suffix);
     if (copy) {
       made.push(copy);
@@ -1436,7 +1438,7 @@ export async function countStaleSeatIndexEntries(sessionDir: string): Promise<nu
  * `SeatRowMissingError` and the layer around the hold calls this). Brick `bf454a2c`.
  */
 export async function explainSeatRowMissing(error: SeatRowMissingError): Promise<string> {
-  const sessionDir = path.dirname(error.storePath);
+  const sessionDir = sessionDirOfSeatStorePath(error.storePath);
   // Brick 87497c17: neither a typo nor a backfill case — the seat left with its archived holder.
   const archived = await archivedSeatRefusal(sessionDir, error.seatId);
   if (archived) {

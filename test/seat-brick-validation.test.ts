@@ -17,6 +17,7 @@ import {
   withTempHome as withTempHomeFixture,
   writeSessionRecordFile,
 } from "./runtime-test-helpers.js";
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 
 /**
  * Brick `9984c510` — the seat's canonical `brick_id` must CARRY ITS VALIDATION
@@ -123,7 +124,11 @@ async function writeRawSeatStore(
   seats: Record<string, Record<string, unknown>>,
 ): Promise<void> {
   await fs.mkdir(sessionsDir(homeDir), { recursive: true });
-  await fs.writeFile(seatStorePath(sessionsDir(homeDir)), `${JSON.stringify(seats)}\n`, "utf8");
+  await fs.writeFile(
+    stampedSeatStoreFileIn(sessionsDir(homeDir)),
+    `${JSON.stringify(seats)}\n`,
+    "utf8",
+  );
 }
 
 function rawSeatRow(
