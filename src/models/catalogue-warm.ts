@@ -45,6 +45,7 @@ import fs from "node:fs";
 import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { withoutCallerScopedEnv } from "../config/providers.js";
 import { podMode } from "../pod/placement.js";
 import { claudeAdvertisementNeedsProbe } from "./claude-advertisement.js";
 import { CATALOGUE_TTL_MS, defaultCatalogueCachePath } from "./openrouter-catalogue.js";
@@ -319,7 +320,8 @@ function detachRefreshChild(
       // Same hardening as the queue owner: never inherit a cwd that may have
       // been reaped, or the detached child dies on `uv_cwd`.
       cwd: safeSpawnCwd(),
-      env,
+      // F-A1: a detached helper outlives the caller and is no longer its own process.
+      env: withoutCallerScopedEnv(env),
       windowsHide: true,
     });
     // THE LINE THAT MAKES THE PARENT ABLE TO EXIT. Without it the child's handle

@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OPENROUTER_SHIM_CODE } from "../config/openrouter-shim-code.js";
+import { deleteCallerScopedEnv } from "../config/providers.js";
 import { writeFileReplacingSync } from "../temp-name.js";
 import type { RoutingPolicyWarning } from "./openrouter-provider-policy.js";
 
@@ -129,6 +130,8 @@ export function spawnOpenRouterShim(
       OR_UPSTREAM_BASE: options.upstreamBase,
       PORT: "0",
     };
+    // F-A1: the shim gets its base by option, never by a caller-scoped variable.
+    deleteCallerScopedEnv(shimEnv);
     if (options.reasoningEffort) {
       shimEnv.OR_REASONING_EFFORT = options.reasoningEffort;
     }

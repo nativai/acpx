@@ -72,7 +72,7 @@ import {
   fingerprintCredential,
   loadBoxProviders,
   resolveBoxProviderKey,
-  resolveOpenRouterBaseUrl,
+  resolveOpenRouterLookupBaseUrl,
   type BoxProviderEntry,
   type BoxProviderLookupOptions,
 } from "../config/providers.js";
@@ -304,7 +304,7 @@ export type EntitlementLoadOptions = BoxProviderLookupOptions & {
   offline?: boolean;
   now?: number;
   entry?: BoxProviderEntry | undefined;
-  /** The API base. Absent ⇒ {@link resolveOpenRouterBaseUrl} over the lookup options. */
+  /** The API base. Absent ⇒ {@link resolveOpenRouterLookupBaseUrl} over the lookup options. */
   baseUrl?: string;
   /** Injected for tests. Receives the resolved key and base; returns the ids the key allows. */
   fetchAllowed?: (key: string, baseUrl: string) => Promise<EntitlementSnapshot>;
@@ -314,7 +314,7 @@ export type EntitlementLoadOptions = BoxProviderLookupOptions & {
 function entitlementBaseUrl(options: EntitlementLoadOptions): string {
   return (
     options.baseUrl ??
-    resolveOpenRouterBaseUrl({
+    resolveOpenRouterLookupBaseUrl({
       ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
       ...(options.providersPath !== undefined ? { providersPath: options.providersPath } : {}),
     })
@@ -367,7 +367,7 @@ export type EntitlementSnapshot = {
  */
 export async function fetchOpenRouterAllowedModels(
   key: string,
-  baseUrl: string = resolveOpenRouterBaseUrl(),
+  baseUrl: string = resolveOpenRouterLookupBaseUrl(),
 ): Promise<EntitlementSnapshot> {
   const url = openRouterModelsUserUrl(baseUrl);
   const response = await fetch(url, {

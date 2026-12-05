@@ -30,6 +30,7 @@ import {
   OPENROUTER_GATEWAY_BASE_URL,
   resetOpenRouterBaseUrlWarnings,
   resolveOpenRouterBaseUrl,
+  resolveOpenRouterLookupBaseUrl,
 } from "../src/config/providers.js";
 import {
   loadOpenRouterCatalogue,
@@ -271,13 +272,23 @@ test("M1 resolver · amendment 2: a trailing space and a trailing /\\n are trimm
     for (const raw of [`${STUB_BASE} `, `${STUB_BASE}/\n`, `\t ${STUB_BASE}//\r\n `]) {
       const warnings: string[] = [];
       assert.equal(normalizeOpenRouterBaseUrl(raw), STUB_BASE, JSON.stringify(raw));
+      // A lookup honours the allowed stub (beforeEach); a session takes only default/gateway.
       assert.equal(
-        resolveOpenRouterBaseUrl({
+        resolveOpenRouterLookupBaseUrl({
           providersPath: writeProviders(dir, raw),
           warn: (message: string) => warnings.push(message),
         }),
         STUB_BASE,
         JSON.stringify(raw),
+      );
+      const gatewayRaw = raw.replace(STUB_BASE, OPENROUTER_GATEWAY_BASE_URL);
+      assert.equal(
+        resolveOpenRouterBaseUrl({
+          providersPath: writeProviders(dir, gatewayRaw),
+          warn: (message: string) => warnings.push(message),
+        }),
+        OPENROUTER_GATEWAY_BASE_URL,
+        JSON.stringify(gatewayRaw),
       );
       assert.deepEqual(warnings, [], "a trimmed value is valid — no warning");
     }
@@ -328,7 +339,7 @@ test("M1 amendment 2 · the cache stamp and the request URL use the NORMALISED b
 });
 
 test("M1 amendment 2 · pi models.json carries the NORMALISED base for a raw value with a trailing space", () => {
-  const fx = piFixture(`${STUB_BASE} `);
+  const fx = piFixture(`${OPENROUTER_GATEWAY_BASE_URL} `);
   try {
     const plan = applyHarnessConfigDir({
       env: fx.env,
@@ -341,8 +352,8 @@ test("M1 amendment 2 · pi models.json carries the NORMALISED base for a raw val
     assert.ok(plan);
     const openrouter = JSON.parse(readFileSync(path.join(plan.dir, "models.json"), "utf8"))
       .providers.openrouter;
-    assert.equal(openrouter.baseUrl, STUB_BASE);
-    assert.equal(openrouter.models[0].baseUrl, STUB_BASE);
+    assert.equal(openrouter.baseUrl, OPENROUTER_GATEWAY_BASE_URL);
+    assert.equal(openrouter.models[0].baseUrl, OPENROUTER_GATEWAY_BASE_URL);
   } finally {
     removeTempHomeSync(fx.root);
   }
@@ -419,9 +430,9 @@ test("M1 providers · a valid base is reported normalised; no base reports the d
   const dir = tempDir("acpx-m1-resolve-");
   try {
     const [configured] = describeBoxProviders({
-      providersPath: writeProviders(dir, ` ${STUB_BASE}/ `),
+      providersPath: writeProviders(dir, ` ${OPENROUTER_GATEWAY_BASE_URL}/ `),
     });
-    assert.equal(configured.baseUrl, STUB_BASE);
+    assert.equal(configured.baseUrl, OPENROUTER_GATEWAY_BASE_URL);
     assert.equal("baseUrlInvalid" in configured, false);
     const [unset] = describeBoxProviders({ providersPath: writeProviders(dir) });
     assert.equal(unset.baseUrl, DEFAULT_OPENROUTER_BASE_URL);
@@ -431,13 +442,14 @@ test("M1 providers · a valid base is reported normalised; no base reports the d
     removeTempHomeSync(dir);
   }
   // Positive control for the CLI rows below: a valid base DOES appear, in both forms.
-  const json = JSON.parse(providersList(STUB_BASE, "json").split("\n")[0]) as {
+  const json = JSON.parse(providersList(OPENROUTER_GATEWAY_BASE_URL, "json").split("\n")[0]) as {
     providers: { baseUrl?: string; baseUrlInvalid?: boolean }[];
   };
-  assert.equal(json.providers[0].baseUrl, STUB_BASE);
-  assert.match(
-    providersList(STUB_BASE, "text"),
-    new RegExp(`base ${STUB_BASE.replaceAll(".", "\\.")}`),
+  assert.equal(json.providers[0].baseUrl, OPENROUTER_GATEWAY_BASE_URL);
+  assert.ok(
+    providersList(OPENROUTER_GATEWAY_BASE_URL, "text").includes(
+      `base ${OPENROUTER_GATEWAY_BASE_URL}`,
+    ),
   );
 });
 
@@ -753,7 +765,8 @@ test("M1 generation · default ⇒ today's URL; configured ⇒ <base>/generation
   try {
     for (const [base, expected] of [
       [undefined, "https://openrouter.ai/api/v1/generation?id=gen-M1-1"],
-      [STUB_BASE, `${STUB_BASE}/generation?id=gen-M1-1`],
+      // Session-serving: only the default or the gateway (the allow env never applies, F-A1).
+      [OPENROUTER_GATEWAY_BASE_URL, `${OPENROUTER_GATEWAY_BASE_URL}/generation?id=gen-M1-1`],
     ] as const) {
       resetGenerationResolverState();
       const { fetchImpl, urls } = recordingFetch({ data: { provider_name: "Modal" } });
@@ -779,7 +792,7 @@ test("M1 generation · default ⇒ today's URL; configured ⇒ <base>/generation
 test("M1 refusal · default ⇒ today's URL; configured (process providers.json) ⇒ <base>/chat/completions", async () => {
   for (const [base, expected] of [
     [undefined, "https://openrouter.ai/api/v1/chat/completions"],
-    [STUB_BASE, `${STUB_BASE}/chat/completions`],
+    [OPENROUTER_GATEWAY_BASE_URL, `${OPENROUTER_GATEWAY_BASE_URL}/chat/completions`],
   ] as const) {
     await withStateHome(base, async () => {
       const { fetchImpl, urls } = recordingFetch({});
@@ -839,7 +852,7 @@ function piFixture(base: unknown) {
 test("M1 pi · models.json, the repaired row and a provisioned row all carry the resolved base", () => {
   for (const [base, expected] of [
     [undefined, "https://openrouter.ai/api/v1"],
-    [STUB_BASE, STUB_BASE],
+    [OPENROUTER_GATEWAY_BASE_URL, OPENROUTER_GATEWAY_BASE_URL],
   ] as const) {
     const fx = piFixture(base);
     try {
@@ -898,68 +911,33 @@ async function captureServer() {
   };
 }
 
-test("M1 amendment 2 · the shim child gets the NORMALISED base: a trailing space never reaches the path", async () => {
-  const capture = await captureServer();
-  try {
-    await withAllowedBases([`${capture.origin}/api/v1`], () =>
-      withStateHome(`${capture.origin}/api/v1 `, async (home) => {
-        const env: NodeJS.ProcessEnv = { HOME: home };
-        const shim = await startOpenRouterShimForSession(
-          env,
-          "m1-shim-ws",
-          SYNTHETIC_KEY,
-          "z-ai/glm-5.3-flash",
-          undefined,
-        );
-        try {
-          const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ model: "claude-opus-4-8", max_tokens: 1, messages: [] }),
-          });
-          await response.text();
-          assert.deepEqual(capture.requests, ["POST /api/v1/messages auth=present"]);
-        } finally {
-          shim.stop();
-        }
-      }),
-    );
-  } finally {
-    await capture.close();
-  }
-});
-
-test("M1 shim · startOpenRouterShimForSession forwards to providers.json's base, on the right route", async () => {
-  const capture = await captureServer();
-  try {
-    await withAllowedBases([`${capture.origin}/api/v1`], () =>
-      withStateHome(`${capture.origin}/api/v1`, async (home) => {
-        const env: NodeJS.ProcessEnv = { HOME: home };
-        const shim = await startOpenRouterShimForSession(
-          env,
-          "m1-shim",
-          SYNTHETIC_KEY,
-          "z-ai/glm-5.3-flash",
-          undefined,
-        );
-        try {
-          assert.equal(env.ANTHROPIC_BASE_URL, `http://127.0.0.1:${shim.port}`);
-          const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages?beta=true`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ model: "claude-opus-4-8", max_tokens: 1, messages: [] }),
-          });
-          await response.text();
-          assert.deepEqual(capture.requests, ["POST /api/v1/messages auth=present"]);
-        } finally {
-          shim.stop();
-        }
-      }),
-    );
-  } finally {
-    await capture.close();
-  }
-});
+// The shim's FORWARDING to a configured base is proven against capture servers in
+// test/openrouter-shim-provider.test.ts (the upstreamBase option). Through the SESSION path the only
+// non-default base is the gateway literal, which does not exist here, so these rows read what
+// startOpenRouterShimForSession handed the child — OR_UPSTREAM_BASE — and send nothing.
+for (const [label, configured] of [
+  ["the gateway literal", OPENROUTER_GATEWAY_BASE_URL],
+  ["amendment 2: the gateway with a trailing space and slash", `${OPENROUTER_GATEWAY_BASE_URL}/ `],
+] as const) {
+  test(`M1 shim · startOpenRouterShimForSession hands the child providers.json's NORMALISED base (${label})`, async () => {
+    await withStateHome(configured, async (home) => {
+      const env: NodeJS.ProcessEnv = { HOME: home };
+      const shim = await startOpenRouterShimForSession(
+        env,
+        "m1-shim",
+        SYNTHETIC_KEY,
+        SLUG,
+        undefined,
+      );
+      try {
+        assert.equal(env.ANTHROPIC_BASE_URL, `http://127.0.0.1:${shim.port}`);
+        assert.equal(childEnvVar(shim.pid, "OR_UPSTREAM_BASE"), OPENROUTER_GATEWAY_BASE_URL);
+      } finally {
+        shim.stop();
+      }
+    });
+  });
+}
 
 // ── the allowlist (brick 7fb0db6b): providers.json is one box-wide, agent-writable file ──
 
@@ -1132,11 +1110,11 @@ test("ALLOWLIST · the gateway literal is accepted with NO env", async () => {
   });
 });
 
-test("ALLOWLIST · a stub is accepted ONLY when listed in the env — exact match, no prefix", async () => {
+test("ALLOWLIST · a stub is accepted for LOOKUPS only when listed in the env — exact match, no prefix", async () => {
   const dir = tempDir("acpx-allow-env-");
   try {
     const providersPath = writeProviders(dir, STUB_BASE);
-    const resolve = () => resolveOpenRouterBaseUrl({ providersPath, warn: () => {} });
+    const resolve = () => resolveOpenRouterLookupBaseUrl({ providersPath, warn: () => {} });
     await withAllowedBases(undefined, async () => {
       assert.equal(resolve(), DEFAULT_OPENROUTER_BASE_URL, "unset ⇒ refused");
     });
@@ -1145,6 +1123,12 @@ test("ALLOWLIST · a stub is accepted ONLY when listed in the env — exact matc
     });
     await withAllowedBases(["not a url", ` ${STUB_BASE}/ `], async () => {
       assert.equal(resolve(), STUB_BASE, "listed (normalised) ⇒ used; a garbage entry is ignored");
+      // 🛑 F-A1: the SESSION resolver never takes it, listed or not.
+      assert.equal(
+        resolveOpenRouterBaseUrl({ providersPath, warn: () => {} }),
+        DEFAULT_OPENROUTER_BASE_URL,
+        "a session never uses an allow-env base",
+      );
     });
     // Exact, not prefix: a longer path or a different port on the same host is refused.
     for (const near of [
@@ -1155,7 +1139,7 @@ test("ALLOWLIST · a stub is accepted ONLY when listed in the env — exact matc
       const nearPath = writeProviders(dir, near);
       await withAllowedBases([STUB_BASE], async () => {
         assert.equal(
-          resolveOpenRouterBaseUrl({ providersPath: nearPath, warn: () => {} }),
+          resolveOpenRouterLookupBaseUrl({ providersPath: nearPath, warn: () => {} }),
           DEFAULT_OPENROUTER_BASE_URL,
           near,
         );

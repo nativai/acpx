@@ -105,6 +105,12 @@ type MockAgentOptions = {
   ignoreSigterm: boolean;
   envDumpFile?: string;
   /**
+   * `--snapshot-pi-models <dest>`: at spawn, copy `$PI_CODING_AGENT_DIR/models.json`
+   * — the pi config acpx wrote for THIS session — to `<dest>`, so a test can read it
+   * after the owner has released and removed the config dir.
+   */
+  snapshotPiModels?: string;
+  /**
    * Extra environment variable NAMES to include in the env dump, beyond the
    * ACPX_* / CLAUDE_CONFIG_DIR default. Needed because the
    * default is an ALLOWLIST, so a test asserting on any other name silently
@@ -580,6 +586,7 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
   let failNewSessionOnSeededExtension = false;
   let failNewSessionExtensionName: string | undefined;
   let envDumpFile: string | undefined;
+  let snapshotPiModels: string | undefined;
   let envDumpExtra: string[] | undefined;
   let operationLogFile: string | undefined;
   let logConfigOptionOps = false;
@@ -769,6 +776,12 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
       continue;
     }
 
+    if (token === "--snapshot-pi-models") {
+      snapshotPiModels = parseOptionValue(argv, index + 1, token);
+      index += 1;
+      continue;
+    }
+
     if (token === "--env-dump-extra") {
       envDumpExtra = parseOptionValue(argv, index + 1, token)
         .split(",")
@@ -916,6 +929,7 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
     loadReplayText,
     ignoreSigterm,
     envDumpFile,
+    ...(snapshotPiModels !== undefined ? { snapshotPiModels } : {}),
     ...(envDumpExtra !== undefined ? { envDumpExtra } : {}),
     operationLogFile,
     logConfigOptionOps,
@@ -2442,6 +2456,14 @@ if (mockAgentOptions.envDumpFile) {
   writeFileSync(mockAgentOptions.envDumpFile, JSON.stringify(acpxEnv, null, 2), {
     encoding: "utf8",
   });
+}
+
+if (mockAgentOptions.snapshotPiModels && process.env.PI_CODING_AGENT_DIR) {
+  writeFileSync(
+    mockAgentOptions.snapshotPiModels,
+    readFileSync(path.join(process.env.PI_CODING_AGENT_DIR, "models.json"), "utf8"),
+    { encoding: "utf8" },
+  );
 }
 
 if (mockAgentOptions.ignoreSigterm) {

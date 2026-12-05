@@ -15,6 +15,7 @@ import type {
   WaitForTerminalExitRequest,
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
+import { deleteCallerScopedEnv } from "../config/providers.js";
 import { PermissionDeniedError, PermissionPromptUnavailableError } from "../errors.js";
 import { promptForPermission } from "../permission-prompt.js";
 import {
@@ -94,6 +95,7 @@ function toEnvObject(env: CreateTerminalRequest["env"]): NodeJS.ProcessEnv {
   const merged: NodeJS.ProcessEnv = { ...process.env };
   delete merged.PORT;
   deleteAgentStrippedCredentialEnv(merged);
+  deleteCallerScopedEnv(merged);
   // A terminal command is an agent shell too: the queue owner's own env normally carries no FUNCNEST (acpx
   // sets it per adapter spawn), so the adapter-env default does not reach here. Before the request env, so a request-named value wins.
   applyFuncnestLimit(merged);

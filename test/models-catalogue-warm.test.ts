@@ -415,3 +415,19 @@ test("the REAL installed entry shape — a symlink to cli.js — still warms", (
   // And the child is spawned with the RESOLVED path, not the symlink.
   assert.equal(spawner.calls[0]?.args[0], fs.realpathSync(cliPath));
 });
+
+test("F-A1 · the detached warm child never receives ACPX_OPENROUTER_BASE_ALLOW (a helper outlives its caller)", () => {
+  const dir = tempCacheDir();
+  const spawner = recordingSpawn();
+  warmCatalogueInBackground({
+    cachePath: path.join(dir, "models-cache.json"),
+    spawn: spawner.spawn,
+    argv: ["node", fakeCliEntry(dir)],
+    env: { ACPX_OPENROUTER_BASE_ALLOW: "http://127.0.0.1:9/api/v1", M1_KEEP_CANARY: "kept" },
+  });
+  const call = spawner.calls[0];
+  assert.ok(call, "control: the warm child was spawned");
+  const env = call.options.env as NodeJS.ProcessEnv;
+  assert.equal(env.M1_KEEP_CANARY, "kept");
+  assert.equal("ACPX_OPENROUTER_BASE_ALLOW" in env, false);
+});

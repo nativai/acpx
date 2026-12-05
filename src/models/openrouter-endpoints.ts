@@ -52,7 +52,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_OPENROUTER_BASE_URL, resolveOpenRouterBaseUrl } from "../config/providers.js";
+import {
+  DEFAULT_OPENROUTER_BASE_URL,
+  resolveOpenRouterLookupBaseUrl,
+} from "../config/providers.js";
 import { writeFileReplacingSync } from "../temp-name.js";
 
 export const OPENROUTER_ENDPOINTS_TTL_MS = 5 * 60 * 1000;
@@ -134,7 +137,7 @@ export type EndpointsLoadOptions = {
   /** Force a fetch even when the cache is fresh (`--refresh`). */
   refresh?: boolean;
   now?: number;
-  /** The API base. Absent ⇒ {@link resolveOpenRouterBaseUrl} (`providers.json`). */
+  /** The API base. Absent ⇒ {@link resolveOpenRouterLookupBaseUrl} (`providers.json`). */
   baseUrl?: string;
   /** Injected in tests; the real one needs the box key. Receives the resolved base. */
   fetchEndpoints?: (slug: string, baseUrl: string) => Promise<OpenRouterEndpointsSnapshot>;
@@ -185,7 +188,7 @@ function resolveLoadOptions(
     cachePath: options.cachePath ?? endpointsCachePath(slug, env),
     ttlMs: options.ttlMs ?? OPENROUTER_ENDPOINTS_TTL_MS,
     now: options.now ?? Date.now(),
-    baseUrl: options.baseUrl ?? resolveOpenRouterBaseUrl(),
+    baseUrl: options.baseUrl ?? resolveOpenRouterLookupBaseUrl(),
     fetchEndpoints:
       options.fetchEndpoints ??
       ((id: string, baseUrl: string) => fetchEndpointsLive(id, apiKey, baseUrl)),
@@ -195,7 +198,7 @@ function resolveLoadOptions(
 export async function fetchEndpointsLive(
   slug: string,
   apiKey?: string,
-  baseUrl: string = resolveOpenRouterBaseUrl(),
+  baseUrl: string = resolveOpenRouterLookupBaseUrl(),
 ): Promise<OpenRouterEndpointsSnapshot> {
   const url = endpointsUrl(slug, baseUrl);
   const response = await fetch(url, {

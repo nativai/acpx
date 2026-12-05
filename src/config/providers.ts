@@ -303,9 +303,10 @@ export type BoxProviderStatus = {
   /** The `openrouter` entry configures a `baseUrl` that is invalid, so the default is used. */
   baseUrlInvalid?: true;
   /**
-   * The configured `baseUrl` is well-formed but NOT ALLOWLISTED (not the default,
-   * not the gateway, not in this process's `ACPX_OPENROUTER_BASE_ALLOW`), so the
-   * default is used (brick 7fb0db6b). Distinct from `baseUrlInvalid` on purpose:
+   * The configured `baseUrl` is well-formed but NOT ALLOWED for sessions (neither
+   * the default nor the gateway), so every session on the box uses the default
+   * (brick 7fb0db6b). `ACPX_OPENROUTER_BASE_ALLOW` does not change this flag: it
+   * never applies to sessions (F-A1). Distinct from `baseUrlInvalid` on purpose:
    * "you typed it wrong" and "you may not point the box there" need different fixes.
    */
   baseUrlNotAllowed?: true;
@@ -418,7 +419,8 @@ function describeEntry(
  * goes red on any raw echo.
  */
 function describeBaseUrl(entry: BoxProviderEntry, status: BoxProviderStatus): void {
-  const verdict = classifyOpenRouterBaseUrl(entry.baseUrl);
+  // The SESSION base: what every agent's traffic on this box uses (F-A1).
+  const verdict = classifyOpenRouterBaseUrl(entry.baseUrl, "session");
   status.baseUrl = verdict.baseUrl;
   if (verdict.rejected === "invalid") {
     status.baseUrlInvalid = true;
@@ -443,12 +445,48 @@ export const OPENROUTER_GATEWAY_BASE_URL =
   "http://llm-gateway.llm-gateway.svc.cluster.local:8080/api/v1";
 
 /**
- * Comma-separated extra bases THIS PROCESS may use (tests, a stub). Read from the
- * PROCESS environment only, never from `providers.json`: setting it changes only
- * the setter's own processes, never another agent's — which is the boundary the
- * allowlist exists to hold (brick 7fb0db6b).
+ * Comma-separated extra bases for THIS PROCESS's OWN catalogue / entitlement /
+ * endpoints LOOKUPS (a test stub). Read from the process environment only, never
+ * from `providers.json`.
+ *
+ * 🛑 IT NEVER MOVES A SESSION'S TRAFFIC (TE finding F-A1, brick 7fb0db6b). A queue
+ * owner inherits the env of whichever CLI cold-starts it, so a caller exporting
+ * this could redirect ANOTHER session's turns, `/generation` and box key. Two
+ * independent layers close that:
+ *  1. session-serving resolution ({@link resolveOpenRouterBaseUrl}: pi `models.json`,
+ *     the Claude shim, generation, refusal, price reads) never consults it — only
+ *     {@link resolveOpenRouterLookupBaseUrl} does — which also covers sessions run
+ *     IN the caller's process (a flow's direct send, `sessions new`, `exec`);
+ *  2. it is stripped from every environment acpx spawns ({@link CALLER_SCOPED_ENV}):
+ *     queue owners, adapters, agent terminals, the shim, the catalogue warm child.
+ * ⚠️ Consequence, accepted: there is NO way to point a real session at a stub
+ * through this variable. Tests of the session paths use the gateway literal.
  */
 export const OPENROUTER_BASE_ALLOW_ENV = "ACPX_OPENROUTER_BASE_ALLOW";
+
+/**
+ * Variables that belong to the process that set them and must never reach a
+ * process acpx spawns — that process may serve another session (F-A1). Applied at
+ * every spawn that runs acpx code or an agent: the queue owner
+ * (`buildQueueOwnerSpawnOptions`), the agent env (`auth-env.ts`, beside the
+ * credential strip), agent terminals, the OpenRouter shim and the catalogue warm
+ * child. `test/openrouter-base-url.test.ts` checks each.
+ */
+export const CALLER_SCOPED_ENV = [OPENROUTER_BASE_ALLOW_ENV] as const;
+
+/** Remove every {@link CALLER_SCOPED_ENV} name from `env`, in place. */
+export function deleteCallerScopedEnv(env: NodeJS.ProcessEnv): void {
+  for (const name of CALLER_SCOPED_ENV) {
+    delete env[name];
+  }
+}
+
+/** A copy of `env` without the {@link CALLER_SCOPED_ENV} names. */
+export function withoutCallerScopedEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const copy = { ...env };
+  deleteCallerScopedEnv(copy);
+  return copy;
+}
 
 /** The `providers.json` entry whose `baseUrl` this reads — also the key's entry. */
 const OPENROUTER_ENTRY = "openrouter";
@@ -522,12 +560,25 @@ function carriesUserinfoQueryOrFragment(trimmed: string, parsed: URL): boolean {
 }
 
 /**
- * The bases a configured `baseUrl` may name, all normalised: the default, the
- * gateway, and this process's {@link OPENROUTER_BASE_ALLOW_ENV} entries (an
- * entry that does not normalise is ignored).
+ * Who is asking: `session` — anything that serves a session's turn (pi config,
+ * shim, generation, refusal, price reads); `lookup` — this process's own catalogue
+ * / entitlement / endpoints requests. Only `lookup` honours the allow env.
  */
-export function openRouterBaseAllowlist(env: NodeJS.ProcessEnv = process.env): Set<string> {
+export type OpenRouterBaseScope = "session" | "lookup";
+
+/**
+ * The bases a configured `baseUrl` may name, all normalised: the default and the
+ * gateway — and, for `lookup` only, this process's {@link OPENROUTER_BASE_ALLOW_ENV}
+ * entries (an entry that does not normalise is ignored).
+ */
+export function openRouterBaseAllowlist(
+  scope: OpenRouterBaseScope,
+  env: NodeJS.ProcessEnv = process.env,
+): Set<string> {
   const allowed = new Set([DEFAULT_OPENROUTER_BASE_URL, OPENROUTER_GATEWAY_BASE_URL]);
+  if (scope === "session") {
+    return allowed;
+  }
   for (const item of (env[OPENROUTER_BASE_ALLOW_ENV] ?? "").split(",")) {
     const normalized = item.trim() === "" ? undefined : normalizeOpenRouterBaseUrl(item);
     if (normalized !== undefined) {
@@ -555,6 +606,7 @@ export type OpenRouterBaseUrlVerdict = {
  */
 export function classifyOpenRouterBaseUrl(
   raw: string | undefined,
+  scope: OpenRouterBaseScope,
   env: NodeJS.ProcessEnv = process.env,
 ): OpenRouterBaseUrlVerdict {
   if (raw === undefined) {
@@ -564,28 +616,37 @@ export function classifyOpenRouterBaseUrl(
   if (normalized === undefined) {
     return { baseUrl: DEFAULT_OPENROUTER_BASE_URL, rejected: "invalid" };
   }
-  if (!openRouterBaseAllowlist(env).has(normalized)) {
+  if (!openRouterBaseAllowlist(scope, env).has(normalized)) {
     return { baseUrl: DEFAULT_OPENROUTER_BASE_URL, rejected: "not-allowed" };
   }
   return { baseUrl: normalized };
 }
 
-const REJECTION_WARNINGS: Record<NonNullable<OpenRouterBaseUrlVerdict["rejected"]>, string> = {
-  invalid:
-    `[acpx] warning: providers.json providers.${OPENROUTER_ENTRY}.baseUrl is not an absolute ` +
-    `http(s) URL without userinfo, query or fragment; using the default ` +
+const INVALID_WARNING =
+  `[acpx] warning: providers.json providers.${OPENROUTER_ENTRY}.baseUrl is not an absolute ` +
+  `http(s) URL without userinfo, query or fragment; using the default ` +
+  `${DEFAULT_OPENROUTER_BASE_URL}\n`;
+
+const NOT_ALLOWED_WARNINGS: Record<OpenRouterBaseScope, string> = {
+  session:
+    `[acpx] WARNING: providers.json providers.${OPENROUTER_ENTRY}.baseUrl is NOT ALLOWED for ` +
+    `sessions and is IGNORED — only the default or the in-cluster LLM gateway ` +
+    `(${OPENROUTER_GATEWAY_BASE_URL}) may carry a session's traffic (${OPENROUTER_BASE_ALLOW_ENV} ` +
+    `never applies to sessions); every session's OpenRouter call goes to the default ` +
     `${DEFAULT_OPENROUTER_BASE_URL}\n`,
-  "not-allowed":
+  lookup:
     `[acpx] WARNING: providers.json providers.${OPENROUTER_ENTRY}.baseUrl is NOT ALLOWED and is ` +
     `IGNORED — only the default, the in-cluster LLM gateway (${OPENROUTER_GATEWAY_BASE_URL}) or a ` +
-    `base listed in this process's ${OPENROUTER_BASE_ALLOW_ENV} may be used; every OpenRouter call ` +
-    `goes to the default ${DEFAULT_OPENROUTER_BASE_URL}\n`,
+    `base listed in this process's ${OPENROUTER_BASE_ALLOW_ENV} may be used; this lookup goes to ` +
+    `the default ${DEFAULT_OPENROUTER_BASE_URL}\n`,
 };
 
 /**
- * The OpenRouter-compatible API base for this box: `providers.json` →
- * `providers.openrouter.baseUrl`, normalised and ALLOWLISTED
- * ({@link classifyOpenRouterBaseUrl}), else {@link DEFAULT_OPENROUTER_BASE_URL}.
+ * The OpenRouter-compatible API base a SESSION's traffic uses: `providers.json` →
+ * `providers.openrouter.baseUrl`, normalised and ALLOWLISTED for the `session`
+ * scope (default or gateway; never the allow env), else
+ * {@link DEFAULT_OPENROUTER_BASE_URL}. For this process's own catalogue /
+ * entitlement / endpoints requests use {@link resolveOpenRouterLookupBaseUrl}.
  *
  * Read from the SAME file, through the same lookup options, as the key
  * (`resolveOpenRouterBoxCredential`, pi's `auth.json` command) — one box, one
@@ -594,11 +655,28 @@ const REJECTION_WARNINGS: Record<NonNullable<OpenRouterBaseUrlVerdict["rejected"
  * ⚠️ NEVER THROWS, like every other read of this file: an absent, unreadable or
  * malformed file is the default base. A value that is present but invalid or not
  * allowlisted is ALSO the default — with one stderr line naming the SETTING, never
- * its value (a mis-pasted key would otherwise reach a log). The allowlist reads
- * THIS process's environment, never `options.env`.
+ * its value (a mis-pasted key would otherwise reach a log).
  */
 export function resolveOpenRouterBaseUrl(
   options?: BoxProviderLookupOptions & { warn?: (message: string) => void },
+): string {
+  return resolveScoped("session", options);
+}
+
+/**
+ * The base for THIS process's own catalogue / entitlement / endpoints requests:
+ * like {@link resolveOpenRouterBaseUrl}, plus the entries of this process's
+ * {@link OPENROUTER_BASE_ALLOW_ENV} (never `options.env`). It never feeds a session.
+ */
+export function resolveOpenRouterLookupBaseUrl(
+  options?: BoxProviderLookupOptions & { warn?: (message: string) => void },
+): string {
+  return resolveScoped("lookup", options);
+}
+
+function resolveScoped(
+  scope: OpenRouterBaseScope,
+  options: (BoxProviderLookupOptions & { warn?: (message: string) => void }) | undefined,
 ): string {
   let raw: string | undefined;
   try {
@@ -608,11 +686,25 @@ export function resolveOpenRouterBaseUrl(
   } catch {
     raw = undefined;
   }
-  const verdict = classifyOpenRouterBaseUrl(raw);
-  if (verdict.rejected !== undefined && raw !== undefined && !warnedBaseUrls.has(raw)) {
-    warnedBaseUrls.add(raw);
-    const warn = options?.warn ?? ((message: string) => process.stderr.write(message));
-    warn(REJECTION_WARNINGS[verdict.rejected]);
+  const verdict = classifyOpenRouterBaseUrl(raw, scope);
+  if (verdict.rejected !== undefined && raw !== undefined) {
+    warnOnce(`${scope} ${raw}`, rejectionWarning(verdict.rejected, scope), options?.warn);
   }
   return verdict.baseUrl;
+}
+
+function rejectionWarning(
+  rejected: NonNullable<OpenRouterBaseUrlVerdict["rejected"]>,
+  scope: OpenRouterBaseScope,
+): string {
+  return rejected === "invalid" ? INVALID_WARNING : NOT_ALLOWED_WARNINGS[scope];
+}
+
+/** One line per (scope, value) per process. The key holds the value; the LINE never does. */
+function warnOnce(key: string, message: string, warn?: (message: string) => void): void {
+  if (warnedBaseUrls.has(key)) {
+    return;
+  }
+  warnedBaseUrls.add(key);
+  (warn ?? ((line: string) => process.stderr.write(line)))(message);
 }

@@ -14,6 +14,7 @@ import path from "node:path";
 import {
   DEFAULT_OPENROUTER_BASE_URL,
   resolveOpenRouterBaseUrl,
+  resolveOpenRouterLookupBaseUrl,
   type BoxProviderLookupOptions,
 } from "../config/providers.js";
 import { writeFileReplacingSync } from "../temp-name.js";
@@ -186,7 +187,7 @@ function isFresh(snapshot: OpenRouterSnapshot, ttlMs: number, now: number): bool
 }
 
 export async function fetchOpenRouterModels(
-  baseUrl: string = resolveOpenRouterBaseUrl(),
+  baseUrl: string = resolveOpenRouterLookupBaseUrl(),
 ): Promise<OpenRouterSnapshot> {
   const url = openRouterModelsUrl(baseUrl);
   const response = await fetch(url, {
@@ -221,7 +222,7 @@ export type LoadOptions = BoxProviderLookupOptions & {
   /** Never touch the network — the session-create path (C4 §7.1 option 3). */
   offline?: boolean;
   now?: number;
-  /** The API base. Absent ⇒ {@link resolveOpenRouterBaseUrl} over the lookup options. */
+  /** The API base. Absent ⇒ {@link resolveOpenRouterLookupBaseUrl} over the lookup options. */
   baseUrl?: string;
   /** Injected in tests. Receives the resolved base. */
   fetchModels?: (baseUrl: string) => Promise<OpenRouterSnapshot>;
@@ -240,7 +241,7 @@ function resolveLoadOptions(options: LoadOptions) {
     cachePath: options.cachePath ?? defaultCatalogueCachePath(),
     ttlMs: options.ttlMs ?? CATALOGUE_TTL_MS,
     now: options.now ?? Date.now(),
-    baseUrl: options.baseUrl ?? resolveOpenRouterBaseUrl(providerLookup(options)),
+    baseUrl: options.baseUrl ?? resolveOpenRouterLookupBaseUrl(providerLookup(options)),
     fetchModels: options.fetchModels ?? fetchOpenRouterModels,
   };
 }

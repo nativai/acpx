@@ -24,7 +24,7 @@ import {
   type ProfileRegistry,
   type SubscriptionProfileEntry,
 } from "../config/profiles.js";
-import { resolveOpenRouterBaseUrl } from "../config/providers.js";
+import { deleteCallerScopedEnv, resolveOpenRouterBaseUrl } from "../config/providers.js";
 import type { SubscriptionLookupOptions } from "../config/subscriptions.js";
 import {
   chooseSubscriptionConfigDir,
@@ -1216,6 +1216,9 @@ function buildAgentEnvironment(
   // (checked 2026-10-24, key names only); the strip applies to them by decision anyway — agent
   // API access goes through Cardea, never an ambient variable.
   deleteAgentStrippedCredentialEnv(env);
+  // F-A1: a caller-scoped variable never reaches an agent — the adapter, pi, and every process the
+  // agent runs (CALLER_SCOPED_ENV in config/providers.ts).
+  deleteCallerScopedEnv(env);
   // P3a §3.3 — the session's OS root: `ATRIUM_OS` always written, PATH stripped of every other OS bin
   // and `<root>/bin` prepended. ⚠️ STAYS THE LAST STEP, after the credential strip (which only deletes
   // names, so the order between the two is free; PATH and ATRIUM_OS are never credentials).

@@ -37,7 +37,7 @@ function baseUrlNote(status: BoxProviderStatus): string {
     return " (configured baseUrl is INVALID — using the default)";
   }
   if (status.baseUrlNotAllowed) {
-    return " (configured baseUrl is NOT ALLOWED — using the default; see ACPX_OPENROUTER_BASE_ALLOW)";
+    return " (configured baseUrl is NOT ALLOWED for sessions — only the default or the in-cluster gateway; using the default)";
   }
   return "";
 }
