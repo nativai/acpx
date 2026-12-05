@@ -425,9 +425,20 @@ export function resetOpenRouterBaseUrlWarnings(): void {
  * malformed URL. Each is matched on the RAW text as well as the parse, because
  * `URL` normalises an EMPTY one away (`http://h/api/v1?` has `search === ""`).
  * Each case has a negative row in `test/openrouter-base-url.test.ts`.
+ *
+ * Whitespace (amendment 2): surrounding whitespace is trimmed first; whitespace
+ * left inside is invalid. Callers only ever see the returned, normalised value.
  */
 export function normalizeOpenRouterBaseUrl(raw: string): string | undefined {
   const trimmed = raw.trim().replace(/\/+$/, "");
+  // 🛑 Amendment 2: whitespace left INSIDE the value is invalid. `URL` would accept
+  // it and percent-encode it (`…/api/v1%20/chat/completions`, every call failing
+  // with no warning), and stripping a trailing `/` can re-expose a space
+  // (`…/api/v1 /` → `…/api/v1 `). Leading/trailing whitespace was trimmed above;
+  // what is returned is always this normalised value, never `raw`.
+  if (/\s/.test(trimmed)) {
+    return undefined;
+  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);

@@ -220,6 +220,92 @@ for (const [label, bad] of AMENDMENT_CASES) {
   });
 }
 
+// Amendment 2 (2026-12-05): surrounding whitespace trimmed; inner whitespace invalid;
+// the value used is always the normalised one.
+test("M1 resolver · amendment 2: a trailing space and a trailing /\\n are trimmed, silently", () => {
+  resetOpenRouterBaseUrlWarnings();
+  const dir = tempDir("acpx-m1-ws-");
+  try {
+    for (const raw of [`${STUB_BASE} `, `${STUB_BASE}/\n`, `\t ${STUB_BASE}//\r\n `]) {
+      const warnings: string[] = [];
+      assert.equal(normalizeOpenRouterBaseUrl(raw), STUB_BASE, JSON.stringify(raw));
+      assert.equal(
+        resolveOpenRouterBaseUrl({
+          providersPath: writeProviders(dir, raw),
+          warn: (message: string) => warnings.push(message),
+        }),
+        STUB_BASE,
+        JSON.stringify(raw),
+      );
+      assert.deepEqual(warnings, [], "a trimmed value is valid — no warning");
+    }
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+for (const [label, bad] of [
+  ["an inner space in the path", "http://127.0.0.1:9/stub/api v1"],
+  ["an inner space in the host", "http://gw example.internal/api/v1"],
+  ["a space a stripped trailing / would re-expose", `${STUB_BASE} /`],
+  ["an inner tab", "http://127.0.0.1:9/stub/api/\tv1"],
+] as const) {
+  test(`M1 resolver · amendment 2 NEGATIVE: ${label} ⇒ default + one warning without the value`, () => {
+    resetOpenRouterBaseUrlWarnings();
+    const dir = tempDir("acpx-m1-ws-");
+    try {
+      const warnings: string[] = [];
+      const options = {
+        providersPath: writeProviders(dir, bad),
+        warn: (message: string) => warnings.push(message),
+      };
+      assert.equal(normalizeOpenRouterBaseUrl(bad), undefined);
+      assert.equal(resolveOpenRouterBaseUrl(options), DEFAULT_OPENROUTER_BASE_URL);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0].includes(bad.trim()), false);
+      assert.equal(warnings[0].includes("127.0.0.1:9"), false);
+    } finally {
+      removeTempHomeSync(dir);
+    }
+  });
+}
+
+test("M1 amendment 2 · the cache stamp and the request URL use the NORMALISED base, not the raw string", async () => {
+  const dir = tempDir("acpx-m1-ws-cache-");
+  try {
+    const cachePath = path.join(dir, "models-cache.json");
+    const { fetchImpl, urls } = recordingFetch({ data: [{ id: "a/b" }] });
+    await withGlobalFetch(fetchImpl, () =>
+      loadOpenRouterCatalogue({ cachePath, providersPath: writeProviders(dir, `${STUB_BASE}/\n`) }),
+    );
+    assert.deepEqual(urls, [`${STUB_BASE}/models`], "no //models, no %0A");
+    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).baseUrl, STUB_BASE);
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+test("M1 amendment 2 · pi models.json carries the NORMALISED base for a raw value with a trailing space", () => {
+  const fx = piFixture(`${STUB_BASE} `);
+  try {
+    const plan = applyHarnessConfigDir({
+      env: fx.env,
+      agentCommand: "node /opt/pi-acp/dist/index.js",
+      sessionId: `m1-ws-${Math.random().toString(36).slice(2)}`,
+      provisionModelId: "openrouter/vendor/unknown-to-pi",
+      rootDir: path.join(fx.root, "cfg"),
+      providersPath: fx.providersPath,
+    });
+    assert.ok(plan);
+    const openrouter = JSON.parse(readFileSync(path.join(plan.dir, "models.json"), "utf8"))
+      .providers.openrouter;
+    assert.equal(openrouter.baseUrl, STUB_BASE);
+    assert.equal(openrouter.models[0].baseUrl, STUB_BASE);
+  } finally {
+    removeTempHomeSync(fx.root);
+  }
+});
+
 test("M1 resolver · CONTROL: the same base without userinfo/query/fragment is accepted", () => {
   // Guards the negative rows above against passing because the host itself is rejected.
   assert.equal(
@@ -691,6 +777,35 @@ async function captureServer() {
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
+
+test("M1 amendment 2 · the shim child gets the NORMALISED base: a trailing space never reaches the path", async () => {
+  const capture = await captureServer();
+  try {
+    await withStateHome(`${capture.origin}/api/v1 `, async (home) => {
+      const env: NodeJS.ProcessEnv = { HOME: home };
+      const shim = await startOpenRouterShimForSession(
+        env,
+        "m1-shim-ws",
+        SYNTHETIC_KEY,
+        "z-ai/glm-5.3-flash",
+        undefined,
+      );
+      try {
+        const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "claude-opus-4-8", max_tokens: 1, messages: [] }),
+        });
+        await response.text();
+        assert.deepEqual(capture.requests, ["POST /api/v1/messages auth=present"]);
+      } finally {
+        shim.stop();
+      }
+    });
+  } finally {
+    await capture.close();
+  }
+});
 
 test("M1 shim · startOpenRouterShimForSession forwards to providers.json's base, on the right route", async () => {
   const capture = await captureServer();
