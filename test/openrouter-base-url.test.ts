@@ -183,6 +183,84 @@ test("M1 resolver · a bad value ⇒ ONE warning naming the setting, never the v
   }
 });
 
+// Amendment 2026-12-05 (acpx-ui TE N1/N2): userinfo, a query or a fragment is invalid.
+const SECRET = "s3cretPW-M1";
+const AMENDMENT_CASES: [string, string][] = [
+  ["userinfo user:pass", `http://gwuser:${SECRET}@gw.example.internal:8080/api/v1`],
+  ["userinfo user only", "https://gwuser@gw.example.internal/api/v1"],
+  ["userinfo empty @", "https://@gw.example.internal/api/v1"],
+  ["query", "https://gw.example.internal/api/v1?tenant=a"],
+  ["query empty ?", "https://gw.example.internal/api/v1?"],
+  ["fragment", "https://gw.example.internal/api/v1#frag"],
+  ["fragment empty #", "https://gw.example.internal/api/v1#"],
+];
+
+for (const [label, bad] of AMENDMENT_CASES) {
+  test(`M1 resolver · NEGATIVE ${label} ⇒ default + one warning that never contains the value`, () => {
+    resetOpenRouterBaseUrlWarnings();
+    const dir = tempDir("acpx-m1-amend-");
+    try {
+      const warnings: string[] = [];
+      const options = {
+        providersPath: writeProviders(dir, bad),
+        warn: (message: string) => warnings.push(message),
+      };
+      assert.equal(normalizeOpenRouterBaseUrl(bad), undefined);
+      assert.equal(resolveOpenRouterBaseUrl(options), DEFAULT_OPENROUTER_BASE_URL);
+      assert.equal(resolveOpenRouterBaseUrl(options), DEFAULT_OPENROUTER_BASE_URL);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /providers\.openrouter\.baseUrl/);
+      assert.equal(warnings[0].includes(bad), false);
+      assert.equal(warnings[0].includes(SECRET), false);
+      assert.equal(warnings[0].includes("gwuser"), false);
+      assert.equal(warnings[0].includes("gw.example.internal"), false);
+    } finally {
+      removeTempHomeSync(dir);
+    }
+  });
+}
+
+test("M1 resolver · CONTROL: the same base without userinfo/query/fragment is accepted", () => {
+  // Guards the negative rows above against passing because the host itself is rejected.
+  assert.equal(
+    normalizeOpenRouterBaseUrl("http://gw.example.internal:8080/api/v1"),
+    "http://gw.example.internal:8080/api/v1",
+  );
+});
+
+test("M1 · a failing lookup under a userinfo base never echoes the password in its error", async () => {
+  resetOpenRouterBaseUrlWarnings();
+  const dir = tempDir("acpx-m1-echo-");
+  try {
+    const warnings: string[] = [];
+    const original = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      warnings.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    let result;
+    try {
+      result = await withGlobalFetch(
+        (async () =>
+          new Response("down", { status: 503, statusText: "Service Unavailable" })) as typeof fetch,
+        () =>
+          loadOpenRouterCatalogue({
+            cachePath: path.join(dir, "cache.json"),
+            providersPath: writeProviders(dir, AMENDMENT_CASES[0][1]),
+          }),
+      );
+    } finally {
+      process.stderr.write = original;
+    }
+    assert.ok(result.error, "the lookup failed, so there is an error message to inspect");
+    assert.match(result.error, /^https:\/\/openrouter\.ai\/api\/v1\/models responded 503/);
+    assert.equal(result.error.includes(SECRET), false);
+    assert.equal(warnings.join("").includes(SECRET), false);
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
 test("M1 resolver · `acpx providers` status shows the configured base (it is not a secret)", () => {
   const dir = tempDir("acpx-m1-resolve-");
   try {

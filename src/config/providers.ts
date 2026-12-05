@@ -417,6 +417,14 @@ export function resetOpenRouterBaseUrlWarnings(): void {
  * `http:`/`https:` URL. Trailing `/` are stripped so `<base>/<route>` never
  * doubles a slash. The `/api/v1` path is the caller's to include; nothing here
  * appends it.
+ *
+ * 🛑 USERINFO, A QUERY AND A FRAGMENT ARE ALL INVALID (M1 contract amendment,
+ * 2026-12-05). `user:pass@` puts a password into every URL built from the base,
+ * and every error message that names that URL — the acpx-ui test engineer found it
+ * echoed into an error body. A `?…` or `#…` turns `<base>/<route>` into a
+ * malformed URL. Each is matched on the RAW text as well as the parse, because
+ * `URL` normalises an EMPTY one away (`http://h/api/v1?` has `search === ""`).
+ * Each case has a negative row in `test/openrouter-base-url.test.ts`.
  */
 export function normalizeOpenRouterBaseUrl(raw: string): string | undefined {
   const trimmed = raw.trim().replace(/\/+$/, "");
@@ -429,7 +437,28 @@ export function normalizeOpenRouterBaseUrl(raw: string): string | undefined {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return undefined;
   }
+  if (carriesUserinfoQueryOrFragment(trimmed, parsed)) {
+    return undefined;
+  }
   return trimmed;
+}
+
+/** Userinfo, a query or a fragment — present, or present-but-empty in the raw text. */
+function carriesUserinfoQueryOrFragment(trimmed: string, parsed: URL): boolean {
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return true;
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return true;
+  }
+  // The authority is everything between `//` and the next `/`; an `@` there is userinfo.
+  const authority = trimmed.slice(trimmed.indexOf("//") + 2).split("/")[0];
+  return authority.includes("@");
 }
 
 /**

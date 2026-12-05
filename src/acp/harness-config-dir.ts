@@ -1078,8 +1078,9 @@ function writePiConfigDir(
   // entries, so an Anthropic model's request goes out on the openai-completions
   // route, which appends `/chat/completions` → `POST /api/chat/completions` →
   // 404 (I2 R6, root-caused at the wire). Every entry generated here therefore
-  // carries `https://openrouter.ai/api/v1`, and because the merge is BY ID this
-  // also repairs a bundled entry rather than merely adding new ones.
+  // carries the configured OpenRouter base (`resolveOpenRouterBaseUrl()`, default
+  // `https://openrouter.ai/api/v1`; M1), and because the merge is BY ID this also
+  // repairs a bundled entry rather than merely adding new ones.
   //
   // ⚠️ BUT `models-store.json` IS PI'S OWN CACHE, AND PI OVERWRITES IT — which is
   // why the durable copy of both facts goes in `models.json`. See
@@ -1886,7 +1887,10 @@ function writePiModelProvisioning(
  * 2026-09-08 against pi 0.84.4's live catalogue: of 379 openrouter models, 364
  * carry `https://openrouter.ai/api/v1` and the 15 `anthropic-messages` rows carry
  * `https://openrouter.ai/api`. There is no third value, so the override is a
- * no-op everywhere it is not a repair. Should pi ever serve an openrouter model
+ * no-op everywhere it is not a repair — ON THE DEFAULT BASE. With a configured
+ * base (M1, `providers.json` `openrouter.baseUrl`) the same line deliberately moves
+ * EVERY openrouter row to that base; that is the point of the setting, not a
+ * regression. Should pi ever serve an openrouter model
  * on some other base URL, this line would rewrite it — the one axis on which this
  * fix can regress, and the reason `PI_OPENROUTER_BASE_URL_HISTOGRAM` in
  * `test/pi-models-store.test.ts` pins the measured shape rather than a comment.
