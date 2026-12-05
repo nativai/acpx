@@ -309,7 +309,8 @@ test("control-role launch: the real built-in commands from the live store still 
   withRole(t, "control");
   for (const command of REAL_BUILT_IN_COMMANDS) {
     const plan = await launchPlan(t, command);
-    assert.equal(plan.spawnCommand, "node", command);
+    // On a control-role host `node` is the node acpx runs on, never a PATH lookup (C1).
+    assert.equal(plan.spawnCommand, process.execPath, command);
     assert.deepEqual(plan.args, [command.slice("node ".length)]);
   }
 });

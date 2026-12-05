@@ -78,7 +78,8 @@ test("installed Pi, Claude, and Codex built-ins remain launchable from a shared 
     assert.equal(command, `node ${adapter}`);
     assert.equal(resolveBuiltInAgentLaunch(command), undefined);
     const plan = await launchPlan(t, "/workspace/project", command);
-    assert.equal(plan.spawnCommand, "node");
+    // On a control-role host `node` is the node acpx runs on, never a PATH lookup (brick d1d9710c C1).
+    assert.equal(plan.spawnCommand, process.execPath);
     assert.deepEqual(plan.args, [adapter]);
   }
 });

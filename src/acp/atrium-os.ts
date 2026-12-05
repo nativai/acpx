@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { isControlPod } from "../config/control-pod.js";
 
 /**
  * PER-SESSION OPERATING SYSTEM (P3a, OS-extraction programme; spec
@@ -309,9 +310,44 @@ export type AtriumOsOutcome = {
   root: string;
   /** The stored explicit choice, normalised; `undefined` = default. */
   choice?: string;
-  /** The stored path was not a usable OS root, so this spawn runs on the box default (§4.3). */
-  fallback?: { at: string; missing: string };
+  /**
+   * The stored path was not a usable OS root, so this spawn runs on the box default (§4.3). `refused`:
+   * it may exist, but this control-role host does not run a stored root outside the allow-list
+   * (`isAllowedStoredOsRoot`).
+   */
+  fallback?: { at: string; missing: string; refused?: true };
 };
+
+/** `/opt/atrium-os/releases/<40-hex>`: a release the box installed read-only. */
+const RELEASE_ROOT = /^\/opt\/atrium-os\/releases\/[0-9a-f]{40}$/u;
+
+/**
+ * Whether a STORED OS root may run on this host. A host that is not control-role takes any usable root,
+ * as before. A control-role host (the control pod and every agent pod) takes only:
+ * `/opt/atrium-os/current`, `/opt/atrium-os/releases/<40-hex>` and the box default (`ATRIUM_OS_DEFAULT`,
+ * which only the process environment sets). This mirrors atrium's F2 `sessionExecOsRoot`.
+ *
+ * WHY (brick d1d9710c, VERIFICATION.md C1): `metadata.atrium_os` lives in a session record that agent
+ * pods can write. At wake, the root's `bin/` is prepended to the adapter's PATH and its `agents.md` is
+ * the primer. A planted root holding `bin/node` ran the attacker's `node` in place of the built-in
+ * adapter's `node`, with a pristine `agent_command`.
+ *
+ * ⚠️ DO NOT ALLOW `/workspace/…`, not even a "known" worktree. Every agent pod can write `/workspace`,
+ * so whoever writes there would choose the victim's binaries and primer. Behaviour change, accepted by
+ * the security coordinator: on control-role hosts, a session whose stored root is under `/workspace`
+ * (an atrium-os test worktree) runs the box default, and its ⟦OS-NOTICE⟧ says so.
+ */
+export function isAllowedStoredOsRoot(root: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!isControlPod(env)) {
+    return true;
+  }
+  const normalised = path.resolve(root);
+  return (
+    normalised === "/opt/atrium-os/current" ||
+    RELEASE_ROOT.test(normalised) ||
+    normalised === boxDefaultOsRoot(env)
+  );
+}
 
 /** PATH strip-then-prepend (§3.3 step 6) — the one contract the profile snippet and workbench share. */
 function rebuildPath(currentPath: string | undefined, bin: string): string | undefined {
@@ -348,7 +384,9 @@ export function applyAtriumOsEnvironment(
   let root = defaultRoot;
   let fallback: AtriumOsOutcome["fallback"];
   if (choice !== undefined) {
-    if (isUsableOsRoot(choice)) {
+    if (!isAllowedStoredOsRoot(choice, env)) {
+      fallback = { at: now().toISOString(), missing: choice, refused: true };
+    } else if (isUsableOsRoot(choice)) {
       root = choice;
     } else {
       fallback = { at: now().toISOString(), missing: choice };
@@ -477,11 +515,19 @@ function oneLine(text: string, max = 200): string {
  * per spawn). Codex does NOT — it keeps the developer instructions it was created with — so for codex only
  * the commands and PATH switch, and the notice must not claim the primer did (P3a TE note N4).
  */
-export function fallbackNoticeText(missing: string, root: string, primerFollows = true): string {
+export function fallbackNoticeText(
+  missing: string,
+  root: string,
+  primerFollows = true,
+  refused = false,
+): string {
   const what = primerFollows
     ? `you are running on the box default (${root}) — its commands and primer, not ${missing}'s`
     : `your commands and PATH now use the box default (${root}), not ${missing}'s; the primer you received when this session was created is unchanged`;
-  return `⟦OS-NOTICE⟧ This session's Operating System ${missing} was not found when your agent started, so ${what}. If you were testing ${missing}, stop and tell whoever started you.`;
+  const why = refused
+    ? "is not an allowed root on this host (only /opt/atrium-os releases and the box default are: agent pods can write anywhere else)"
+    : "was not found when your agent started";
+  return `⟦OS-NOTICE⟧ This session's Operating System ${missing} ${why}, so ${what}. If you were testing ${missing}, stop and tell whoever started you.`;
 }
 
 export function primerNoticeText(reason: string, root: string): string {

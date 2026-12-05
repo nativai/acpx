@@ -1,3 +1,5 @@
+import { accessSync, constants, statSync } from "node:fs";
+import path from "node:path";
 import {
   AGENT_REGISTRY,
   agentCommandEnvSeam,
@@ -5,7 +7,7 @@ import {
   listAgentLaunchForms,
 } from "../agent-registry.js";
 import { isControlPod } from "../config/control-pod.js";
-import { AgentCommandRefusedError } from "../errors.js";
+import { AgentCommandRefusedError, AgentSpawnError } from "../errors.js";
 
 /**
  * Whether `agentCommand` is a command acpx itself would launch for a built-in agent. That is one of:
@@ -63,4 +65,60 @@ export function assertControlAgentCommandAllowed(
   if (isControlPod(env) && !isBuiltInAgentCommand(agentCommand, env)) {
     throw new AgentCommandRefusedError({ sessionId: sessionContext?.acpxRecordId });
   }
+}
+
+/**
+ * The directories a control-role host looks in for an adapter's bare-name binary: the directory of the
+ * node acpx itself runs on, then the system directories. NEVER the adapter env's PATH.
+ */
+function fixedAdapterPath(): string[] {
+  return [
+    path.dirname(process.execPath),
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+  ];
+}
+
+function isExecutableFile(file: string): boolean {
+  try {
+    accessSync(file, constants.X_OK);
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * brick d1d9710c (VERIFICATION.md C1): on a control-role host, the binary an adapter launches is resolved
+ * here, on a FIXED path. `spawn(cmd, …, { env })` would otherwise resolve a bare `cmd` through
+ * `env.PATH`, and that PATH starts with the session's OS `bin/`. The OS root comes from a record that
+ * agent pods can write, so a planted `<root>/bin/node` ran in place of the built-in
+ * `node /opt/claude-agent-acp/dist/index.js`. `node` is `process.execPath`, the node acpx runs on.
+ * Other bare names (`gemini`, `cursor-agent`, …) come from `fixedAdapterPath()`. An absolute or
+ * relative path is returned unchanged.
+ *
+ * Belt and braces with `isAllowedStoredOsRoot`, which keeps a planted root out of PATH in the first place.
+ * A host that is not control-role keeps resolving through the adapter env's PATH, as before.
+ */
+export function controlFixedSpawnCommand(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (!isControlPod(env) || command.includes("/") || command.includes(path.sep)) {
+    return command;
+  }
+  if (command === "node") {
+    return process.execPath;
+  }
+  for (const dir of fixedAdapterPath()) {
+    const candidate = path.join(dir, command);
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  throw new AgentSpawnError(command, new Error(`not found in ${fixedAdapterPath().join(":")}`));
 }

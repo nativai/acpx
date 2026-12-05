@@ -143,7 +143,10 @@ import {
   waitForSpawn,
 } from "./client-process.js";
 import { isCodexAcpCommand } from "./codex-compat.js";
-import { assertControlAgentCommandAllowed } from "./control-agent-command-guard.js";
+import {
+  assertControlAgentCommandAllowed,
+  controlFixedSpawnCommand,
+} from "./control-agent-command-guard.js";
 import { assertControlNpxLaunchAllowed } from "./control-npx-guard.js";
 import { extractAcpError, formatAcpErrorMessage } from "./error-shapes.js";
 import { rewritePiSessionHeaderCwd, stageFile, withStageLock } from "./fork-source-staging.js";
@@ -1590,7 +1593,10 @@ export class AcpClient {
     // a control-role host launches built-in adapters only (brick 571e1329).
     assertControlAgentCommandAllowed(this.options.agentCommand, this.options.sessionContext);
     const resolvedBuiltInLaunch = resolveBuiltInAgentLaunch(this.options.agentCommand);
-    const spawnCommand = resolvedBuiltInLaunch?.command ?? configuredCommand.command;
+    // On a control-role host, never resolved through the adapter env's OS-prepended PATH (C1).
+    const spawnCommand = controlFixedSpawnCommand(
+      resolvedBuiltInLaunch?.command ?? configuredCommand.command,
+    );
     let args = resolvedBuiltInLaunch?.args ?? configuredCommand.args;
     args = await resolveGeminiCommandArgs(spawnCommand, args);
     if (isQoderAcpCommand(spawnCommand, args)) {
@@ -2497,6 +2503,7 @@ export class AcpClient {
           outcome.root,
           // codex keeps its creation-time developer instructions: only commands and PATH switch (N4)
           resolvePrimerChannel(this.options.agentCommand) !== "developer-instructions",
+          outcome.fallback.refused === true,
         ),
       );
     }
