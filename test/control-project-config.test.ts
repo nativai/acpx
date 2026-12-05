@@ -6,7 +6,10 @@ import test from "node:test";
 import { loadResolvedConfig } from "../src/cli/config.js";
 import { removeTempHome } from "./temp-home.js";
 
-test("control ignores executable project config but keeps global agents and MCP", async (t) => {
+// brick d1d9710c: the GLOBAL config is not control-only either. Agent pods write `~/.acpx/config.json` over the
+// shared PVC, so on a control-role host its `agents` map is ignored too (`test/control-global-agents-guard.test.ts`).
+// Its MCP servers still load; that residue is named in the brick's report.
+test("control ignores executable project config and the global agents map, but keeps global MCP", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "acpx-control-config-"));
   t.after(() => removeTempHome(root));
   const cwd = join(root, "project");
@@ -37,13 +40,17 @@ test("control ignores executable project config but keeps global agents and MCP"
       return true;
     });
     const guarded = await loadResolvedConfig(cwd);
-    assert.equal(guarded.agents.codex, "/trusted/codex");
+    assert.equal(guarded.agents.codex, undefined);
     assert.equal(guarded.mcpServers[0]?.name, "platform");
     assert.equal(guarded.hasProjectConfig, true);
     await writeFile(join(cwd, ".acpxrc.json"), "malformed JSON must not be parsed");
-    assert.equal((await loadResolvedConfig(cwd)).agents.codex, "/trusted/codex");
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0] ?? "", /ignoring project config .*control pod/);
+    assert.equal((await loadResolvedConfig(cwd)).agents.codex, undefined);
+    assert.equal(warnings.length, 2);
+    assert.equal(warnings.filter((w) => /ignoring project config .*control pod/.test(w)).length, 1);
+    assert.equal(
+      warnings.filter((w) => w.includes('ignoring "agents.codex" in global config')).length,
+      1,
+    );
     warning.mock.restore();
   } finally {
     if (savedRole === undefined) {

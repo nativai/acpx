@@ -190,6 +190,27 @@ export class AgentSpawnError extends AcpxOperationalError {
 }
 
 /**
+ * brick 571e1329 / d1d9710c — on a control-role host, an adapter launch whose command is not a built-in
+ * agent's command is REFUSED before anything runs (`assertControlAgentCommandAllowed`). The message
+ * never echoes the command: on this path it is a value someone else may have planted.
+ */
+export class AgentCommandRefusedError extends AcpxOperationalError {
+  readonly sessionId?: string;
+
+  constructor(params: { sessionId?: string }) {
+    const subject = params.sessionId ? `Session ${params.sessionId} cannot start` : "Refused";
+    super(
+      `${subject}: its agent command is not a built-in agent's command, and a control-role host ` +
+        `launches built-in adapters only. Session records and ~/.acpx/config.json are agent-pod ` +
+        `writable, so a stored command cannot prove who wrote it. Start a new session with a built-in ` +
+        `agent. For a dev adapter, set ACPX_<AGENT>_ACP_COMMAND or run in a workbench.`,
+      { outputCode: "RUNTIME", detailCode: "AGENT_COMMAND_REFUSED", origin: "runtime" },
+    );
+    this.sessionId = params.sessionId;
+  }
+}
+
+/**
  * brick 45917618 §5.6 — a session's working directory is gone (a reaped worktree, a deleted temp
  * folder). The turn is REFUSED: the folder is never re-created and the session never continues
  * somewhere else. `detailCode` `SESSION_CWD_MISSING` is the contract atrium keys on.

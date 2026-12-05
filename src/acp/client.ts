@@ -143,6 +143,7 @@ import {
   waitForSpawn,
 } from "./client-process.js";
 import { isCodexAcpCommand } from "./codex-compat.js";
+import { assertControlAgentCommandAllowed } from "./control-agent-command-guard.js";
 import { assertControlNpxLaunchAllowed } from "./control-npx-guard.js";
 import { extractAcpError, formatAcpErrorMessage } from "./error-shapes.js";
 import { rewritePiSessionHeaderCwd, stageFile, withStageLock } from "./fork-source-staging.js";
@@ -1585,6 +1586,9 @@ export class AcpClient {
   private async resolveAgentLaunchPlan(): Promise<AgentLaunchPlan> {
     const configuredCommand = splitCommandLine(this.options.agentCommand);
     assertControlNpxLaunchAllowed(this.options.cwd, configuredCommand);
+    // Before ANYTHING below can run the command (gemini's `--version` probe, provisioning, the spawn):
+    // a control-role host launches built-in adapters only (brick 571e1329).
+    assertControlAgentCommandAllowed(this.options.agentCommand, this.options.sessionContext);
     const resolvedBuiltInLaunch = resolveBuiltInAgentLaunch(this.options.agentCommand);
     const spawnCommand = resolvedBuiltInLaunch?.command ?? configuredCommand.command;
     let args = resolvedBuiltInLaunch?.args ?? configuredCommand.args;

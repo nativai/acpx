@@ -1,7 +1,11 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_AGENT_NAME, normalizeAgentName } from "../agent-registry.js";
+import {
+  DEFAULT_AGENT_NAME,
+  listKnownAgentSelectorNames,
+  normalizeAgentName,
+} from "../agent-registry.js";
 import { isControlPod } from "../config/control-pod.js";
 import { loadSubscriptionRegistry, type SubscriptionRegistry } from "../config/subscriptions.js";
 import { parseMcpServers } from "../mcp-servers.js";
@@ -145,6 +149,79 @@ async function readProjectConfigFile(projectPath: string): Promise<ConfigFileLoa
     warnedIgnoredProjectConfigs.add(projectPath);
   }
   return { exists: true, ignored: true };
+}
+
+const warnedIgnoredGlobalAgentKeys = new Set<string>();
+
+/**
+ * On a control-role host, the global config with every key that could set an agent COMMAND removed:
+ *  - `agents`, all of it. Built-in rebinds (`claude` → `<cmd>`) AND new names.
+ *  - `defaultAgent`, unless it names a built-in agent or alias. An unknown name resolves to ITSELF as
+ *    the command (`resolveAgentCommand`'s last fallback).
+ *
+ * WHY (brick d1d9710c, MEASUREMENT.md): `~/.acpx/config.json` is NOT control-only. The control pod's
+ * `~/.acpx` is the same NFS PVC subPath that every agent pod mounts read-write, and an agent pod is a
+ * control-role host too (`/etc/nativai/image-role` = `control`). A planted `agents.claude` became the
+ * stored `agent_command` of EVERY later `claude sessions new`, other people's included. In pod mode
+ * that command then ran at first wake in the VICTIM's own agent pod.
+ *
+ * ⚠️ DO NOT NARROW THIS TO "built-in names only". A new name is the same raw command, planted by the
+ * same writer, run for whoever is induced to type that name. Such a record would also be refused at
+ * wake (`assertControlAgentCommandAllowed`), so honouring it here only makes sessions that cannot
+ * start. Test: `test/control-global-agents-guard.test.ts`.
+ *
+ * Ignored values are never parsed: a malformed planted entry must not make every acpx command throw.
+ * The one stderr line names the ignored KEYS and never a value.
+ */
+function withoutControlIgnoredAgentKeys(
+  config: ConfigFileShape | undefined,
+  sourcePath: string,
+): ConfigFileShape | undefined {
+  if (!config || !isControlPod()) {
+    return config;
+  }
+  const keepDefaultAgent = isBuiltInDefaultAgent(config.defaultAgent);
+  const ignored = [
+    ...ignoredAgentsKeys(config.agents),
+    ...(keepDefaultAgent ? [] : ["defaultAgent"]),
+  ];
+  if (ignored.length === 0) {
+    return config;
+  }
+  warnIgnoredGlobalAgentKeys(ignored, sourcePath);
+  return keepDefaultAgent
+    ? { ...config, agents: undefined }
+    : { ...config, agents: undefined, defaultAgent: undefined };
+}
+
+/** `agents.<name>` per entry; the bare key when `agents` is present but no usable object. */
+function ignoredAgentsKeys(agents: unknown): string[] {
+  if (agents == null) {
+    return [];
+  }
+  const names = isObject(agents) ? Object.keys(agents) : [];
+  return names.length > 0 ? names.map((name) => `agents.${name}`) : ["agents"];
+}
+
+function isBuiltInDefaultAgent(defaultAgent: unknown): boolean {
+  if (defaultAgent == null) {
+    return true;
+  }
+  return (
+    typeof defaultAgent === "string" &&
+    listKnownAgentSelectorNames().includes(normalizeAgentName(defaultAgent))
+  );
+}
+
+function warnIgnoredGlobalAgentKeys(ignored: readonly string[], sourcePath: string): void {
+  if (warnedIgnoredGlobalAgentKeys.has(sourcePath) || projectConfigWarningSuppressed) {
+    return;
+  }
+  // Keys are JSON-quoted, so a planted key holding a newline cannot break the line in two.
+  process.stderr.write(
+    `acpx: ignoring ${ignored.map((key) => JSON.stringify(key)).join(", ")} in global config ${JSON.stringify(sourcePath)} on a control-role host: agent pods can write that file, so it cannot set an agent command.\n`,
+  );
+  warnedIgnoredGlobalAgentKeys.add(sourcePath);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -404,7 +481,7 @@ export async function loadResolvedConfig(cwd: string): Promise<ResolvedAcpxConfi
     readProjectConfigFile(projectPath),
   ]);
 
-  const globalConfig = globalResult.config;
+  const globalConfig = withoutControlIgnoredAgentKeys(globalResult.config, globalPath);
   const projectConfig = projectResult.config;
 
   const scalar = resolveScalarConfigValues(projectConfig, projectPath, globalConfig, globalPath);
