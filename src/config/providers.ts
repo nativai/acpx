@@ -251,6 +251,31 @@ function parseProviderMap(rawProviders: unknown): BoxProviderEntry[] {
  */
 export const ALLOWED_API_KEY_ENV_NAMES: readonly string[] = ["OPENROUTER_API_KEY"];
 
+/**
+ * Credential names a QUEUE OWNER must never inherit from whichever process spawned it
+ * (O2 residual R1, measured by the TE): with `apiKeyEnv: "OPENROUTER_API_KEY"` and no
+ * literal — or no `openrouter` entry at all, the ambient fallback — an owner a caller
+ * cold-started resolved the CALLER's key, so another session's Claude turns went out
+ * on the caller's OpenRouter account. Stripped (plain and `ACPX_AUTH_`-prefixed) in
+ * `buildQueueOwnerSpawnOptions` only.
+ *
+ * ⚠️ NOT PART OF `CALLER_SCOPED_ENV`: that list is also applied to the shim child's env,
+ * which receives its key under exactly this name (`spawnOpenRouterShim`). Nothing an
+ * owner does needs to inherit it — the shim key comes from the resolver, agents never
+ * get it (`AGENT_STRIPPED_CREDENTIAL_ENV`), and every box resolves a literal `apiKey`.
+ */
+export const OWNER_STRIPPED_KEY_ENV: readonly string[] = ALLOWED_API_KEY_ENV_NAMES;
+
+/** A copy of `env` without {@link OWNER_STRIPPED_KEY_ENV}, under both spellings. */
+export function withoutOwnerStrippedKeyEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const copy = { ...env };
+  for (const name of OWNER_STRIPPED_KEY_ENV) {
+    delete copy[name];
+    delete copy[`ACPX_AUTH_${name}`];
+  }
+  return copy;
+}
+
 /** `apiKeyEnv` names already warned about in this process — one line each. */
 const warnedApiKeyEnv = new Set<string>();
 

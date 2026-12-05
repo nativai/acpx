@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { withoutCallerScopedEnv } from "../../config/providers.js";
+import { withoutCallerScopedEnv, withoutOwnerStrippedKeyEnv } from "../../config/providers.js";
 import { resolveSessionRoot } from "../../config/session-root.js";
 import { ownerInheritedEnv } from "../../pod/owner-pod.js";
 import { assertBridgeMayStartHere } from "../../pod/placement.js";
@@ -303,7 +303,9 @@ export function buildQueueOwnerSpawnOptions(
       // 🛑 F-A1: and NEVER a caller-scoped variable. The owner serves a session that may not be the
       // caller's: inheriting ACPX_OPENROUTER_BASE_ALLOW from whichever CLI cold-started it let a
       // caller redirect another session's turns and box key (TE, local-owner mode).
-      ...withoutCallerScopedEnv(ownerInheritedEnv(parentEnv)),
+      // 🛑 …nor the caller's OpenRouter key (O2 residual R1): an inherited OPENROUTER_API_KEY put
+      // another session's Claude turns on the caller's account under apiKeyEnv/ambient configs.
+      ...withoutOwnerStrippedKeyEnv(withoutCallerScopedEnv(ownerInheritedEnv(parentEnv))),
       ACPX_QUEUE_OWNER_PAYLOAD: payload,
       // Signal to the in-owner client that its stderr is the per-session owner log,
       // so it may emit diagnostic disconnect/exit lines there. Set ONLY when the log
