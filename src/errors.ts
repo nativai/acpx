@@ -203,7 +203,10 @@ export class AgentCommandRefusedError extends AcpxOperationalError {
       `${subject}: its agent command is not a built-in agent's command, and a control-role host ` +
         `launches built-in adapters only. Session records and ~/.acpx/config.json are agent-pod ` +
         `writable, so a stored command cannot prove who wrote it. Start a new session with a built-in ` +
-        `agent. For a dev adapter, set ACPX_<AGENT>_ACP_COMMAND or run in a workbench.`,
+        `agent. For a dev adapter, set ACPX_<AGENT>_ACP_COMMAND or run in a workbench.` +
+        (params.sessionId
+          ? ` If its record was repaired and it still refuses, run: acpx sessions recover ${params.sessionId}`
+          : ""),
       { outputCode: "RUNTIME", detailCode: "AGENT_COMMAND_REFUSED", origin: "runtime" },
     );
     this.sessionId = params.sessionId;

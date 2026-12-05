@@ -7,6 +7,7 @@ import type { AcpxBatchMeta, BatchSplitPart } from "../../acp/batch-meta.js";
 import { splitCommandLine } from "../../acp/client-process.js";
 import { AcpClient, type AcpPromptOptions } from "../../acp/client.js";
 import { isCodexAcpCommand } from "../../acp/codex-compat.js";
+import { assertControlAgentCommandAllowed } from "../../acp/control-agent-command-guard.js";
 import {
   CONTEXT_OVERFLOW,
   formatErrorMessage,
@@ -42,6 +43,7 @@ import {
   SessionClosedError,
   SessionCwdMissingError,
   SessionMaterialisationError,
+  AgentCommandRefusedError,
 } from "../../errors.js";
 import {
   attemptFailoverAndRetry,
@@ -1885,12 +1887,37 @@ async function refuseTurnWhenSessionCwdMissing(
   members: QueueTask[],
   onSessionCwdMissing: (() => void) | undefined,
 ): Promise<void> {
-  try {
+  await refuseTurnBeforeSubmit(record, members, onSessionCwdMissing, () =>
     assertSessionCwdExists({
       cwd: record.cwd,
       sessionId: record.acpxRecordId,
       agentCommand: record.agentCommand,
-    });
+    }),
+  );
+}
+
+// brick d1d9710c (check C6): on a control-role host, a record whose `agent_command` is not a built-in's
+// is refused at EVERY turn start, from the record this turn just read, the same way. The owner is told,
+// so it EXITS after the turn: a warm owner kept its stale in-memory record, and on the next prompt it
+// wrote the bad `agent_command` back over a repaired record. Test: `test/control-global-agents-guard.test.ts`.
+async function refuseTurnWhenAgentCommandRefused(
+  record: SessionRecord,
+  members: QueueTask[],
+  onAgentCommandRefused: (() => void) | undefined,
+): Promise<void> {
+  await refuseTurnBeforeSubmit(record, members, onAgentCommandRefused, () =>
+    assertControlAgentCommandAllowed(record.agentCommand, record),
+  );
+}
+
+async function refuseTurnBeforeSubmit(
+  record: SessionRecord,
+  members: QueueTask[],
+  onRefused: (() => void) | undefined,
+  check: () => void,
+): Promise<void> {
+  try {
+    check();
   } catch (error) {
     await persistPreSubmitTerminalError(record, error);
     for (const task of members) {
@@ -1904,7 +1931,7 @@ async function refuseTurnWhenSessionCwdMissing(
         );
       }
     }
-    onSessionCwdMissing?.();
+    onRefused?.();
     throw error;
   }
 }
@@ -1946,6 +1973,8 @@ export async function runQueuedTask(
     onLockBlocked?: () => void;
     // brick 45917618 §5.6: the session's folder is gone — release the adapter after this task.
     onSessionCwdMissing?: () => void;
+    // brick d1d9710c (C6): the record's agent command is refused here — the owner exits after this task.
+    onAgentCommandRefused?: () => void;
     // brick://3356183e: a switch decided BEFORE the turn (lock or selection) asks the
     // owner to replace its shared client with one built from the switched record, and
     // the turn runs on it: no throwaway client closed at turn end, no owner recycle.
@@ -2217,7 +2246,8 @@ function isPreSubmitTerminalError(error: unknown): boolean {
     error instanceof AutomationCapacityReservedError ||
     error instanceof CodexSubscriptionCapError ||
     error instanceof AllSubscriptionsExhaustedError ||
-    error instanceof SessionCwdMissingError
+    error instanceof SessionCwdMissingError ||
+    error instanceof AgentCommandRefusedError
   );
 }
 
@@ -2314,6 +2344,7 @@ export async function applyQueuedTaskSubscriptionLockPolicy(
   // brick 45917618 §5.6 (HoD ruling 2026-11-06): refused at EVERY turn start, not only at a spawn —
   // a warm owner's adapter would otherwise run the turn in a folder that no longer exists.
   await refuseTurnWhenSessionCwdMissing(record, members, options.onSessionCwdMissing);
+  await refuseTurnWhenAgentCommandRefused(record, members, options.onAgentCommandRefused);
   if (bindRecordToDefaultAccount(record)) {
     await writeSessionRecord(record);
   }

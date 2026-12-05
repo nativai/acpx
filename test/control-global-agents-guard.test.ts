@@ -15,6 +15,7 @@ import { CLAUDE_ACP_FORK_COMMAND, DEFAULT_AGENT_NAME } from "../src/agent-regist
 import { loadResolvedConfig } from "../src/cli/config.js";
 import { AgentCommandRefusedError } from "../src/errors.js";
 import type { AcpClientOptions } from "../src/types.js";
+import { queuePaths } from "./queue-test-helpers.js";
 import { removeTempHome } from "./temp-home.js";
 import {
   agentStarts,
@@ -380,7 +381,7 @@ test("real CLI, control-role host: with claude rebound in the test HOME's config
   assert.equal(workbench.stderr.split("\n").filter((l) => IGNORE_LINE.test(l)).length, 0);
 });
 
-test("real CLI, control-role host: a raw agent_command written straight into a record file does NOT run at wake, even with forged person provenance; a record carrying the seam's built-in command does", async () => {
+test("real CLI, control-role host: a raw agent_command written straight into a record file does NOT run at wake, even with forged person provenance; a record carrying the seam's built-in command does; after a refusal, a repaired record wakes (the refused owner exited)", async () => {
   const f = makeBox({ requestMib: 4000 });
   const { script, hits } = canary(f);
   const work = path.join(f.root, "work");
@@ -425,6 +426,23 @@ test("real CLI, control-role host: a raw agent_command written straight into a r
   assert.match(refused.stdout + refused.stderr, /launches built-in adapters only/);
   assert.equal(fs.existsSync(hits), false, "the planted command never ran");
   assert.equal(agentStarts(f), startsAfterPositive, "no further adapter started");
+
+  // C6 (check 28ad57e8): the refused wake's owner EXITS (its lease goes). Repair the record and prompt
+  // again: the next owner reads the repaired record, the session answers, and nothing writes the refused
+  // command back.
+  const victimLease = queuePaths(f.root, victim.id).lockPath;
+  const deadline = Date.now() + 20_000;
+  while (fs.existsSync(victimLease) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(fs.existsSync(victimLease), false, "the refused session's owner exited");
+  const repaired = readRecord(f, victim.id);
+  repaired.agent_command = f.agent;
+  fs.writeFileSync(recordPath(f, victim.id), `${JSON.stringify(repaired, null, 2)}\n`);
+  const again = await prompt(victim.id);
+  assert.equal(again.code, 0, `stdout=${again.stdout}\nstderr=${again.stderr}`);
+  assert.equal(readRecord(f, victim.id).agent_command, f.agent, "the repair holds");
+  assert.equal(fs.existsSync(hits), false);
 });
 
 test("real CLI, control-role host: a planted global mcpServers command never reaches the adapter and a planted auth entry never reaches its env; a NON-control host still passes both", async () => {
