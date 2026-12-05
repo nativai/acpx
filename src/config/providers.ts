@@ -133,7 +133,9 @@ function finiteNumber(value: unknown): number | undefined {
  * A FIELD MISSING FROM EITHER IS DROPPED SILENTLY** — absent from a parsed entry, or
  * present on the entry and invisible to `acpx providers`, with nothing failing in
  * either direction. `apiKey` / `apiKeyEnv` are in this list and deliberately NOT in
- * that one (they are secret); **every other field belongs in both**, and
+ * that one (they are secret), and so is `baseUrl` — it may carry userinfo, so the
+ * status reports the RESOLVED base instead (`describeBaseUrl`, F-1); **every other
+ * field belongs in both**, and
  * `test/box-providers.test.ts` round-trips one through parsing AND the projection for
  * exactly this reason.
  */
@@ -291,8 +293,15 @@ export type BoxProviderStatus = {
   limitReset?: string;
   expiresAt?: string;
   mintedAt?: string;
-  /** The raw configured base (not a secret); absent ⇒ the default. */
+  /**
+   * The `openrouter` entry only: the base acpx ACTUALLY uses — resolved and
+   * normalised, the default when nothing (or nothing valid) is configured.
+   * 🛑 NEVER the raw `providers.json` string: a configured value can carry a
+   * password (`http://u:pw@…`), and this is the surface `acpx providers` prints.
+   */
   baseUrl?: string;
+  /** The `openrouter` entry configures a `baseUrl` that is invalid, so the default is used. */
+  baseUrlInvalid?: true;
   /** Whether a credential actually resolves — the boolean, never the value. */
   hasCredential: boolean;
   /** Whole days until `expiresAt`; negative once past. Undefined when unstamped. */
@@ -335,7 +344,6 @@ const STATUS_FIELDS = [
   "limitReset",
   "expiresAt",
   "mintedAt",
-  "baseUrl",
 ] as const;
 
 /**
@@ -387,7 +395,28 @@ function describeEntry(
   if (expiry.expiresInDays !== undefined) {
     status.expiresInDays = expiry.expiresInDays;
   }
+  if (entry.name === OPENROUTER_ENTRY) {
+    describeBaseUrl(entry, status);
+  }
   return status;
+}
+
+/**
+ * 🛑 THE RESOLVED BASE, NEVER `entry.baseUrl` (M1 TE finding F-1). The raw field
+ * was once copied here through `STATUS_FIELDS` and `acpx --format json providers
+ * list` printed a configured `http://u:<pw>@…` verbatim. Do not move `baseUrl`
+ * back into `STATUS_FIELDS`: it looks like the obvious place for a non-key
+ * field and it is the leak. `test/openrouter-base-url.test.ts` renders the
+ * verb's JSON and text output for userinfo/query/fragment/whitespace values and
+ * goes red on any raw echo.
+ */
+function describeBaseUrl(entry: BoxProviderEntry, status: BoxProviderStatus): void {
+  const normalized =
+    entry.baseUrl === undefined ? undefined : normalizeOpenRouterBaseUrl(entry.baseUrl);
+  status.baseUrl = normalized ?? DEFAULT_OPENROUTER_BASE_URL;
+  if (entry.baseUrl !== undefined && normalized === undefined) {
+    status.baseUrlInvalid = true;
+  }
 }
 
 /**

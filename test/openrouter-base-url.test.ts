@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   mkdirSync,
@@ -347,16 +348,94 @@ test("M1 · a failing lookup under a userinfo base never echoes the password in 
   }
 });
 
-test("M1 resolver · `acpx providers` status shows the configured base (it is not a secret)", () => {
+// ── `acpx providers list` (TE finding F-1): the RESOLVED base, never the raw value ──
+
+const CLI_PATH = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+
+/** The real CLI, against a scratch HOME holding `providers.json` with this `baseUrl`. */
+function providersList(baseUrl: unknown, format: "json" | "text"): string {
+  const home = tempDir("acpx-m1-providers-cli-");
+  try {
+    mkdirSync(path.join(home, ".acpx"), { recursive: true });
+    writeProviders(path.join(home, ".acpx"), baseUrl);
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, ACPX_STATE_HOME: home };
+    for (const key of ["ACPX_SESSION_URL", "ACPX_SEAT_URL", "ACPX_BRICK", "ACPX_BRICK_PATH"]) {
+      delete env[key];
+    }
+    const result = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--cwd", home, "--format", format, "providers", "list"],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return `${result.stdout}\n${result.stderr}`;
+  } finally {
+    removeTempHomeSync(home);
+  }
+}
+
+test("M1 providers · a valid base is reported normalised; no base reports the default", () => {
   const dir = tempDir("acpx-m1-resolve-");
   try {
-    const [status] = describeBoxProviders({ providersPath: writeProviders(dir, STUB_BASE) });
-    assert.equal(status.baseUrl, STUB_BASE);
-    assert.equal(JSON.stringify(status).includes(SYNTHETIC_KEY), false);
+    const [configured] = describeBoxProviders({
+      providersPath: writeProviders(dir, ` ${STUB_BASE}/ `),
+    });
+    assert.equal(configured.baseUrl, STUB_BASE);
+    assert.equal("baseUrlInvalid" in configured, false);
+    const [unset] = describeBoxProviders({ providersPath: writeProviders(dir) });
+    assert.equal(unset.baseUrl, DEFAULT_OPENROUTER_BASE_URL);
+    assert.equal("baseUrlInvalid" in unset, false);
+    assert.equal(JSON.stringify([configured, unset]).includes(SYNTHETIC_KEY), false);
   } finally {
     removeTempHomeSync(dir);
   }
+  // Positive control for the CLI rows below: a valid base DOES appear, in both forms.
+  const json = JSON.parse(providersList(STUB_BASE, "json").split("\n")[0]) as {
+    providers: { baseUrl?: string; baseUrlInvalid?: boolean }[];
+  };
+  assert.equal(json.providers[0].baseUrl, STUB_BASE);
+  assert.match(
+    providersList(STUB_BASE, "text"),
+    new RegExp(`base ${STUB_BASE.replaceAll(".", "\\.")}`),
+  );
 });
+
+for (const [label, bad, needle] of [
+  ["userinfo u:pw@", `http://gwuser:${SECRET}@gw.example.internal/api/v1`, SECRET],
+  ["a query", "https://gw.example.internal/api/v1?token=QUERYSECRET", "QUERYSECRET"],
+  ["a fragment", "https://gw.example.internal/api/v1#FRAGSECRET", "FRAGSECRET"],
+  ["inner whitespace", "https://gw.example.internal/api WSSECRET/v1", "WSSECRET"],
+] as const) {
+  test(`M1 providers · NEGATIVE ${label}: neither JSON nor text output carries the raw value`, () => {
+    const [status] = (() => {
+      const dir = tempDir("acpx-m1-resolve-");
+      try {
+        return describeBoxProviders({ providersPath: writeProviders(dir, bad) });
+      } finally {
+        removeTempHomeSync(dir);
+      }
+    })();
+    assert.equal(status.baseUrl, DEFAULT_OPENROUTER_BASE_URL);
+    assert.equal(status.baseUrlInvalid, true);
+
+    const json = providersList(bad, "json");
+    const text = providersList(bad, "text");
+    for (const [form, output] of [
+      ["json", json],
+      ["text", text],
+    ] as const) {
+      assert.equal(output.includes(bad), false, `${form}: the raw value`);
+      assert.equal(output.includes(needle), false, `${form}: the secret part`);
+      assert.equal(output.includes("gw.example.internal"), false, `${form}: the configured host`);
+    }
+    const parsed = JSON.parse(json.split("\n")[0]) as {
+      providers: { baseUrl?: string; baseUrlInvalid?: boolean }[];
+    };
+    assert.equal(parsed.providers[0].baseUrl, DEFAULT_OPENROUTER_BASE_URL);
+    assert.equal(parsed.providers[0].baseUrlInvalid, true);
+    assert.match(text, /configured baseUrl is INVALID/);
+  });
+}
 
 // ── structural: no call site keeps its own host ──────────────────────────────
 

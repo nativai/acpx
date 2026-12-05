@@ -57,6 +57,14 @@ function renderProvidersText(statuses: BoxProviderStatus[]): string {
     if (status.grantId !== undefined) {
       parts.push(`grant ${status.grantId}`);
     }
+    // The RESOLVED base (never the raw providers.json value — it may carry a password).
+    if (status.baseUrl !== undefined) {
+      parts.push(
+        status.baseUrlInvalid
+          ? `base ${status.baseUrl} (configured baseUrl is INVALID — using the default)`
+          : `base ${status.baseUrl}`,
+      );
+    }
     return parts.join("  ·  ");
   });
   return `${lines.join("\n")}\n`;
