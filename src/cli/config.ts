@@ -140,7 +140,7 @@ async function readProjectConfigFile(projectPath: string): Promise<ConfigFileLoa
   }
   if (!warnedIgnoredProjectConfigs.has(projectPath) && !projectConfigWarningSuppressed) {
     process.stderr.write(
-      `acpx: ignoring project config ${JSON.stringify(projectPath)} on the control pod; use control-only global config or explicit CLI options.\n`,
+      `acpx: ignoring project config ${JSON.stringify(projectPath)} on the control pod; use explicit CLI options (agent pods can write the global config too, so acpx reads only its allow-listed keys).\n`,
     );
     warnedIgnoredProjectConfigs.add(projectPath);
   }
@@ -154,7 +154,6 @@ const warnedGlobalConfigKeys = new Set<string>();
  * Every value each one admits is the default or stricter. None can run code, send a credential, pick a
  * harness, weaken a gate, or degrade the whole box:
  *  - `nonInteractivePermissions`: `deny` or `fail`. Both refuse an unanswered permission request.
- *  - `authPolicy`: `skip` (the default) or `fail` (stricter).
  *  - `disableExec`: `false` is the default; `true` is stricter.
  * None of them is used on devbox: its live file held only `{"agents": {}}` on 2026-12-05.
  *
@@ -167,7 +166,10 @@ const warnedGlobalConfigKeys = new Set<string>();
  *  - `timeout`, `ttl`, `queueMaxDepth` (measured by the check: `timeout: 0.001` failed EVERY wake on the
  *    box, and `ttl: 1e308` stopped owners from ever idle-releasing);
  *  - `format` (a box-wide default output format for every acpx call made without `--format`; not shown to
- *    be safe for atrium's parsing).
+ *    be safe for atrium's parsing);
+ *  - `authPolicy` (measured by the check: codex advertises `api-key`/`chat-gpt` and pi `pi_terminal_login`,
+ *    and an agent pod holds no credential for any of them, so `fail` made EVERY codex/pi start throw
+ *    `AuthPolicyError`).
  *
  * WHY (brick d1d9710c, MEASUREMENT.md + VERIFICATION.md): `~/.acpx/config.json` is NOT control-only.
  *  - The control pod's `~/.acpx` is the same NFS PVC subPath that every agent pod mounts read-write.
@@ -183,7 +185,6 @@ const CONTROL_GLOBAL_CONFIG_ALLOWED: Partial<
   Record<keyof ConfigFileShape, (value: unknown, sourcePath: string) => unknown>
 > = {
   nonInteractivePermissions: parseNonInteractivePermissionPolicy,
-  authPolicy: parseAuthPolicy,
   disableExec: parseDisableExec,
 };
 

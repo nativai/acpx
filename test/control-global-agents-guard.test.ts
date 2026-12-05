@@ -148,7 +148,7 @@ test("NON-control host keeps today's behaviour: the same global config rebinds c
   assert.deepEqual(stderr, []);
 });
 
-test("control-role host: only allow-listed global keys load. A built-in defaultAgent, defaultPermissions, codexSubscriptionCap, timeout: 0.001, ttl: 1e308, queueMaxDepth and format are ignored; authPolicy, nonInteractivePermissions and disableExec load", async (t) => {
+test("control-role host: only allow-listed global keys load. A built-in defaultAgent, defaultPermissions, codexSubscriptionCap, timeout: 0.001, ttl: 1e308, queueMaxDepth, format and authPolicy are ignored; nonInteractivePermissions and disableExec load", async (t) => {
   const root = await globalConfigHome(t, {
     defaultAgent: "claude",
     defaultPermissions: "deny-all",
@@ -172,7 +172,7 @@ test("control-role host: only allow-listed global keys load. A built-in defaultA
   assert.equal(config.ttlMs, 900_000, "1e308 would stop every owner from idle-releasing");
   assert.equal(config.format, "text");
   assert.equal(config.queueMaxDepth, 16);
-  assert.equal(config.authPolicy, "fail");
+  assert.equal(config.authPolicy, "skip", "the default, not the file's");
   assert.equal(config.nonInteractivePermissions, "fail");
   assert.equal(config.disableExec, true);
   assert.equal(stderr.length, 1, stderr.join(""));
@@ -185,10 +185,11 @@ test("control-role host: only allow-listed global keys load. A built-in defaultA
     '"ttl"',
     '"format"',
     '"queueMaxDepth"',
+    '"authPolicy"',
   ]) {
     assert.ok(stderr[0]?.includes(key), `${key} named: ${stderr[0]}`);
   }
-  assert.equal(stderr[0]?.includes('"authPolicy"'), false, "an allowed key is not named");
+  assert.equal(stderr[0]?.includes('"disableExec"'), false, "an allowed key is not named");
 });
 
 test("control-role host: a MALFORMED value never makes acpx throw. An ignored key is never parsed; an allowed key falls back to its default with a warning naming only the key", async (t) => {
@@ -212,20 +213,18 @@ test("control-role host: a MALFORMED value never makes acpx throw. An ignored ke
     t.mock.restoreAll();
   }
   const root = await globalConfigHome(t, {
-    authPolicy: "SECRET-policy",
+    nonInteractivePermissions: "SECRET-policy",
     disableExec: "SECRET-x",
-    nonInteractivePermissions: "fail",
   });
   withRole(t, "control");
   const stderr = captureStderr(t);
   const config = await loadResolvedConfig(path.join(root, "project"));
-  assert.equal(config.authPolicy, "skip", "authPolicy falls back to its default");
+  assert.equal(config.nonInteractivePermissions, "deny", "falls back to its default");
   assert.equal(config.disableExec, false, "disableExec falls back to its default");
-  assert.equal(config.nonInteractivePermissions, "fail", "a valid allowed key beside them loads");
   assert.equal(stderr.length, 1, stderr.join(""));
   assert.match(
     stderr[0] ?? "",
-    /^acpx: invalid "authPolicy", "disableExec" in global config .*; using the default instead\.\n$/u,
+    /^acpx: invalid "nonInteractivePermissions", "disableExec" in global config .*; using the default instead\.\n$/u,
   );
   assert.equal(stderr[0]?.includes("SECRET"), false, "no value printed");
   t.mock.restoreAll();
@@ -569,4 +568,42 @@ test("R2-C1b belt: on a control-role host a launch cwd must be inside the sessio
   assert.doesNotThrow(() =>
     assertControlSessionCwdAllowed(outside, undefined, { NV_DEV_SERVER_ROLE: "workbench" }),
   );
+});
+
+test('control-role host: a planted authPolicy "fail" is ignored, so a codex/pi start with no credential proceeds past the auth check as with the default; off control it still throws AuthPolicyError', async (t) => {
+  // The ids codex and pi really advertise (measured by the check); an agent pod holds no credential for them.
+  const methods = [{ id: "api-key" }, { id: "chat-gpt" }, { id: "pi_terminal_login" }];
+  for (const name of ["API_KEY", "CHAT_GPT", "PI_TERMINAL_LOGIN"]) {
+    for (const key of [name, `ACPX_AUTH_${name}`]) {
+      const saved = process.env[key];
+      delete process.env[key];
+      t.after(() => {
+        if (saved !== undefined) {
+          process.env[key] = saved;
+        }
+      });
+    }
+  }
+  const authCheck = (authPolicy: "skip" | "fail") => {
+    const client = new AcpClient({
+      cwd: "/workspace",
+      agentCommand: CLAUDE_ACP_FORK_COMMAND,
+      permissionMode: "approve-all",
+      authPolicy,
+    }) as unknown as {
+      authenticateIfRequired(connection: unknown, methods: unknown[]): Promise<void>;
+    };
+    return client.authenticateIfRequired({}, methods);
+  };
+  const root = await globalConfigHome(t, { authPolicy: "fail" });
+  withRole(t, "control");
+  captureStderr(t);
+  const onControl = await loadResolvedConfig(path.join(root, "project"));
+  assert.equal(onControl.authPolicy, "skip");
+  await authCheck(onControl.authPolicy); // proceeds: no AuthPolicyError
+  t.mock.restoreAll();
+  withRole(t, "workbench");
+  const offControl = await loadResolvedConfig(path.join(root, "project"));
+  assert.equal(offControl.authPolicy, "fail", "a host that is not control-role is unchanged");
+  await assert.rejects(authCheck(offControl.authPolicy), { name: "AuthPolicyError" });
 });
