@@ -5872,12 +5872,15 @@ export async function handleSessionsImport(
     );
     return;
   }
+  // brick d1d9710c: the importer (the calling session, as for `sessions new`/`copy`) is the principal.
+  const importer = await resolveAndValidateParentSessionId({});
   const result = await importSession(archivePath, {
     newCwd,
     expectedAgentName: globalFlags.agent ? undefined : agent.agentName,
     expectedAgentCommand: agent.agentCommand,
     recordId: flags.recordId,
     metadata: flags.metadata,
+    ...(importer ? { principalCreator: importer } : {}),
   });
   printImportResult(globalFlags.format, result, requestedCwd);
 }

@@ -115,3 +115,78 @@ test("a crafted archive naming a foreign seat_id imports into a NEW seat; the vi
     { pin: ["HOME", "ACPX_STATE_HOME"] },
   );
 });
+
+test("a crafted archive carrying a victim's principal_*, started_by_* and created_by_* imports with the IMPORTER's principal and none of the victim's provenance", async () => {
+  await withTempHome(
+    "acpx-import-principal-",
+    async (home) => {
+      const cwd = path.join(home, "work");
+      await fs.mkdir(cwd, { recursive: true });
+      await writeSessionRecordFile(
+        home,
+        makeSessionRecord({
+          acpxRecordId: ATTACKER_ID,
+          acpSessionId: "attacker-acp-2",
+          agentCommand: AGENT_REGISTRY.claude ?? "",
+          cwd,
+        }),
+      );
+      const archivePath = path.join(home, "archive.json");
+      await exportSession({ sessionId: ATTACKER_ID }, archivePath);
+      await fs.rm(sessionFilePath(home, ATTACKER_ID));
+      const archive = JSON.parse(await fs.readFile(archivePath, "utf8")) as {
+        session: { state: Record<string, unknown> };
+      };
+      archive.session.state.metadata = {
+        principal_via: "started",
+        principal_id: "p-0000000000000000dead",
+        principal_name: "Victim Person",
+        started_by_kind: "person",
+        started_by_name: "Victim Person",
+        created_by_kind: "person",
+        created_by_ref: "person:victim",
+        title_hint: "kept",
+      };
+      await fs.writeFile(archivePath, JSON.stringify(archive), "utf8");
+
+      const IMPORTER_ID = "0d1d9710-0000-4000-8000-0000000000c3";
+      const imported = await importSession(archivePath, {
+        principalCreator: {
+          acpxRecordId: IMPORTER_ID,
+          principal: {
+            principal_via: "started",
+            principal_id: "p-00000000000000000001",
+            principal_name: "Importer",
+          },
+        },
+      });
+      const metadata = (await resolveSessionRecord(imported.record_id)).metadata ?? {};
+      assert.equal(metadata.principal_id, "p-00000000000000000001");
+      assert.equal(metadata.principal_name, "Importer");
+      assert.equal(metadata.principal_via, "inherited");
+      assert.equal(metadata.principal_from, IMPORTER_ID);
+      assert.equal(JSON.stringify(metadata).includes("ictim"), false, JSON.stringify(metadata));
+      assert.equal(
+        JSON.stringify(metadata).includes("dead"),
+        false,
+        "the victim's person id is gone",
+      );
+      for (const key of Object.keys(metadata)) {
+        assert.equal(/^(started_by_|created_by_)/u.test(key), false, `${key} is not carried`);
+      }
+      assert.equal(metadata.title_hint, "kept", "other metadata still travels");
+
+      // From a bare shell (no importer): no principal is borrowed from the archive — it records none.
+      const again = JSON.parse(await fs.readFile(archivePath, "utf8")) as {
+        session: { state: Record<string, unknown> };
+      };
+      again.session.state.acp_session_id = "attacker-acp-3";
+      await fs.writeFile(archivePath, JSON.stringify(again), "utf8");
+      const bare = await importSession(archivePath);
+      const bareMetadata = (await resolveSessionRecord(bare.record_id)).metadata ?? {};
+      assert.equal(bareMetadata.principal_via, "none");
+      assert.equal(bareMetadata.principal_id, undefined);
+    },
+    { pin: ["HOME", "ACPX_STATE_HOME"] },
+  );
+});
