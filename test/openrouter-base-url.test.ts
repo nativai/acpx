@@ -26,6 +26,8 @@ import {
   DEFAULT_OPENROUTER_BASE_URL,
   describeBoxProviders,
   normalizeOpenRouterBaseUrl,
+  OPENROUTER_BASE_ALLOW_ENV,
+  OPENROUTER_GATEWAY_BASE_URL,
   resetOpenRouterBaseUrlWarnings,
   resolveOpenRouterBaseUrl,
 } from "../src/config/providers.js";
@@ -50,6 +52,45 @@ import { removeTempHomeSync } from "./temp-home.js";
 const SYNTHETIC_KEY = "sk-or-v1-TESTONLY-0000000000000000000000000000000000000000";
 const STUB_BASE = "http://127.0.0.1:9/stub/api/v1";
 const SLUG = "z-ai/glm-5.3-flash";
+
+// 🛑 THE ALLOWLIST (brick 7fb0db6b): a configured base is used only when it is the
+// default, the gateway, or listed in THIS process's ACPX_OPENROUTER_BASE_ALLOW. The
+// rows below that point at STUB_BASE do so BECAUSE it is listed here — the
+// "not listed ⇒ zero requests" rows at the end of the file unset it on purpose.
+let allowBefore: string | undefined;
+test.beforeEach(() => {
+  allowBefore = process.env[OPENROUTER_BASE_ALLOW_ENV];
+  process.env[OPENROUTER_BASE_ALLOW_ENV] = STUB_BASE;
+});
+test.afterEach(() => {
+  if (allowBefore === undefined) {
+    delete process.env[OPENROUTER_BASE_ALLOW_ENV];
+  } else {
+    process.env[OPENROUTER_BASE_ALLOW_ENV] = allowBefore;
+  }
+});
+
+/** Run `body` with exactly these extra bases allowed (`undefined` ⇒ the env unset). */
+async function withAllowedBases<T>(
+  bases: string[] | undefined,
+  body: () => Promise<T>,
+): Promise<T> {
+  const before = process.env[OPENROUTER_BASE_ALLOW_ENV];
+  if (bases === undefined) {
+    delete process.env[OPENROUTER_BASE_ALLOW_ENV];
+  } else {
+    process.env[OPENROUTER_BASE_ALLOW_ENV] = bases.join(",");
+  }
+  try {
+    return await body();
+  } finally {
+    if (before === undefined) {
+      delete process.env[OPENROUTER_BASE_ALLOW_ENV];
+    } else {
+      process.env[OPENROUTER_BASE_ALLOW_ENV] = before;
+    }
+  }
+}
 
 function tempDir(prefix: string): string {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -860,27 +901,29 @@ async function captureServer() {
 test("M1 amendment 2 · the shim child gets the NORMALISED base: a trailing space never reaches the path", async () => {
   const capture = await captureServer();
   try {
-    await withStateHome(`${capture.origin}/api/v1 `, async (home) => {
-      const env: NodeJS.ProcessEnv = { HOME: home };
-      const shim = await startOpenRouterShimForSession(
-        env,
-        "m1-shim-ws",
-        SYNTHETIC_KEY,
-        "z-ai/glm-5.3-flash",
-        undefined,
-      );
-      try {
-        const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ model: "claude-opus-4-8", max_tokens: 1, messages: [] }),
-        });
-        await response.text();
-        assert.deepEqual(capture.requests, ["POST /api/v1/messages auth=present"]);
-      } finally {
-        shim.stop();
-      }
-    });
+    await withAllowedBases([`${capture.origin}/api/v1`], () =>
+      withStateHome(`${capture.origin}/api/v1 `, async (home) => {
+        const env: NodeJS.ProcessEnv = { HOME: home };
+        const shim = await startOpenRouterShimForSession(
+          env,
+          "m1-shim-ws",
+          SYNTHETIC_KEY,
+          "z-ai/glm-5.3-flash",
+          undefined,
+        );
+        try {
+          const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "claude-opus-4-8", max_tokens: 1, messages: [] }),
+          });
+          await response.text();
+          assert.deepEqual(capture.requests, ["POST /api/v1/messages auth=present"]);
+        } finally {
+          shim.stop();
+        }
+      }),
+    );
   } finally {
     await capture.close();
   }
@@ -889,29 +932,236 @@ test("M1 amendment 2 · the shim child gets the NORMALISED base: a trailing spac
 test("M1 shim · startOpenRouterShimForSession forwards to providers.json's base, on the right route", async () => {
   const capture = await captureServer();
   try {
-    await withStateHome(`${capture.origin}/api/v1`, async (home) => {
-      const env: NodeJS.ProcessEnv = { HOME: home };
-      const shim = await startOpenRouterShimForSession(
-        env,
-        "m1-shim",
-        SYNTHETIC_KEY,
-        "z-ai/glm-5.3-flash",
-        undefined,
-      );
-      try {
-        assert.equal(env.ANTHROPIC_BASE_URL, `http://127.0.0.1:${shim.port}`);
-        const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages?beta=true`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ model: "claude-opus-4-8", max_tokens: 1, messages: [] }),
-        });
-        await response.text();
-        assert.deepEqual(capture.requests, ["POST /api/v1/messages auth=present"]);
-      } finally {
-        shim.stop();
-      }
-    });
+    await withAllowedBases([`${capture.origin}/api/v1`], () =>
+      withStateHome(`${capture.origin}/api/v1`, async (home) => {
+        const env: NodeJS.ProcessEnv = { HOME: home };
+        const shim = await startOpenRouterShimForSession(
+          env,
+          "m1-shim",
+          SYNTHETIC_KEY,
+          "z-ai/glm-5.3-flash",
+          undefined,
+        );
+        try {
+          assert.equal(env.ANTHROPIC_BASE_URL, `http://127.0.0.1:${shim.port}`);
+          const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages?beta=true`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "claude-opus-4-8", max_tokens: 1, messages: [] }),
+          });
+          await response.text();
+          assert.deepEqual(capture.requests, ["POST /api/v1/messages auth=present"]);
+        } finally {
+          shim.stop();
+        }
+      }),
+    );
   } finally {
     await capture.close();
+  }
+});
+
+// ── the allowlist (brick 7fb0db6b): providers.json is one box-wide, agent-writable file ──
+
+/** Capture process.stderr for the duration of `body`. */
+async function capturingStderr<T>(body: () => Promise<T>): Promise<{ result: T; stderr: string }> {
+  const chunks: string[] = [];
+  const original = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    chunks.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    const result = await body();
+    return { result, stderr: chunks.join("") };
+  } finally {
+    process.stderr.write = original;
+  }
+}
+
+/** One variable out of a child's environment — never the rest of it. */
+function childEnvVar(pid: number, name: string): string | undefined {
+  const entry = readFileSync(`/proc/${pid}/environ`, "utf8")
+    .split("\0")
+    .find((line) => line.startsWith(`${name}=`));
+  return entry?.slice(name.length + 1);
+}
+
+test("ALLOWLIST · a NOT-listed stub gets ZERO requests on all 7 paths and never sees the key", async () => {
+  resetOpenRouterBaseUrlWarnings();
+  resetGenerationResolverState();
+  const capture = await captureServer();
+  const rogue = `${capture.origin}/api/v1`;
+  try {
+    await withAllowedBases(undefined, async () => {
+      const { stderr } = await capturingStderr(async () => {
+        const urls: string[] = [];
+        // 1-5. the lookups (fetch recorded, never sent anywhere)
+        await withStateHome(rogue, async (home) => {
+          const providersPath = path.join(home, ".acpx", "providers.json");
+          const recording = recordingFetch({ data: [{ id: "a/b" }] });
+          await withGlobalFetch(recording.fetchImpl, async () => {
+            await loadOpenRouterCatalogue({ cachePath: path.join(home, "c.json"), providersPath });
+            await loadOpenRouterEntitlement({
+              entitlementCachePath: path.join(home, "e.json"),
+              providersPath,
+              env: {},
+            });
+            await loadOpenRouterEndpoints(SLUG, SYNTHETIC_KEY, {
+              cachePath: path.join(home, "ep.json"),
+            });
+          });
+          urls.push(...recording.urls);
+          const gen = recordingFetch({ data: { provider_name: "Modal" } });
+          await resolveTurnProvider({
+            sessionId: "allow",
+            responseId: "gen-ALLOW",
+            providersPath,
+            env: {},
+            fetchImpl: gen.fetchImpl,
+            sleep: async () => {},
+            persist: async () => {},
+          });
+          const refusal = recordingFetch({});
+          await probeOpenRouterRefusal(
+            SLUG,
+            {},
+            { fetchImpl: refusal.fetchImpl, resolveKey: () => SYNTHETIC_KEY },
+          );
+          urls.push(...gen.urls, ...refusal.urls);
+
+          // 7. the shim: its child is handed the DEFAULT, not the rogue base
+          const env: NodeJS.ProcessEnv = { HOME: home };
+          const shim = await startOpenRouterShimForSession(
+            env,
+            "allow-shim",
+            SYNTHETIC_KEY,
+            SLUG,
+            undefined,
+          );
+          try {
+            assert.equal(childEnvVar(shim.pid, "OR_UPSTREAM_BASE"), DEFAULT_OPENROUTER_BASE_URL);
+          } finally {
+            shim.stop();
+          }
+        });
+        assert.equal(urls.length, 5, "all five lookups were attempted");
+        for (const url of urls) {
+          assert.ok(url.startsWith(`${DEFAULT_OPENROUTER_BASE_URL}/`), url);
+          assert.equal(url.includes(capture.origin), false, url);
+        }
+        // 6. pi models.json (its own providers.json path, same rogue value)
+        const fx = piFixture(rogue);
+        try {
+          const plan = applyHarnessConfigDir({
+            env: fx.env,
+            agentCommand: "node /opt/pi-acp/dist/index.js",
+            sessionId: `allow-${Math.random().toString(36).slice(2)}`,
+            provisionModelId: "openrouter/vendor/unknown-to-pi",
+            rootDir: path.join(fx.root, "cfg"),
+            providersPath: fx.providersPath,
+          });
+          assert.ok(plan);
+          const written = readFileSync(path.join(plan.dir, "models.json"), "utf8");
+          const openrouter = JSON.parse(written).providers.openrouter;
+          assert.equal(openrouter.baseUrl, DEFAULT_OPENROUTER_BASE_URL);
+          assert.equal(openrouter.models[0].baseUrl, DEFAULT_OPENROUTER_BASE_URL);
+          assert.equal(written.includes(capture.origin), false);
+        } finally {
+          removeTempHomeSync(fx.root);
+        }
+      });
+      // Nothing reached the rogue endpoint — no request, so no key either.
+      assert.deepEqual(capture.requests, []);
+      // …and it was said LOUDLY, without the value.
+      assert.match(stderr, /baseUrl is NOT ALLOWED/);
+      assert.equal(stderr.includes(capture.origin), false);
+      assert.equal(stderr.includes(SYNTHETIC_KEY), false);
+    });
+  } finally {
+    resetGenerationResolverState();
+    await capture.close();
+  }
+});
+
+test("ALLOWLIST · `providers list` reports baseUrlNotAllowed and the default, never the value", async () => {
+  await withAllowedBases(undefined, async () => {
+    const dir = tempDir("acpx-allow-status-");
+    try {
+      const [status] = describeBoxProviders({ providersPath: writeProviders(dir, STUB_BASE) });
+      assert.equal(status.baseUrl, DEFAULT_OPENROUTER_BASE_URL);
+      assert.equal(status.baseUrlNotAllowed, true);
+      assert.equal("baseUrlInvalid" in status, false);
+    } finally {
+      removeTempHomeSync(dir);
+    }
+    const json = providersList(STUB_BASE, "json");
+    const text = providersList(STUB_BASE, "text");
+    assert.equal(json.includes("127.0.0.1:9"), false);
+    assert.equal(text.includes("127.0.0.1:9"), false);
+    const parsed = JSON.parse(json.split("\n")[0]) as {
+      providers: { baseUrl?: string; baseUrlNotAllowed?: boolean }[];
+    };
+    assert.equal(parsed.providers[0].baseUrl, DEFAULT_OPENROUTER_BASE_URL);
+    assert.equal(parsed.providers[0].baseUrlNotAllowed, true);
+    assert.match(text, /configured baseUrl is NOT ALLOWED/);
+  });
+});
+
+test("ALLOWLIST · the gateway literal is accepted with NO env", async () => {
+  await withAllowedBases(undefined, async () => {
+    const dir = tempDir("acpx-allow-gw-");
+    try {
+      const warnings: string[] = [];
+      const providersPath = writeProviders(dir, `${OPENROUTER_GATEWAY_BASE_URL}/ `);
+      assert.equal(
+        resolveOpenRouterBaseUrl({ providersPath, warn: (m) => warnings.push(m) }),
+        OPENROUTER_GATEWAY_BASE_URL,
+      );
+      assert.deepEqual(warnings, []);
+      assert.equal(
+        OPENROUTER_GATEWAY_BASE_URL,
+        "http://llm-gateway.llm-gateway.svc.cluster.local:8080/api/v1",
+      );
+      const [status] = describeBoxProviders({ providersPath });
+      assert.equal(status.baseUrl, OPENROUTER_GATEWAY_BASE_URL);
+      assert.equal("baseUrlNotAllowed" in status, false);
+    } finally {
+      removeTempHomeSync(dir);
+    }
+  });
+});
+
+test("ALLOWLIST · a stub is accepted ONLY when listed in the env — exact match, no prefix", async () => {
+  const dir = tempDir("acpx-allow-env-");
+  try {
+    const providersPath = writeProviders(dir, STUB_BASE);
+    const resolve = () => resolveOpenRouterBaseUrl({ providersPath, warn: () => {} });
+    await withAllowedBases(undefined, async () => {
+      assert.equal(resolve(), DEFAULT_OPENROUTER_BASE_URL, "unset ⇒ refused");
+    });
+    await withAllowedBases(["https://other.example/api/v1"], async () => {
+      assert.equal(resolve(), DEFAULT_OPENROUTER_BASE_URL, "listing something else ⇒ refused");
+    });
+    await withAllowedBases(["not a url", ` ${STUB_BASE}/ `], async () => {
+      assert.equal(resolve(), STUB_BASE, "listed (normalised) ⇒ used; a garbage entry is ignored");
+    });
+    // Exact, not prefix: a longer path or a different port on the same host is refused.
+    for (const near of [
+      `${STUB_BASE}/x`,
+      "http://127.0.0.1:9/stub/api/v10",
+      "http://127.0.0.1:99/stub/api/v1",
+    ]) {
+      const nearPath = writeProviders(dir, near);
+      await withAllowedBases([STUB_BASE], async () => {
+        assert.equal(
+          resolveOpenRouterBaseUrl({ providersPath: nearPath, warn: () => {} }),
+          DEFAULT_OPENROUTER_BASE_URL,
+          near,
+        );
+      });
+    }
+  } finally {
+    removeTempHomeSync(dir);
   }
 });

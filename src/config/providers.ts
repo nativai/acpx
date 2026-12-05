@@ -302,6 +302,13 @@ export type BoxProviderStatus = {
   baseUrl?: string;
   /** The `openrouter` entry configures a `baseUrl` that is invalid, so the default is used. */
   baseUrlInvalid?: true;
+  /**
+   * The configured `baseUrl` is well-formed but NOT ALLOWLISTED (not the default,
+   * not the gateway, not in this process's `ACPX_OPENROUTER_BASE_ALLOW`), so the
+   * default is used (brick 7fb0db6b). Distinct from `baseUrlInvalid` on purpose:
+   * "you typed it wrong" and "you may not point the box there" need different fixes.
+   */
+  baseUrlNotAllowed?: true;
   /** Whether a credential actually resolves — the boolean, never the value. */
   hasCredential: boolean;
   /** Whole days until `expiresAt`; negative once past. Undefined when unstamped. */
@@ -411,11 +418,12 @@ function describeEntry(
  * goes red on any raw echo.
  */
 function describeBaseUrl(entry: BoxProviderEntry, status: BoxProviderStatus): void {
-  const normalized =
-    entry.baseUrl === undefined ? undefined : normalizeOpenRouterBaseUrl(entry.baseUrl);
-  status.baseUrl = normalized ?? DEFAULT_OPENROUTER_BASE_URL;
-  if (entry.baseUrl !== undefined && normalized === undefined) {
+  const verdict = classifyOpenRouterBaseUrl(entry.baseUrl);
+  status.baseUrl = verdict.baseUrl;
+  if (verdict.rejected === "invalid") {
     status.baseUrlInvalid = true;
+  } else if (verdict.rejected === "not-allowed") {
+    status.baseUrlNotAllowed = true;
   }
 }
 
@@ -429,6 +437,18 @@ function describeBaseUrl(entry: BoxProviderEntry, status: BoxProviderStatus): vo
  * `test/openrouter-base-url.test.ts` scans `src/` and goes red on a second one.
  */
 export const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+
+/** The in-cluster LLM gateway's base (LLM-gateway programme, plan §1) — allowed with no env. */
+export const OPENROUTER_GATEWAY_BASE_URL =
+  "http://llm-gateway.llm-gateway.svc.cluster.local:8080/api/v1";
+
+/**
+ * Comma-separated extra bases THIS PROCESS may use (tests, a stub). Read from the
+ * PROCESS environment only, never from `providers.json`: setting it changes only
+ * the setter's own processes, never another agent's — which is the boundary the
+ * allowlist exists to hold (brick 7fb0db6b).
+ */
+export const OPENROUTER_BASE_ALLOW_ENV = "ACPX_OPENROUTER_BASE_ALLOW";
 
 /** The `providers.json` entry whose `baseUrl` this reads — also the key's entry. */
 const OPENROUTER_ENTRY = "openrouter";
@@ -502,17 +522,80 @@ function carriesUserinfoQueryOrFragment(trimmed: string, parsed: URL): boolean {
 }
 
 /**
+ * The bases a configured `baseUrl` may name, all normalised: the default, the
+ * gateway, and this process's {@link OPENROUTER_BASE_ALLOW_ENV} entries (an
+ * entry that does not normalise is ignored).
+ */
+export function openRouterBaseAllowlist(env: NodeJS.ProcessEnv = process.env): Set<string> {
+  const allowed = new Set([DEFAULT_OPENROUTER_BASE_URL, OPENROUTER_GATEWAY_BASE_URL]);
+  for (const item of (env[OPENROUTER_BASE_ALLOW_ENV] ?? "").split(",")) {
+    const normalized = item.trim() === "" ? undefined : normalizeOpenRouterBaseUrl(item);
+    if (normalized !== undefined) {
+      allowed.add(normalized);
+    }
+  }
+  return allowed;
+}
+
+/** What a configured value resolves to, and why it was refused when it was. */
+export type OpenRouterBaseUrlVerdict = {
+  baseUrl: string;
+  rejected?: "invalid" | "not-allowed";
+};
+
+/**
+ * 🛑 AN EXACT ALLOWLIST, NOT "ANY VALID URL" (brick 7fb0db6b). `providers.json`
+ * is ONE file per box, writable by every agent on it: a value accepted merely
+ * for being a well-formed URL lets one agent redirect EVERY other agent's
+ * OpenRouter traffic — prompts, context, the replies they act on — to an
+ * endpoint of its choosing. So a configured base is used only when, normalised,
+ * it equals an allowlisted base; anything else is the default.
+ * ⚠️ Do not widen this to a host or prefix match: `…/api/v1.evil` and
+ * `…@evil` are exactly what a prefix lets through.
+ */
+export function classifyOpenRouterBaseUrl(
+  raw: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): OpenRouterBaseUrlVerdict {
+  if (raw === undefined) {
+    return { baseUrl: DEFAULT_OPENROUTER_BASE_URL };
+  }
+  const normalized = normalizeOpenRouterBaseUrl(raw);
+  if (normalized === undefined) {
+    return { baseUrl: DEFAULT_OPENROUTER_BASE_URL, rejected: "invalid" };
+  }
+  if (!openRouterBaseAllowlist(env).has(normalized)) {
+    return { baseUrl: DEFAULT_OPENROUTER_BASE_URL, rejected: "not-allowed" };
+  }
+  return { baseUrl: normalized };
+}
+
+const REJECTION_WARNINGS: Record<NonNullable<OpenRouterBaseUrlVerdict["rejected"]>, string> = {
+  invalid:
+    `[acpx] warning: providers.json providers.${OPENROUTER_ENTRY}.baseUrl is not an absolute ` +
+    `http(s) URL without userinfo, query or fragment; using the default ` +
+    `${DEFAULT_OPENROUTER_BASE_URL}\n`,
+  "not-allowed":
+    `[acpx] WARNING: providers.json providers.${OPENROUTER_ENTRY}.baseUrl is NOT ALLOWED and is ` +
+    `IGNORED — only the default, the in-cluster LLM gateway (${OPENROUTER_GATEWAY_BASE_URL}) or a ` +
+    `base listed in this process's ${OPENROUTER_BASE_ALLOW_ENV} may be used; every OpenRouter call ` +
+    `goes to the default ${DEFAULT_OPENROUTER_BASE_URL}\n`,
+};
+
+/**
  * The OpenRouter-compatible API base for this box: `providers.json` →
- * `providers.openrouter.baseUrl`, normalised, else {@link DEFAULT_OPENROUTER_BASE_URL}.
+ * `providers.openrouter.baseUrl`, normalised and ALLOWLISTED
+ * ({@link classifyOpenRouterBaseUrl}), else {@link DEFAULT_OPENROUTER_BASE_URL}.
  *
  * Read from the SAME file, through the same lookup options, as the key
  * (`resolveOpenRouterBoxCredential`, pi's `auth.json` command) — one box, one
  * answer to "where does OpenRouter traffic go", and the same key goes there.
  *
  * ⚠️ NEVER THROWS, like every other read of this file: an absent, unreadable or
- * malformed file is the default base. A value that is present but not an absolute
- * http(s) URL is ALSO the default — with one stderr line naming the SETTING, never
- * its value (a mis-pasted key would otherwise reach a log).
+ * malformed file is the default base. A value that is present but invalid or not
+ * allowlisted is ALSO the default — with one stderr line naming the SETTING, never
+ * its value (a mis-pasted key would otherwise reach a log). The allowlist reads
+ * THIS process's environment, never `options.env`.
  */
 export function resolveOpenRouterBaseUrl(
   options?: BoxProviderLookupOptions & { warn?: (message: string) => void },
@@ -525,21 +608,11 @@ export function resolveOpenRouterBaseUrl(
   } catch {
     raw = undefined;
   }
-  if (raw === undefined) {
-    return DEFAULT_OPENROUTER_BASE_URL;
-  }
-  const normalized = normalizeOpenRouterBaseUrl(raw);
-  if (normalized !== undefined) {
-    return normalized;
-  }
-  if (!warnedBaseUrls.has(raw)) {
+  const verdict = classifyOpenRouterBaseUrl(raw);
+  if (verdict.rejected !== undefined && raw !== undefined && !warnedBaseUrls.has(raw)) {
     warnedBaseUrls.add(raw);
     const warn = options?.warn ?? ((message: string) => process.stderr.write(message));
-    warn(
-      `[acpx] warning: providers.json providers.${OPENROUTER_ENTRY}.baseUrl is not an absolute ` +
-        `http(s) URL without userinfo, query or fragment; using the default ` +
-        `${DEFAULT_OPENROUTER_BASE_URL}\n`,
-    );
+    warn(REJECTION_WARNINGS[verdict.rejected]);
   }
-  return DEFAULT_OPENROUTER_BASE_URL;
+  return verdict.baseUrl;
 }

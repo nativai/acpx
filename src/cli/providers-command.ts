@@ -32,6 +32,16 @@ function expiryPhrase(status: BoxProviderStatus): string {
   return status.expiringSoon ? `⚠ ${phrase} — RENEW` : phrase;
 }
 
+function baseUrlNote(status: BoxProviderStatus): string {
+  if (status.baseUrlInvalid) {
+    return " (configured baseUrl is INVALID — using the default)";
+  }
+  if (status.baseUrlNotAllowed) {
+    return " (configured baseUrl is NOT ALLOWED — using the default; see ACPX_OPENROUTER_BASE_ALLOW)";
+  }
+  return "";
+}
+
 function renderProvidersText(statuses: BoxProviderStatus[]): string {
   if (statuses.length === 0) {
     // Absent/empty is the NORMAL case, and the message says which file was read
@@ -59,11 +69,7 @@ function renderProvidersText(statuses: BoxProviderStatus[]): string {
     }
     // The RESOLVED base (never the raw providers.json value — it may carry a password).
     if (status.baseUrl !== undefined) {
-      parts.push(
-        status.baseUrlInvalid
-          ? `base ${status.baseUrl} (configured baseUrl is INVALID — using the default)`
-          : `base ${status.baseUrl}`,
-      );
+      parts.push(`base ${status.baseUrl}${baseUrlNote(status)}`);
     }
     return parts.join("  ·  ");
   });
