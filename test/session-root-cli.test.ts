@@ -247,10 +247,19 @@ test("B6: enforcement off (no env, not a control pod) keeps upstream behaviour â
 
 test("B7: a control pod with ACPX_SESSION_ROOT empty is off, and says so once", async () => {
   await withFixture(async (fx) => {
+    // A control-role host launches built-in adapters only (brick 571e1329), so the mock agent rides the
+    // claude built-in's seam here instead of a raw `--agent`.
+    const [, mockCommand, approve] = agentArgs(fx);
     const created = await runCli(
       fx,
-      [...agentArgs(fx), "--cwd", fx.worktree, "--format", "json", "sessions", "new"],
-      { env: { NV_DEV_SERVER_ROLE: "control", ACPX_SESSION_ROOT: "" } },
+      [approve ?? "", "--cwd", fx.worktree, "--format", "json", "claude", "sessions", "new"],
+      {
+        env: {
+          NV_DEV_SERVER_ROLE: "control",
+          ACPX_SESSION_ROOT: "",
+          ACPX_CLAUDE_ACP_COMMAND: mockCommand,
+        },
+      },
     );
     assert.equal(created.code, 0, created.stderr);
     assert.equal(parseResult(created.stdout).cwd, fx.worktree);

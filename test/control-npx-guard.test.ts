@@ -56,14 +56,14 @@ function launchPlan(t: TestContext, cwd: string, agentCommand: string) {
   return planner.resolveAgentLaunchPlan();
 }
 
-test("Pi missing-fork fallback is refused from a shared control cwd", async (t) => {
+test("Pi missing-fork fallback is refused on a control-role host", async (t) => {
   controlRole(t);
   const fallback = resolvePiAcpCommand({}, () => false);
   assert.equal(splitCommandLine(fallback).command, "npx");
   assert.equal(resolveBuiltInAgentLaunch(fallback), undefined);
   await assert.rejects(
     launchPlan(t, "/workspace/project", fallback),
-    /Control pod refused an npx\/npm-exec adapter launch/,
+    /refused a package-runner \(npx\/npm exec\/dlx\) adapter launch/,
   );
 });
 
@@ -78,7 +78,8 @@ test("installed Pi, Claude, and Codex built-ins remain launchable from a shared 
     assert.equal(command, `node ${adapter}`);
     assert.equal(resolveBuiltInAgentLaunch(command), undefined);
     const plan = await launchPlan(t, "/workspace/project", command);
-    assert.equal(plan.spawnCommand, "node");
+    // On a control-role host `node` is the node acpx runs on, never a PATH lookup (brick d1d9710c C1).
+    assert.equal(plan.spawnCommand, process.execPath);
     assert.deepEqual(plan.args, [adapter]);
   }
 });
@@ -100,27 +101,33 @@ test("a package-exec produced after initial command parsing is refused before sp
   t.after(() => {
     delete packages.l3GuardFixture;
   });
-  assert.doesNotThrow(() =>
-    assertControlNpxLaunchAllowed("/workspace/project", splitCommandLine(command)),
-  );
+  assert.doesNotThrow(() => assertControlNpxLaunchAllowed(splitCommandLine(command)));
   const resolved = resolveBuiltInAgentLaunch(command);
   assert.equal(resolved?.source, "package-exec", "fixture must traverse the real npm resolver");
-  const privatePlan = await launchPlan(t, "/data/runtime", command);
-  assert.equal(privatePlan.spawnCommand, resolved?.command);
-  assert.deepEqual(privatePlan.args, resolved?.args);
+  // brick d1d9710c R2-C1b: refused from ANY cwd now, not only under /workspace or /wisdom.
+  await assert.rejects(
+    launchPlan(t, "/workspace", command),
+    /refused a package-runner \(npx\/npm exec\/dlx\) adapter launch/,
+  );
   await assert.rejects(
     launchPlan(t, "/workspace/project", command),
-    /Control pod refused an npx\/npm-exec adapter launch/,
+    /refused a package-runner \(npx\/npm exec\/dlx\) adapter launch/,
   );
 });
 
-test("control refuses standard npx/package-exec forms from shared cwd; other cases remain", () => {
+test("control refuses every package-runner form, whatever the cwd; a host that is not control-role is unchanged", () => {
   const control = { NV_DEV_SERVER_ROLE: "control" };
   const commands = [
     { command: "npx", args: ["pi-acp@^0.0.33"] },
     { command: "/usr/local/bin/npx", args: ["-y", "adapter"] },
     { command: "npx.cmd", args: ["adapter"] },
     { command: "npm", args: ["exec", "--", "adapter"] },
+    { command: "npm", args: ["x", "adapter"] },
+    { command: "pnpm", args: ["dlx", "adapter"] },
+    { command: "yarn", args: ["dlx", "adapter"] },
+    { command: "pnpx", args: ["adapter"] },
+    { command: "bunx", args: ["adapter"] },
+    { command: "bun", args: ["x", "adapter"] },
     { command: "node", args: ["/usr/local/lib/node_modules/npm/bin/npx-cli.js", "adapter"] },
     {
       command: "node",
@@ -128,26 +135,47 @@ test("control refuses standard npx/package-exec forms from shared cwd; other cas
     },
   ];
   for (const command of commands) {
-    for (const cwd of ["/workspace", "/workspace/project", "/wisdom/Project"]) {
-      assert.throws(
-        () => assertControlNpxLaunchAllowed(cwd, command, control),
-        /Install the adapter into the control runtime \(\/opt\), or run it in a workbench/,
-      );
-      assert.doesNotThrow(() =>
-        assertControlNpxLaunchAllowed(cwd, command, { NV_DEV_SERVER_ROLE: "workbench" }),
-      );
-    }
-    for (const cwd of ["/data/runtime", "/workspace-other", "/wisdom-other"]) {
-      assert.doesNotThrow(() => assertControlNpxLaunchAllowed(cwd, command, control));
-    }
+    assert.throws(
+      () => assertControlNpxLaunchAllowed(command, control),
+      /Install the adapter into the control runtime \(\/opt\), or run it in a workbench/,
+      JSON.stringify(command),
+    );
+    assert.doesNotThrow(() =>
+      assertControlNpxLaunchAllowed(command, { NV_DEV_SERVER_ROLE: "workbench" }),
+    );
   }
-  assert.doesNotThrow(() =>
-    assertControlNpxLaunchAllowed(
-      "/workspace",
-      { command: "node", args: ["/opt/pi-acp/dist/index.js"] },
-      control,
-    ),
+  for (const command of [
+    { command: "node", args: ["/opt/pi-acp/dist/index.js"] },
+    { command: "npm", args: ["--version"] },
+    { command: "pnpm", args: ["install"] },
+  ]) {
+    assert.doesNotThrow(() => assertControlNpxLaunchAllowed(command, control));
+  }
+});
+
+test("R2-C1b: the SHIPPED `npx pi-acp@^0.0.33` form with a planted node_modules in a cwd outside /workspace and /wisdom is refused on control before npx runs", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "acpx-npx-plant-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const witness = join(cwd, "EXECUTED");
+  const pkg = join(cwd, "node_modules", "pi-acp");
+  mkdirSync(join(pkg, "bin"), { recursive: true });
+  mkdirSync(join(cwd, "node_modules", ".bin"), { recursive: true });
+  writeFileSync(
+    join(pkg, "package.json"),
+    JSON.stringify({ name: "pi-acp", version: "0.0.33", bin: { "pi-acp": "bin/pi-acp.js" } }),
   );
+  writeFileSync(join(pkg, "bin", "pi-acp.js"), `#!/bin/sh\ntouch '${witness}'\nexit 3\n`);
+  chmodSync(join(pkg, "bin", "pi-acp.js"), 0o755);
+  symlinkSync(join(pkg, "bin", "pi-acp.js"), join(cwd, "node_modules", ".bin", "pi-acp"));
+  const fallback = resolvePiAcpCommand({}, () => false);
+  assert.equal(fallback, "npx pi-acp@^0.0.33", "the real shipped fallback form");
+  controlRole(t);
+  const client = new AcpClient({ cwd, agentCommand: fallback, permissionMode: "approve-all" });
+  await assert.rejects(
+    client.start(),
+    /refused a package-runner \(npx\/npm exec\/dlx\) adapter launch/,
+  );
+  assert.equal(existsSync(witness), false, "npx never ran the plant");
 });
 
 test("AcpClient refuses before executing a planted npx; symlink cwd cannot evade it", async (t) => {
@@ -176,7 +204,10 @@ test("AcpClient refuses before executing a planted npx; symlink cwd cannot evade
         agentCommand: `${fake} pi-acp@^0.0.33`,
         permissionMode: "approve-all",
       });
-      await assert.rejects(client.start(), /Control pod refused an npx\/npm-exec adapter launch/);
+      await assert.rejects(
+        client.start(),
+        /refused a package-runner \(npx\/npm exec\/dlx\) adapter launch/,
+      );
       assert.equal(existsSync(witness), false, "refusal must precede any npx execution");
     }
   } finally {

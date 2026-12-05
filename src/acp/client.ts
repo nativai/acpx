@@ -143,6 +143,11 @@ import {
   waitForSpawn,
 } from "./client-process.js";
 import { isCodexAcpCommand } from "./codex-compat.js";
+import {
+  assertControlAgentCommandAllowed,
+  assertControlSessionCwdAllowed,
+  controlFixedSpawnCommand,
+} from "./control-agent-command-guard.js";
 import { assertControlNpxLaunchAllowed } from "./control-npx-guard.js";
 import { extractAcpError, formatAcpErrorMessage } from "./error-shapes.js";
 import { rewritePiSessionHeaderCwd, stageFile, withStageLock } from "./fork-source-staging.js";
@@ -1584,9 +1589,16 @@ export class AcpClient {
 
   private async resolveAgentLaunchPlan(): Promise<AgentLaunchPlan> {
     const configuredCommand = splitCommandLine(this.options.agentCommand);
-    assertControlNpxLaunchAllowed(this.options.cwd, configuredCommand);
+    assertControlNpxLaunchAllowed(configuredCommand);
+    // Before ANYTHING below can run the command (gemini's `--version` probe, provisioning, the spawn):
+    // a control-role host launches built-in adapters only (brick 571e1329).
+    assertControlAgentCommandAllowed(this.options.agentCommand, this.options.sessionContext);
+    assertControlSessionCwdAllowed(this.options.cwd, this.options.sessionContext);
     const resolvedBuiltInLaunch = resolveBuiltInAgentLaunch(this.options.agentCommand);
-    const spawnCommand = resolvedBuiltInLaunch?.command ?? configuredCommand.command;
+    // On a control-role host, never resolved through the adapter env's OS-prepended PATH (C1).
+    const spawnCommand = controlFixedSpawnCommand(
+      resolvedBuiltInLaunch?.command ?? configuredCommand.command,
+    );
     let args = resolvedBuiltInLaunch?.args ?? configuredCommand.args;
     args = await resolveGeminiCommandArgs(spawnCommand, args);
     if (isQoderAcpCommand(spawnCommand, args)) {
@@ -1594,7 +1606,7 @@ export class AcpClient {
     }
     // A resolver may turn a non-package command into npm exec. Check the final
     // launch too, before provisioning or spawning any adapter.
-    assertControlNpxLaunchAllowed(this.options.cwd, { command: spawnCommand, args });
+    assertControlNpxLaunchAllowed({ command: spawnCommand, args });
     const spawnOptions = buildAgentSpawnOptions(
       this.options.cwd,
       this.options.authCredentials,
@@ -2493,6 +2505,7 @@ export class AcpClient {
           outcome.root,
           // codex keeps its creation-time developer instructions: only commands and PATH switch (N4)
           resolvePrimerChannel(this.options.agentCommand) !== "developer-instructions",
+          outcome.fallback.refused === true,
         ),
       );
     }

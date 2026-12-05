@@ -12,6 +12,10 @@ import { defaultSessionEventLog, sessionEventActivePath } from "./event-log.js";
 import { setLoggedMessageCount } from "./messages-log-bookkeeping.js";
 import { messagesLogPath } from "./messages-log.js";
 import { listSessionRecordBodies, parseSessionRecord, writeSessionRecord } from "./persistence.js";
+import { type PrincipalCreator, withRecordedPrincipal } from "./persistence/principal.js";
+import { SEAT_FIELD_PARTITION } from "./persistence/seat-fields.js";
+import { mintSeatRowBestEffort } from "./persistence/seat-store.js";
+import { sessionBaseDir } from "./persistence/session-base-dir.js";
 import { namesAgentSession } from "./sleeping.js";
 
 const SUPPORTED_FORMAT_VERSION = 1;
@@ -59,6 +63,11 @@ export type ImportSessionOptions = {
   recordId?: string;
   /** Written into the new record's metadata in the import's own write (`created_by_call`, C6.2). */
   metadata?: Record<string, string>;
+  /**
+   * The IMPORTER, as a principal creator: the session running `sessions import`, or undefined from a bare
+   * shell. The imported session's principal is recorded from it, never from the archive (brick d1d9710c).
+   */
+  principalCreator?: PrincipalCreator;
 };
 
 class SessionImportError extends AcpxOperationalError {
@@ -354,7 +363,67 @@ function buildImportedRecord(
   // A-65: an import is a NEW session. The top-level keys this release does not know belong to the exported
   // session and are not carried into it, as a fork's are not (the sub-HoD's call on the contract's silence).
   delete imported[UNKNOWN_TOP_LEVEL_FIELDS];
-  return imported;
+  withoutArchivedSeatAndLineage(imported);
+  return { ...imported, ...freshImportSeat() };
+}
+
+/**
+ * The record fields an archive must NEVER place: every seat field and every graph edge to another
+ * session. The seat fields come from `SEAT_FIELD_PARTITION`, so a newly classified seat field is
+ * dropped here with no second list to update.
+ *
+ * WHY (brick d1d9710c, check c7cba87f): a pod exported its own session, edited the archive's
+ * `session.state.seat_id` to a victim's seat with `holder_active: true`, and imported it. The spread
+ * above landed the new record IN the victim's seat as its active holder: a seat takeover. An import is
+ * a NEW session, so it mints its own seat exactly as a fresh create does (`freshImportSeat`).
+ * Test: `test/import-seat-fields.test.ts`.
+ */
+const ARCHIVE_LINEAGE_FIELDS = [
+  "kind",
+  "parentSessionId",
+  "parentSessionUrl",
+  "parentSetAt",
+  "spawnedBySessionId",
+  "forkedFromSessionId",
+  "forkedAtMessageIndex",
+  "forkedAtMessageIndexRequested",
+  "subagents",
+] as const satisfies readonly (keyof SessionRecord)[];
+
+/**
+ * Provenance and ownership metadata an archive must NEVER place either. With these, a crafted archive
+ * claimed a victim's person as its principal (`principal_*`), or "a person created/started this"
+ * (`started_by_*`, `created_by_*`). The importer's principal is recorded instead (`importSession`).
+ */
+const ARCHIVE_PROVENANCE_METADATA_PREFIXES = ["principal_", "started_by_", "created_by_"] as const;
+
+function withoutArchivedSeatAndLineage(record: SessionRecord): void {
+  for (const field of [...Object.keys(SEAT_FIELD_PARTITION), ...ARCHIVE_LINEAGE_FIELDS]) {
+    delete record[field as keyof SessionRecord];
+  }
+  if (record.metadata) {
+    record.metadata = Object.fromEntries(
+      Object.entries(record.metadata).filter(
+        ([key]) => !ARCHIVE_PROVENANCE_METADATA_PREFIXES.some((prefix) => key.startsWith(prefix)),
+      ),
+    );
+  }
+}
+
+/** The imported session's principal is the IMPORTER's, as a copy's is its maker's (C8.3). */
+function withImporterPrincipal(
+  record: SessionRecord,
+  importer: PrincipalCreator | undefined,
+): void {
+  const metadata = withRecordedPrincipal(record.metadata, importer);
+  if (metadata !== undefined) {
+    record.metadata = metadata;
+  }
+}
+
+/** A fresh create's seat (`seatFieldsForCreate` with no `--seat`): a new seat, holder 1, active. */
+function freshImportSeat(): Pick<SessionRecord, "seatId" | "holderOrdinal" | "holderActive"> {
+  return { seatId: randomUUID(), holderOrdinal: 1, holderActive: true };
 }
 
 async function restoreImportedMessagesLog(
@@ -409,12 +478,26 @@ export async function importSession(
     cwd,
   });
   withCallerMetadata(newRecord, options.metadata);
+  withImporterPrincipal(newRecord, options.principalCreator);
 
   await assertProviderSessionAvailable(newRecord);
   if (parsed.messages_log) {
     await restoreImportedMessagesLog(sessionsDir, newRecord, parsed.messages_log);
   }
   await writeSessionRecord(newRecord);
+  // The new seat's row, as a fresh create mints it: best-effort and loud, never failing the import.
+  if (newRecord.seatId !== undefined) {
+    const minted = await mintSeatRowBestEffort(sessionBaseDir(), {
+      seatId: newRecord.seatId,
+      holderId: newRecord.acpxRecordId,
+      name: undefined,
+      createdAt: new Date().toISOString(),
+      brickId: undefined,
+    });
+    if (!minted.minted) {
+      process.stderr.write(`${minted.diagnostic}\n`);
+    }
+  }
 
   if (parsed.history.length > 0) {
     const history = parsed.history as AcpJsonRpcMessage[];

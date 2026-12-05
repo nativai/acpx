@@ -190,6 +190,52 @@ export class AgentSpawnError extends AcpxOperationalError {
 }
 
 /**
+ * brick 571e1329 / d1d9710c — on a control-role host, an adapter launch whose command is not a built-in
+ * agent's command is REFUSED before anything runs (`assertControlAgentCommandAllowed`). The message
+ * never echoes the command: on this path it is a value someone else may have planted.
+ */
+export class AgentCommandRefusedError extends AcpxOperationalError {
+  readonly sessionId?: string;
+
+  constructor(params: { sessionId?: string }) {
+    const subject = params.sessionId ? `Session ${params.sessionId} cannot start` : "Refused";
+    super(
+      `${subject}: its agent command is not a built-in agent's command, and a control-role host ` +
+        `launches built-in adapters only. Session records and ~/.acpx/config.json are agent-pod ` +
+        `writable, so a stored command cannot prove who wrote it. Start a new session with a built-in ` +
+        `agent. For a dev adapter, set ACPX_<AGENT>_ACP_COMMAND or run in a workbench.` +
+        (params.sessionId
+          ? ` If its record was repaired and it still refuses, run: acpx sessions recover ${params.sessionId}`
+          : ""),
+      { outputCode: "RUNTIME", detailCode: "AGENT_COMMAND_REFUSED", origin: "runtime" },
+    );
+    this.sessionId = params.sessionId;
+  }
+}
+
+/**
+ * brick d1d9710c (VERIFICATION.md R2-C1b belt) — on a control-role host whose session root is enforced, an
+ * adapter launch whose cwd (realpath) is outside that root is REFUSED. A record's `cwd` is agent-writable,
+ * and the adapter reads its cwd: claude loads the project's `.claude/` settings and `CLAUDE.md` from it.
+ */
+export class SessionCwdRefusedError extends AcpxOperationalError {
+  readonly sessionId?: string;
+
+  constructor(params: { sessionId?: string; root: string }) {
+    const id = params.sessionId;
+    super(
+      `${id ? `Session ${id} cannot start` : "Refused"}: its working directory is outside the session ` +
+        `root ${params.root}, and a control-role host starts adapters only inside it.` +
+        (id
+          ? ` Continue it as a copy, which starts in ${params.root}: acpx sessions copy --from ${id}`
+          : ""),
+      { outputCode: "RUNTIME", detailCode: "SESSION_CWD_REFUSED", origin: "runtime" },
+    );
+    this.sessionId = id;
+  }
+}
+
+/**
  * brick 45917618 §5.6 — a session's working directory is gone (a reaped worktree, a deleted temp
  * folder). The turn is REFUSED: the folder is never re-created and the session never continues
  * somewhere else. `detailCode` `SESSION_CWD_MISSING` is the contract atrium keys on.

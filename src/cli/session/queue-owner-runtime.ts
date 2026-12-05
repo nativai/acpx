@@ -2024,6 +2024,12 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
                 recycleOwnerAfterTask = true;
                 recycleReason = "session-cwd-missing";
               },
+              onAgentCommandRefused: () => {
+                // brick d1d9710c (C6): EXIT after the refused turn. A warm owner kept its stale record
+                // and wrote the refused `agent_command` back over a repaired one on the next prompt.
+                recycleOwnerAfterTask = true;
+                recycleReason = "agent-command-refused";
+              },
               onLockBlocked: () => {
                 recycleOwnerAfterTask = true;
                 recycleReason = "lock-blocked";

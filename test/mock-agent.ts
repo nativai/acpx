@@ -129,6 +129,11 @@ type MockAgentOptions = {
    */
   logModeOps?: boolean;
   /**
+   * brick d1d9710c — also log the `mcpServers` acpx sent in `session/new`. Opt-in so every existing
+   * `session/new` operation-log row stays byte-identical.
+   */
+  logMcpServers?: boolean;
+  /**
    * brick e0fc06d8 — `--push-config-on-set-model`: after a successful `session/set_model`, push
    * `config_option_update` with the full rebuilt list, as claude-agent-acp 356a1ed and pi-acp do.
    * Opt-in so every existing operation-log row stays byte-identical.
@@ -591,6 +596,7 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
   let operationLogFile: string | undefined;
   let logConfigOptionOps = false;
   let logModeOps = false;
+  let logMcpServers = false;
   let parkConcurrentPrompts = false;
   let withdrawParkedOnCancel = false;
   let pushConfigOnSetModel = false;
@@ -807,6 +813,11 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
       continue;
     }
 
+    if (token === "--log-mcp-servers") {
+      logMcpServers = true;
+      continue;
+    }
+
     if (token === "--claude-agent-acp") {
       claudeAgentAcp = true;
       continue;
@@ -934,6 +945,7 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
     operationLogFile,
     logConfigOptionOps,
     logModeOps,
+    logMcpServers,
     pushConfigOnSetModel,
     parkConcurrentPrompts,
     withdrawParkedOnCancel,
@@ -1311,6 +1323,7 @@ class MockAgent implements Agent {
       // brick 45917618: the cwd the session was ASKED for, and the one the adapter process stands in.
       cwd: params.cwd,
       processCwd: process.cwd(),
+      ...(this.options.logMcpServers ? { mcpServers: params.mcpServers } : {}),
     });
 
     const response: NewSessionResponse = { sessionId };
