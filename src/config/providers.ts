@@ -497,7 +497,8 @@ export function resolveOpenRouterBaseUrl(
     const warn = options?.warn ?? ((message: string) => process.stderr.write(message));
     warn(
       `[acpx] warning: providers.json providers.${OPENROUTER_ENTRY}.baseUrl is not an absolute ` +
-        `http(s) URL; using the default ${DEFAULT_OPENROUTER_BASE_URL}\n`,
+        `http(s) URL without userinfo, query or fragment; using the default ` +
+        `${DEFAULT_OPENROUTER_BASE_URL}\n`,
     );
   }
   return DEFAULT_OPENROUTER_BASE_URL;
