@@ -113,10 +113,11 @@ test("the command follows a re-minted key with no respawn of acpx — it reads t
 });
 
 test("apiKeyEnv beats the literal inside the command, as in resolveBoxProviderKey", () => {
-  const fx = fixture(openRouter({ apiKey: SENTINEL, apiKeyEnv: "HP_1DC_INDIRECT" }));
+  // The only allowed apiKeyEnv name (O2); an arbitrary one is ignored inside the command too.
+  const fx = fixture(openRouter({ apiKey: SENTINEL, apiKeyEnv: "OPENROUTER_API_KEY" }));
   try {
     const { key } = readAuth(spawnPi(fx, "pi-auth-indirect").dir).openrouter;
-    assert.equal(runAsPi(key, { HP_1DC_INDIRECT: "indirect-value" }), "indirect-value");
+    assert.equal(runAsPi(key, { OPENROUTER_API_KEY: "indirect-value" }), "indirect-value");
     assert.equal(runAsPi(key, {}), SENTINEL, "control: without the variable the literal wins");
   } finally {
     rmSync(fx.root, { recursive: true, force: true });

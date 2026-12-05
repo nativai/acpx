@@ -1,6 +1,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { boxProvidersPath, loadBoxProviders, resolveBoxProviderKey } from "../config/providers.js";
+import {
+  ALLOWED_API_KEY_ENV_NAMES,
+  boxProvidersPath,
+  loadBoxProviders,
+  resolveBoxProviderKey,
+} from "../config/providers.js";
 
 // pi's box OpenRouter credential — through its `auth.json`, never the environment
 // (brick 1dc24c1c, Daniel 2026-10-24).
@@ -31,14 +36,22 @@ const OPENROUTER_PROVIDER = "openrouter";
 
 /**
  * Prints the box key on stdout. Mirrors `resolveBoxProviderKey`'s precedence
- * (`apiKeyEnv` beats a literal `apiKey`), evaluated against pi's own environment.
+ * (`apiKeyEnv` beats a literal `apiKey`) AND ITS NAME ALLOWLIST (O2), evaluated
+ * against pi's own environment.
+ *
+ * 🛑 THE ALLOWLIST MUST BE HERE TOO, NOT ONLY IN `resolveBoxProviderKey`. pi runs this
+ * command itself, at every pi start, reading `providers.json` as it is THEN — an
+ * agent that rewrote `apiKeyEnv` after acpx wrote `auth.json` would otherwise have pi
+ * send any secret in pi's environment as its Bearer token. The list is embedded from
+ * {@link ALLOWED_API_KEY_ENV_NAMES}, the single source.
+ *
  * Plain CommonJS for `node -e`; contains no single quote so the shell quoting below
  * stays trivially correct.
  */
 const READ_KEY_SCRIPT =
   `const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));` +
   `const e=(f.providers||{})[${JSON.stringify(OPENROUTER_PROVIDER)}]||{};` +
-  `const v=e.apiKeyEnv&&process.env[e.apiKeyEnv];` +
+  `const v=${JSON.stringify(ALLOWED_API_KEY_ENV_NAMES)}.includes(e.apiKeyEnv)&&process.env[e.apiKeyEnv];` +
   `process.stdout.write(String(v&&v.trim()?v:e.apiKey||"").trim())`;
 
 /** POSIX single-quote: the only shell quoting that needs no further escaping. */

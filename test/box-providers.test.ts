@@ -135,18 +135,20 @@ test("apiKeyEnv BEATS a literal apiKey — the profile schema's precedence, reus
   try {
     writeProviders(
       fixture,
-      openRouterFixture({ apiKey: SYNTHETIC_KEY, apiKeyEnv: "HP_B1_INDIRECT_KEY" }),
+      // The only allowed apiKeyEnv name (O2): an arbitrary one is ignored — see
+      // test/openrouter-apikeyenv-allowlist.test.ts.
+      openRouterFixture({ apiKey: SYNTHETIC_KEY, apiKeyEnv: "OPENROUTER_API_KEY" }),
     );
     const [entry] = loadBoxProviders({ homeDir: fixture.homeDir }).providers;
     assert.ok(entry);
     assert.equal(
-      resolveBoxProviderKey(entry, { HP_B1_INDIRECT_KEY: `${SYNTHETIC_KEY}-INDIRECT` }),
+      resolveBoxProviderKey(entry, { OPENROUTER_API_KEY: `${SYNTHETIC_KEY}-INDIRECT` }),
       `${SYNTHETIC_KEY}-INDIRECT`,
     );
     // Indirection that does not resolve falls back to the literal rather than
     // yielding nothing — an unset variable must not silently disable the box.
     assert.equal(resolveBoxProviderKey(entry, {}), SYNTHETIC_KEY);
-    assert.equal(resolveBoxProviderKey(entry, { HP_B1_INDIRECT_KEY: "   " }), SYNTHETIC_KEY);
+    assert.equal(resolveBoxProviderKey(entry, { OPENROUTER_API_KEY: "   " }), SYNTHETIC_KEY);
   } finally {
     removeTempHomeSync(fixture.homeDir);
   }

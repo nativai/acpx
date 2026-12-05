@@ -112,8 +112,8 @@ const ALLOWED_NAME_READS: ReadonlyMap<string, { count: number; why: string }> = 
   [
     "config/providers.ts",
     {
-      count: 3,
-      why: "a provider entry's `name` (status projection, the openrouter baseUrl lookup, the resolved-base status row; M1)",
+      count: 4,
+      why: "a provider entry's `name` (status projection, the openrouter baseUrl lookup, the resolved-base status row; M1; the ignored-apiKeyEnv warning, O2)",
     },
   ],
   ["mcp-servers.ts", { count: 1, why: "an MCP server entry's `name`" }],

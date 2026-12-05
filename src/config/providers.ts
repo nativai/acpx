@@ -233,8 +233,38 @@ function parseProviderMap(rawProviders: unknown): BoxProviderEntry[] {
 }
 
 /**
+ * The ONLY variable names `apiKeyEnv` may point at (security finding O2, brick
+ * 7fb0db6b). FIXED AND BUILT IN — no env var, no file, nothing a caller can extend.
+ *
+ * 🛑 WHY: `providers.json` is one box-wide, agent-writable file, and `apiKeyEnv`
+ * chooses WHICH environment variable is sent as the `Authorization: Bearer` token.
+ * Unrestricted, an agent could name any secret the reading process holds
+ * (`GITHUB_TOKEN`, a service token, another credential) and every session on the
+ * box would send it upstream. A caller-extensible list would reopen exactly that
+ * across sessions — an owner inherits the env of whichever CLI cold-starts it
+ * (F-A1) — so there is none.
+ *
+ * Measured 2026-12-05 on all five boxes (devbox, devbox-staging, tubeyakker,
+ * labidio, konsiq): NO `providers.json` sets `apiKeyEnv`; every one uses a literal
+ * `apiKey`. This list keeps the provider's conventional name working and nothing
+ * else. The same list is embedded in pi's key command (`pi-auth-file.ts`).
+ */
+export const ALLOWED_API_KEY_ENV_NAMES: readonly string[] = ["OPENROUTER_API_KEY"];
+
+/** `apiKeyEnv` names already warned about in this process — one line each. */
+const warnedApiKeyEnv = new Set<string>();
+
+/** Test seam: forget which ignored `apiKeyEnv` names were already announced. */
+export function resetApiKeyEnvWarnings(): void {
+  warnedApiKeyEnv.clear();
+}
+
+/**
  * The credential for one entry. `apiKeyEnv` beats a literal `apiKey`, mirroring
- * the profile schema's existing precedence.
+ * the profile schema's existing precedence — ONLY when its name is in
+ * {@link ALLOWED_API_KEY_ENV_NAMES}. Any other name is IGNORED: the entry resolves
+ * exactly as if `apiKeyEnv` were absent, with one stderr line per process that
+ * names neither the variable nor any value.
  *
  * ⚠️ Returns a SECRET. Callers may hand it to the one child that needs it (the
  * OpenRouter shim) and nowhere else — never an AGENT environment, a log line, an
@@ -243,7 +273,12 @@ function parseProviderMap(rawProviders: unknown): BoxProviderEntry[] {
 export function resolveBoxProviderKey(
   entry: BoxProviderEntry,
   env: NodeJS.ProcessEnv = process.env,
+  warn: (message: string) => void = (message) => process.stderr.write(message),
 ): string | undefined {
+  if (entry.apiKeyEnv && !ALLOWED_API_KEY_ENV_NAMES.includes(entry.apiKeyEnv)) {
+    warnIgnoredApiKeyEnv(entry, warn);
+    return entry.apiKey;
+  }
   if (entry.apiKeyEnv) {
     const indirect = env[entry.apiKeyEnv];
     if (typeof indirect === "string" && indirect.trim().length > 0) {
@@ -251,6 +286,22 @@ export function resolveBoxProviderKey(
     }
   }
   return entry.apiKey;
+}
+
+function warnIgnoredApiKeyEnv(entry: BoxProviderEntry, warn: (message: string) => void): void {
+  const provider = entry.name;
+  const key = `${provider} ${entry.apiKeyEnv}`;
+  if (warnedApiKeyEnv.has(key)) {
+    return;
+  }
+  warnedApiKeyEnv.add(key);
+  // ⚠️ The configured NAME is not in this line, nor any value: a name can itself
+  // say which secret was targeted, and the value is the secret.
+  warn(
+    `[acpx] WARNING: providers.json providers.${provider}.apiKeyEnv names a variable that is ` +
+      `NOT ALLOWED and is IGNORED (allowed: ${ALLOWED_API_KEY_ENV_NAMES.join(", ")}); the ` +
+      `credential resolves as if apiKeyEnv were absent\n`,
+  );
 }
 
 /**
