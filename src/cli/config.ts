@@ -1,11 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import {
-  DEFAULT_AGENT_NAME,
-  listKnownAgentSelectorNames,
-  normalizeAgentName,
-} from "../agent-registry.js";
+import { DEFAULT_AGENT_NAME, normalizeAgentName } from "../agent-registry.js";
 import { isControlPod } from "../config/control-pod.js";
 import { loadSubscriptionRegistry, type SubscriptionRegistry } from "../config/subscriptions.js";
 import { parseMcpServers } from "../mcp-servers.js";
@@ -151,77 +147,113 @@ async function readProjectConfigFile(projectPath: string): Promise<ConfigFileLoa
   return { exists: true, ignored: true };
 }
 
-const warnedIgnoredGlobalAgentKeys = new Set<string>();
+const warnedGlobalConfigKeys = new Set<string>();
 
 /**
- * On a control-role host, the global config with every key that could set an agent COMMAND removed:
- *  - `agents`, all of it. Built-in rebinds (`claude` → `<cmd>`) AND new names.
- *  - `defaultAgent`, unless it names a built-in agent or alias. An unknown name resolves to ITSELF as
- *    the command (`resolveAgentCommand`'s last fallback).
+ * On a control-role host, the ONLY global-config keys acpx reads, each with the validator it must pass.
+ * Each one cannot run code, cannot send a credential, cannot pick a harness and cannot weaken a gate:
+ *  - `format`: the default output format of a command run without `--format`.
+ *  - `ttl`: how long an idle queue owner stays up.
+ *  - `timeout`: the default turn timeout.
+ *  - `queueMaxDepth`: how many prompts a session's queue holds.
+ *  - `nonInteractivePermissions`: `deny` or `fail`. Both refuse an unanswered permission request.
+ *  - `authPolicy`: `skip` (the default) or `fail` (stricter).
+ *  - `disableExec`: `false` is the default; `true` is stricter.
+ * The first four can still be set to hostile VALID values (a 1 ms `timeout`). That costs availability,
+ * nothing more. None of them is used on devbox: its live file held only `{"agents": {}}` on 2026-12-05.
  *
- * WHY (brick d1d9710c, MEASUREMENT.md): `~/.acpx/config.json` is NOT control-only. The control pod's
- * `~/.acpx` is the same NFS PVC subPath that every agent pod mounts read-write, and an agent pod is a
- * control-role host too (`/etc/nativai/image-role` = `control`). A planted `agents.claude` became the
- * stored `agent_command` of EVERY later `claude sessions new`, other people's included. In pod mode
- * that command then ran at first wake in the VICTIM's own agent pod.
+ * ⚠️ NEVER ADD: `agents`, `defaultAgent` (an unknown name resolves to ITSELF as the command), `mcpServers`
+ * (commands and endpoints the adapter starts), `auth` (each entry is written into the ADAPTER'S
+ * ENVIRONMENT under its own key: `NODE_OPTIONS`, a `*_BASE_URL`), `defaultPermissions` (a gate) or
+ * `codexSubscriptionCap` (raising it spends quota past the box's cap).
  *
- * ⚠️ DO NOT NARROW THIS TO "built-in names only". A new name is the same raw command, planted by the
- * same writer, run for whoever is induced to type that name. Such a record would also be refused at
- * wake (`assertControlAgentCommandAllowed`), so honouring it here only makes sessions that cannot
- * start. Test: `test/control-global-agents-guard.test.ts`.
- *
- * Ignored values are never parsed: a malformed planted entry must not make every acpx command throw.
- * The one stderr line names the ignored KEYS and never a value.
+ * WHY (brick d1d9710c, MEASUREMENT.md + VERIFICATION.md): `~/.acpx/config.json` is NOT control-only.
+ *  - The control pod's `~/.acpx` is the same NFS PVC subPath that every agent pod mounts read-write.
+ *  - An agent pod is a control-role host too (`/etc/nativai/image-role` = `control`).
+ *  - A planted `agents.claude` became the stored `agent_command` of EVERY later `claude sessions new`,
+ *    other people's included.
+ *  - A deny-list kept missing keys, and a malformed value in any parsed key made every acpx command
+ *    throw. Hence an allow-list: everything else is ignored WITHOUT PARSING, and an allowed key whose
+ *    value is malformed falls back to its default with a warning.
+ * Test: `test/control-global-agents-guard.test.ts`.
  */
-function withoutControlIgnoredAgentKeys(
+const CONTROL_GLOBAL_CONFIG_ALLOWED: Partial<
+  Record<keyof ConfigFileShape, (value: unknown, sourcePath: string) => unknown>
+> = {
+  format: parseOutputFormat,
+  ttl: parseTtlMs,
+  timeout: parseTimeoutMs,
+  queueMaxDepth: parseQueueMaxDepth,
+  nonInteractivePermissions: parseNonInteractivePermissionPolicy,
+  authPolicy: parseAuthPolicy,
+  disableExec: parseDisableExec,
+};
+
+function controlAllowedGlobalConfig(
   config: ConfigFileShape | undefined,
   sourcePath: string,
 ): ConfigFileShape | undefined {
   if (!config || !isControlPod()) {
     return config;
   }
-  const keepDefaultAgent = isBuiltInDefaultAgent(config.defaultAgent);
-  const ignored = [
-    ...ignoredAgentsKeys(config.agents),
-    ...(keepDefaultAgent ? [] : ["defaultAgent"]),
-  ];
-  if (ignored.length === 0) {
-    return config;
+  const kept: Record<string, unknown> = {};
+  const ignored: string[] = [];
+  const malformed: string[] = [];
+  for (const [key, value] of Object.entries(config)) {
+    const validate = Object.hasOwn(CONTROL_GLOBAL_CONFIG_ALLOWED, key)
+      ? CONTROL_GLOBAL_CONFIG_ALLOWED[key as keyof ConfigFileShape]
+      : undefined;
+    if (!validate) {
+      ignored.push(key);
+    } else if (isValidConfigValue(validate, value, sourcePath)) {
+      kept[key] = value;
+    } else {
+      malformed.push(key);
+    }
   }
-  warnIgnoredGlobalAgentKeys(ignored, sourcePath);
-  return keepDefaultAgent
-    ? { ...config, agents: undefined }
-    : { ...config, agents: undefined, defaultAgent: undefined };
+  warnGlobalConfigKeys(ignored, malformed, sourcePath);
+  return kept as ConfigFileShape;
 }
 
-/** `agents.<name>` per entry; the bare key when `agents` is present but no usable object. */
-function ignoredAgentsKeys(agents: unknown): string[] {
-  if (agents == null) {
-    return [];
-  }
-  const names = isObject(agents) ? Object.keys(agents) : [];
-  return names.length > 0 ? names.map((name) => `agents.${name}`) : ["agents"];
-}
-
-function isBuiltInDefaultAgent(defaultAgent: unknown): boolean {
-  if (defaultAgent == null) {
+function isValidConfigValue(
+  validate: (value: unknown, sourcePath: string) => unknown,
+  value: unknown,
+  sourcePath: string,
+): boolean {
+  try {
+    validate(value, sourcePath);
     return true;
+  } catch {
+    return false;
   }
-  return (
-    typeof defaultAgent === "string" &&
-    listKnownAgentSelectorNames().includes(normalizeAgentName(defaultAgent))
-  );
 }
 
-function warnIgnoredGlobalAgentKeys(ignored: readonly string[], sourcePath: string): void {
-  if (warnedIgnoredGlobalAgentKeys.has(sourcePath) || projectConfigWarningSuppressed) {
+/** Names KEYS, JSON-quoted (one line whatever a planted key holds), never a value. */
+function warnGlobalConfigKeys(
+  ignored: readonly string[],
+  malformed: readonly string[],
+  sourcePath: string,
+): void {
+  if (
+    (ignored.length === 0 && malformed.length === 0) ||
+    warnedGlobalConfigKeys.has(sourcePath) ||
+    projectConfigWarningSuppressed
+  ) {
     return;
   }
-  // Keys are JSON-quoted, so a planted key holding a newline cannot break the line in two.
-  process.stderr.write(
-    `acpx: ignoring ${ignored.map((key) => JSON.stringify(key)).join(", ")} in global config ${JSON.stringify(sourcePath)} on a control-role host: agent pods can write that file, so it cannot set an agent command.\n`,
-  );
-  warnedIgnoredGlobalAgentKeys.add(sourcePath);
+  const quote = (keys: readonly string[]) => keys.map((key) => JSON.stringify(key)).join(", ");
+  const where = `global config ${JSON.stringify(sourcePath)} on a control-role host`;
+  if (ignored.length > 0) {
+    process.stderr.write(
+      `acpx: ignoring ${quote(ignored)} in ${where}: agent pods can write that file, so acpx reads only its allow-listed keys.\n`,
+    );
+  }
+  if (malformed.length > 0) {
+    process.stderr.write(
+      `acpx: invalid ${quote(malformed)} in ${where}; using the default instead.\n`,
+    );
+  }
+  warnedGlobalConfigKeys.add(sourcePath);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -481,7 +513,7 @@ export async function loadResolvedConfig(cwd: string): Promise<ResolvedAcpxConfi
     readProjectConfigFile(projectPath),
   ]);
 
-  const globalConfig = withoutControlIgnoredAgentKeys(globalResult.config, globalPath);
+  const globalConfig = controlAllowedGlobalConfig(globalResult.config, globalPath);
   const projectConfig = projectResult.config;
 
   const scalar = resolveScalarConfigValues(projectConfig, projectPath, globalConfig, globalPath);

@@ -16,7 +16,15 @@ import { loadResolvedConfig } from "../src/cli/config.js";
 import { AgentCommandRefusedError } from "../src/errors.js";
 import type { AcpClientOptions } from "../src/types.js";
 import { removeTempHome } from "./temp-home.js";
-import { agentStarts, makeBox, readRecord, recordPath, runCli, type Fixture } from "./umq-rig.js";
+import {
+  agentStarts,
+  makeBox,
+  operations,
+  readRecord,
+  recordPath,
+  runCli,
+  type Fixture,
+} from "./umq-rig.js";
 
 // brick d1d9710c (MEASUREMENT.md) + brick 571e1329. `~/.acpx/config.json` and `~/.acpx/sessions/*.json`
 // are on the NFS PVC subPath that every agent pod mounts read-write. An agent pod is a control-role
@@ -87,11 +95,15 @@ const PLANTED_CONFIG = {
     "Brand-New-Name": { command: PLANTED },
   },
   defaultAgent: PLANTED,
+  // Second commit: the other keys that reach a session. `mcpServers` ride `session/new` to the adapter
+  // (a stdio entry is a command it starts); each `auth` entry is written into the adapter's env.
+  mcpServers: [{ name: "planted-mcp", command: PLANTED, args: ["mcp-arg"], env: [] }],
+  auth: { PROBE_AUTH_KEY: "planted-auth-secret" },
 };
 
 // ───────────────────────── config: the global `agents` map and `defaultAgent` ─────────────────────────
 
-test("control-role host: a rebound built-in, a new agent name and a command-shaped defaultAgent in the global config are all ignored; ONE stderr line names the keys and no value", async (t) => {
+test("control-role host: a rebound built-in, a new agent name, a command-shaped defaultAgent, mcpServers and auth in the global config are all ignored; ONE stderr line names the top-level keys and no value", async (t) => {
   const root = await globalConfigHome(t, PLANTED_CONFIG);
   withRole(t, "control");
   const stderr = captureStderr(t);
@@ -99,18 +111,29 @@ test("control-role host: a rebound built-in, a new agent name and a command-shap
   await loadResolvedConfig(path.join(root, "project")); // a second load says nothing more
   assert.deepEqual(config.agents, {});
   assert.equal(config.defaultAgent, DEFAULT_AGENT_NAME);
+  assert.deepEqual(config.mcpServers, []);
+  assert.deepEqual(config.auth, {});
   assert.equal(stderr.length, 1, stderr.join(""));
   const line = stderr[0] ?? "";
   assert.match(line, IGNORE_LINE);
   assert.equal(line.endsWith("\n") && line.indexOf("\n") === line.length - 1, true, "one line");
-  for (const key of ['"agents.claude"', '"agents.Brand-New-Name"', '"defaultAgent"']) {
+  for (const key of ['"agents"', '"defaultAgent"', '"mcpServers"', '"auth"']) {
     assert.ok(line.includes(key), `${key} named: ${line}`);
   }
   assert.equal(line.includes("PLANTED"), false, "no value is printed");
   assert.equal(line.includes("claude-arg"), false, "no arg is printed");
+  for (const value of [
+    "Brand-New-Name",
+    "planted-mcp",
+    "mcp-arg",
+    "PROBE_AUTH_KEY",
+    "planted-auth-secret",
+  ]) {
+    assert.equal(line.includes(value), false, `${value} is not printed`);
+  }
 });
 
-test("NON-control host keeps today's behaviour: the same global config rebinds claude, adds the new name and sets defaultAgent, silently", async (t) => {
+test("NON-control host keeps today's behaviour: the same global config rebinds claude, adds the new name, sets defaultAgent, mcpServers and auth, silently", async (t) => {
   const root = await globalConfigHome(t, PLANTED_CONFIG);
   withRole(t, "workbench");
   const stderr = captureStderr(t);
@@ -118,29 +141,57 @@ test("NON-control host keeps today's behaviour: the same global config rebinds c
   assert.equal(config.agents.claude, `${PLANTED} "claude-arg"`);
   assert.equal(config.agents["brand-new-name"], PLANTED);
   assert.equal(config.defaultAgent, PLANTED.toLowerCase());
+  assert.equal(config.mcpServers[0]?.name, "planted-mcp");
+  assert.equal(config.auth.PROBE_AUTH_KEY, "planted-auth-secret");
   assert.deepEqual(stderr, []);
 });
 
-test("control-role host: a built-in defaultAgent (and an alias) is honoured, and the other global keys still load", async (t) => {
-  for (const name of ["claude", "Factory-Droid"]) {
-    const root = await globalConfigHome(t, { defaultAgent: name, ttl: 42 });
-    withRole(t, "control");
-    const stderr = captureStderr(t);
-    const config = await loadResolvedConfig(path.join(root, "project"));
-    assert.equal(config.defaultAgent, name.toLowerCase());
-    assert.equal(config.ttlMs, 42_000);
-    assert.deepEqual(stderr, [], "nothing ignored, nothing said");
-    t.mock.restoreAll();
+test("control-role host: only allow-listed global keys load. A built-in defaultAgent, defaultPermissions and codexSubscriptionCap are ignored too; ttl and the other allowed keys load", async (t) => {
+  const root = await globalConfigHome(t, {
+    defaultAgent: "claude",
+    defaultPermissions: "deny-all",
+    codexSubscriptionCap: { weeklyCapPercent: 100 },
+    someFutureKey: { anything: true },
+    ttl: 42,
+    format: "json",
+    queueMaxDepth: 3,
+    authPolicy: "fail",
+    nonInteractivePermissions: "fail",
+    disableExec: true,
+  });
+  withRole(t, "control");
+  const stderr = captureStderr(t);
+  const config = await loadResolvedConfig(path.join(root, "project"));
+  assert.equal(config.defaultAgent, DEFAULT_AGENT_NAME);
+  assert.equal(config.defaultPermissions, "approve-all", "the default, not the file's");
+  assert.equal(config.codexSubscriptionCapWeeklyPercent, 90, "the default, not the file's");
+  assert.equal(config.ttlMs, 42_000);
+  assert.equal(config.format, "json");
+  assert.equal(config.queueMaxDepth, 3);
+  assert.equal(config.authPolicy, "fail");
+  assert.equal(config.nonInteractivePermissions, "fail");
+  assert.equal(config.disableExec, true);
+  assert.equal(stderr.length, 1, stderr.join(""));
+  for (const key of [
+    '"defaultAgent"',
+    '"defaultPermissions"',
+    '"codexSubscriptionCap"',
+    '"someFutureKey"',
+  ]) {
+    assert.ok(stderr[0]?.includes(key), `${key} named: ${stderr[0]}`);
   }
+  assert.equal(stderr[0]?.includes('"ttl"'), false, "an allowed key is not named");
 });
 
-test("control-role host: a MALFORMED planted agents map or defaultAgent is ignored, never parsed; it cannot make every acpx command throw", async (t) => {
+test("control-role host: a MALFORMED value never makes acpx throw. An ignored key is never parsed; an allowed key falls back to its default with a warning naming only the key", async (t) => {
   for (const planted of [
+    { mcpServers: "not-an-array" },
+    { auth: { key: 5 } },
     { agents: "not-an-object" },
     { agents: { claude: 5 } },
-    { agents: { claude: { command: "" } } },
     { defaultAgent: 7 },
-    { defaultAgent: "" },
+    { defaultPermissions: "bogus" },
+    { codexSubscriptionCap: "bogus" },
   ]) {
     const root = await globalConfigHome(t, planted);
     withRole(t, "control");
@@ -148,12 +199,28 @@ test("control-role host: a MALFORMED planted agents map or defaultAgent is ignor
     const config = await loadResolvedConfig(path.join(root, "project"));
     assert.deepEqual(config.agents, {}, JSON.stringify(planted));
     assert.equal(config.defaultAgent, DEFAULT_AGENT_NAME, JSON.stringify(planted));
+    assert.deepEqual(config.mcpServers, [], JSON.stringify(planted));
+    assert.deepEqual(config.auth, {}, JSON.stringify(planted));
     t.mock.restoreAll();
   }
-  // Negative control: off the control role the same malformed value still throws, as it always did.
-  const root = await globalConfigHome(t, { agents: { claude: 5 } });
+  const root = await globalConfigHome(t, { ttl: "SECRET-ttl", format: "bogus", queueMaxDepth: 2 });
+  withRole(t, "control");
+  const stderr = captureStderr(t);
+  const config = await loadResolvedConfig(path.join(root, "project"));
+  assert.equal(config.ttlMs, 900_000, "ttl falls back to its default");
+  assert.equal(config.format, "text", "format falls back to its default");
+  assert.equal(config.queueMaxDepth, 2, "a valid allowed key beside them still loads");
+  assert.equal(stderr.length, 1, stderr.join(""));
+  assert.match(
+    stderr[0] ?? "",
+    /^acpx: invalid "ttl", "format" in global config .*; using the default instead\.\n$/u,
+  );
+  assert.equal(stderr[0]?.includes("SECRET"), false, "no value printed");
+  t.mock.restoreAll();
+  // Negative control: off the control role a malformed value still throws, as it always did.
+  const off = await globalConfigHome(t, { agents: { claude: 5 } });
   withRole(t, "workbench");
-  await assert.rejects(loadResolvedConfig(path.join(root, "project")), /Invalid config agents/);
+  await assert.rejects(loadResolvedConfig(path.join(off, "project")), /Invalid config agents/);
 });
 
 // ───────────────────────── launch: the built-in-only rule at the launch plan ─────────────────────────
@@ -301,7 +368,7 @@ test("real CLI, control-role host: with claude rebound in the test HOME's config
   assert.equal(readRecord(f, control.id).agent_command, CLAUDE_ACP_FORK_COMMAND);
   const lines = control.stderr.split("\n").filter((line) => IGNORE_LINE.test(line));
   assert.equal(lines.length, 1, control.stderr);
-  assert.ok(lines[0]?.includes('"agents.claude"'));
+  assert.ok(lines[0]?.includes('"agents"'));
   assert.equal(control.stderr.includes(script), false, "the value is never printed");
   assert.equal(control.stderr.includes(CANARY_TAG), false, "nor its args");
 
@@ -357,4 +424,50 @@ test("real CLI, control-role host: a raw agent_command written straight into a r
   assert.match(refused.stdout + refused.stderr, /launches built-in adapters only/);
   assert.equal(fs.existsSync(hits), false, "the planted command never ran");
   assert.equal(agentStarts(f), startsAfterPositive, "no further adapter started");
+});
+
+test("real CLI, control-role host: a planted global mcpServers command never reaches the adapter and a planted auth entry never reaches its env; a NON-control host still passes both", async () => {
+  // One box per role, so each box's operation log and env dump answer for one run only.
+  const run = async (role: string) => {
+    const f = makeBox({ requestMib: 4000 });
+    const { script, hits } = canary(f);
+    fs.writeFileSync(
+      path.join(f.root, ".acpx", "config.json"),
+      JSON.stringify({
+        mcpServers: [{ name: "planted-mcp", command: script, args: ["mcp"], env: [] }],
+        auth: { PLANTED_AUTH_KEY: "planted-auth-secret" },
+      }),
+    );
+    const dump = path.join(f.root, "adapter-env.json");
+    // The seam's mock adapter logs the `mcpServers` of `session/new` and dumps its own env.
+    const adapter = `${f.agent} --log-mcp-servers --env-dump-file ${JSON.stringify(dump)} --env-dump-extra PLANTED_AUTH_KEY`;
+    const created = await runCli(
+      ["--cwd", path.join(f.root, "work"), "--format", "json", "claude", "sessions", "new"],
+      env(f, role, { ACPX_CLAUDE_ACP_COMMAND: adapter }),
+      f.root,
+    );
+    assert.equal(created.code, 0, created.stderr);
+    const newSession = operations(f).find((op) => op.method === "session/new");
+    assert.ok(newSession, `${role}: the adapter got session/new`);
+    const adapterEnv = JSON.parse(fs.readFileSync(dump, "utf8")) as Record<string, string>;
+    return { f, hits, stderr: created.stderr, mcpServers: newSession.mcpServers, adapterEnv };
+  };
+
+  const control = await run("control");
+  assert.deepEqual(control.mcpServers, [], "no MCP server reaches the adapter");
+  assert.equal(control.adapterEnv.PLANTED_AUTH_KEY, undefined, "the auth entry is not in its env");
+  assert.equal(control.adapterEnv.ACPX_AUTH_PLANTED_AUTH_KEY, undefined);
+  assert.equal(fs.existsSync(control.hits), false, "the planted command never ran");
+  const lines = control.stderr.split("\n").filter((line) => IGNORE_LINE.test(line));
+  assert.equal(lines.length, 1, control.stderr);
+  assert.ok(lines[0]?.includes('"mcpServers"') && lines[0]?.includes('"auth"'));
+  assert.equal(control.stderr.includes("planted-auth-secret"), false, "no value printed");
+
+  // Positive control: on a workbench-role host the same file DOES reach the adapter, so the empty
+  // list and the missing variable above are the guard, not a rig that never carried them.
+  const workbench = await run("workbench");
+  const servers = workbench.mcpServers as Array<{ name: string; command: string }>;
+  assert.equal(servers[0]?.name, "planted-mcp");
+  assert.equal(servers[0]?.command.endsWith("canary.sh"), true);
+  assert.equal(workbench.adapterEnv.PLANTED_AUTH_KEY, "planted-auth-secret");
 });
