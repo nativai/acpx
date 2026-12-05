@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DEFAULT_OPENROUTER_BASE_URL } from "../src/config/providers.js";
 import {
   endpointsCachePath,
   endpointsUrl,
@@ -65,10 +66,10 @@ test("T6 · the URL keeps the slug's slash — encoding it 404s on every real mo
   // for encodeURIComponent gets a 404 on every model that has a vendor, i.e. on
   // all of them.
   assert.equal(
-    endpointsUrl(SLUG),
+    endpointsUrl(SLUG, DEFAULT_OPENROUTER_BASE_URL),
     "https://openrouter.ai/api/v1/models/z-ai/glm-5.3-flash/endpoints",
   );
-  assert.equal(endpointsUrl(SLUG).includes("%2F"), false);
+  assert.equal(endpointsUrl(SLUG, DEFAULT_OPENROUTER_BASE_URL).includes("%2F"), false);
 });
 
 test("T6 · the cache path flattens the slug and honours the env it is asked about", () => {

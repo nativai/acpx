@@ -70,6 +70,12 @@ export type BoxProviderEntry = {
   /** Native provider-side `expires_at` — the real deadline. Drives the expiry warning. */
   expiresAt?: string;
   mintedAt?: string;
+  /**
+   * The OpenRouter-compatible API base, `/api/v1` INCLUDED (M1, brick 9a6b5469).
+   * Read only on the `openrouter` entry, and only through
+   * {@link resolveOpenRouterBaseUrl} — this raw field is unvalidated.
+   */
+  baseUrl?: string;
 };
 
 export type BoxProviders = {
@@ -140,6 +146,7 @@ const OPTIONAL_STRING_FIELDS = [
   "limitReset",
   "expiresAt",
   "mintedAt",
+  "baseUrl",
 ] as const;
 
 function parseEntry(name: string, raw: unknown): BoxProviderEntry | undefined {
@@ -284,6 +291,8 @@ export type BoxProviderStatus = {
   limitReset?: string;
   expiresAt?: string;
   mintedAt?: string;
+  /** The raw configured base (not a secret); absent ⇒ the default. */
+  baseUrl?: string;
   /** Whether a credential actually resolves — the boolean, never the value. */
   hasCredential: boolean;
   /** Whole days until `expiresAt`; negative once past. Undefined when unstamped. */
@@ -326,6 +335,7 @@ const STATUS_FIELDS = [
   "limitReset",
   "expiresAt",
   "mintedAt",
+  "baseUrl",
 ] as const;
 
 /**
@@ -378,4 +388,88 @@ function describeEntry(
     status.expiresInDays = expiry.expiresInDays;
   }
   return status;
+}
+
+/**
+ * The OpenRouter API base acpx talks to when `providers.json` says nothing.
+ *
+ * ⚠️ THE ONLY `openrouter.ai` URL IN `src/` THAT A CALL MAY BE BUILT FROM. Every
+ * OpenRouter call — the catalogue, entitlement, endpoints, generation and refusal
+ * lookups, pi's `models.json` and the Claude picker shim — is formed as
+ * `<resolveOpenRouterBaseUrl()>/<route>` (M1 contract, brick c4ebbab9).
+ * `test/openrouter-base-url.test.ts` scans `src/` and goes red on a second one.
+ */
+export const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+
+/** The `providers.json` entry whose `baseUrl` this reads — also the key's entry. */
+const OPENROUTER_ENTRY = "openrouter";
+
+/** Bad values already warned about in this process — one line per value, not per call. */
+const warnedBaseUrls = new Set<string>();
+
+/** Test seam: forget which bad values were already announced. */
+export function resetOpenRouterBaseUrlWarnings(): void {
+  warnedBaseUrls.clear();
+}
+
+/**
+ * A configured base, normalised — or `undefined` when it is not an absolute
+ * `http:`/`https:` URL. Trailing `/` are stripped so `<base>/<route>` never
+ * doubles a slash. The `/api/v1` path is the caller's to include; nothing here
+ * appends it.
+ */
+export function normalizeOpenRouterBaseUrl(raw: string): string | undefined {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return undefined;
+  }
+  return trimmed;
+}
+
+/**
+ * The OpenRouter-compatible API base for this box: `providers.json` →
+ * `providers.openrouter.baseUrl`, normalised, else {@link DEFAULT_OPENROUTER_BASE_URL}.
+ *
+ * Read from the SAME file, through the same lookup options, as the key
+ * (`resolveOpenRouterBoxCredential`, pi's `auth.json` command) — one box, one
+ * answer to "where does OpenRouter traffic go", and the same key goes there.
+ *
+ * ⚠️ NEVER THROWS, like every other read of this file: an absent, unreadable or
+ * malformed file is the default base. A value that is present but not an absolute
+ * http(s) URL is ALSO the default — with one stderr line naming the SETTING, never
+ * its value (a mis-pasted key would otherwise reach a log).
+ */
+export function resolveOpenRouterBaseUrl(
+  options?: BoxProviderLookupOptions & { warn?: (message: string) => void },
+): string {
+  let raw: string | undefined;
+  try {
+    raw = loadBoxProviders(options).providers.find(
+      (entry) => entry.name === OPENROUTER_ENTRY,
+    )?.baseUrl;
+  } catch {
+    raw = undefined;
+  }
+  if (raw === undefined) {
+    return DEFAULT_OPENROUTER_BASE_URL;
+  }
+  const normalized = normalizeOpenRouterBaseUrl(raw);
+  if (normalized !== undefined) {
+    return normalized;
+  }
+  if (!warnedBaseUrls.has(raw)) {
+    warnedBaseUrls.add(raw);
+    const warn = options?.warn ?? ((message: string) => process.stderr.write(message));
+    warn(
+      `[acpx] warning: providers.json providers.${OPENROUTER_ENTRY}.baseUrl is not an absolute ` +
+        `http(s) URL; using the default ${DEFAULT_OPENROUTER_BASE_URL}\n`,
+    );
+  }
+  return DEFAULT_OPENROUTER_BASE_URL;
 }

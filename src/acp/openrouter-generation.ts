@@ -46,6 +46,7 @@
 import {
   loadBoxProviders,
   resolveBoxProviderKey,
+  resolveOpenRouterBaseUrl,
   type BoxProviderLookupOptions,
 } from "../config/providers.js";
 import { resolveSessionRecord, writeSessionRecord } from "../session/persistence.js";
@@ -97,8 +98,8 @@ export type GenerationLookupOutcome =
   | { kind: "retry"; detail: string }
   | { kind: "giveUp"; detail: string };
 
-export function generationUrl(responseId: string): string {
-  return `https://openrouter.ai/api/v1/generation?id=${encodeURIComponent(responseId)}`;
+export function generationUrl(responseId: string, baseUrl: string): string {
+  return `${baseUrl}/generation?id=${encodeURIComponent(responseId)}`;
 }
 
 /**
@@ -114,11 +115,12 @@ export function generationUrl(responseId: string): string {
 export async function fetchGeneration(
   responseId: string,
   apiKey: string,
+  baseUrl: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<GenerationLookupOutcome> {
   let response: Response;
   try {
-    response = await fetchImpl(generationUrl(responseId), {
+    response = await fetchImpl(generationUrl(responseId, baseUrl), {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       // ⚠️ The URL may be logged. The Authorization header may not, ever.
       headers: { accept: "application/json", authorization: `Bearer ${apiKey}` },
@@ -286,8 +288,9 @@ async function lookupWithRetries(
   }
   const sleep = options.sleep ?? defaultSleep;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const baseUrl = lookupBaseUrl(options);
   for (let attempt = 0; ; attempt += 1) {
-    const outcome = await fetchGeneration(responseId, apiKey, fetchImpl);
+    const outcome = await fetchGeneration(responseId, apiKey, baseUrl, fetchImpl);
     if (outcome.kind === "resolved") {
       return outcome.attribution;
     }
@@ -316,15 +319,26 @@ function keyFromProvidersFile(
   options: ResolveTurnProviderOptions,
   env: NodeJS.ProcessEnv,
 ): string | undefined {
-  const lookup: BoxProviderLookupOptions = {
+  const entry = loadBoxProviders(providerLookup(options, env)).providers.find(
+    (provider) => provider.name === OPENROUTER_SOURCE,
+  );
+  return entry ? resolveBoxProviderKey(entry, env) : undefined;
+}
+
+/** The same providers.json the key came from (`keyFromProvidersFile`). Split out for the complexity budget. */
+function lookupBaseUrl(options: ResolveTurnProviderOptions): string {
+  return resolveOpenRouterBaseUrl(providerLookup(options, options.env ?? process.env));
+}
+
+function providerLookup(
+  options: ResolveTurnProviderOptions,
+  env: NodeJS.ProcessEnv,
+): BoxProviderLookupOptions {
+  return {
     ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
     ...(options.providersPath !== undefined ? { providersPath: options.providersPath } : {}),
     env,
   };
-  const entry = loadBoxProviders(lookup).providers.find(
-    (provider) => provider.name === OPENROUTER_SOURCE,
-  );
-  return entry ? resolveBoxProviderKey(entry, env) : undefined;
 }
 
 function nonEmpty(value: string | undefined): string | undefined {

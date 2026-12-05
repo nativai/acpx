@@ -1,0 +1,645 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { startOpenRouterShimForSession } from "../src/acp/auth-env.js";
+import { applyHarnessConfigDir } from "../src/acp/harness-config-dir.js";
+import {
+  resetGenerationResolverState,
+  resolveTurnProvider,
+} from "../src/acp/openrouter-generation.js";
+import { probeOpenRouterRefusal } from "../src/acp/openrouter-refusal-reason.js";
+import { resetPiKnowledgeMemo } from "../src/acp/pi-model-knowledge.js";
+import {
+  DEFAULT_OPENROUTER_BASE_URL,
+  describeBoxProviders,
+  normalizeOpenRouterBaseUrl,
+  resetOpenRouterBaseUrlWarnings,
+  resolveOpenRouterBaseUrl,
+} from "../src/config/providers.js";
+import {
+  loadOpenRouterCatalogue,
+  readOpenRouterCacheSync,
+} from "../src/models/openrouter-catalogue.js";
+import { loadOpenRouterEndpoints } from "../src/models/openrouter-endpoints.js";
+import {
+  loadOpenRouterEntitlement,
+  readOpenRouterEntitlementSync,
+} from "../src/models/openrouter-entitlement.js";
+import { removeTempHomeSync } from "./temp-home.js";
+
+// M1 (brick 9a6b5469): ONE setting — `providers.json` → `providers.openrouter.baseUrl`
+// — read by every OpenRouter caller acpx has. Contract:
+// /wisdom/Bricks/c4ebbab9-…/briefs/m1-contract.md.
+//
+// Every row here observes the OUTGOING URL (an intercepted fetch, or a capture
+// server a real child process forwards to), never the code that builds it.
+
+const SYNTHETIC_KEY = "sk-or-v1-TESTONLY-0000000000000000000000000000000000000000";
+const STUB_BASE = "http://127.0.0.1:9/stub/api/v1";
+const SLUG = "z-ai/glm-5.3-flash";
+
+function tempDir(prefix: string): string {
+  return mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+/** A providers.json with the openrouter entry, optionally carrying `baseUrl`. */
+function writeProviders(dir: string, baseUrl?: unknown): string {
+  const file = path.join(dir, "providers.json");
+  const entry: Record<string, unknown> = { env: "OPENROUTER_API_KEY", apiKey: SYNTHETIC_KEY };
+  if (baseUrl !== undefined) {
+    entry.baseUrl = baseUrl;
+  }
+  writeFileSync(file, JSON.stringify({ version: 1, providers: { openrouter: entry } }), {
+    mode: 0o600,
+  });
+  return file;
+}
+
+/**
+ * Point the PROCESS's `providers.json` lookup (`ACPX_STATE_HOME`) at a scratch home —
+ * the path every default-lookup call site uses in production. Restored after `body`.
+ */
+async function withStateHome<T>(baseUrl: unknown, body: (home: string) => Promise<T>): Promise<T> {
+  const home = tempDir("acpx-m1-state-");
+  mkdirSync(path.join(home, ".acpx"), { recursive: true });
+  writeProviders(path.join(home, ".acpx"), baseUrl);
+  const previous = process.env.ACPX_STATE_HOME;
+  process.env.ACPX_STATE_HOME = home;
+  try {
+    return await body(home);
+  } finally {
+    if (previous === undefined) {
+      delete process.env.ACPX_STATE_HOME;
+    } else {
+      process.env.ACPX_STATE_HOME = previous;
+    }
+    removeTempHomeSync(home);
+  }
+}
+
+/** A fetch that records every URL and answers 200 with `body`. */
+function recordingFetch(body: unknown = { data: [] }): { fetchImpl: typeof fetch; urls: string[] } {
+  const urls: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    urls.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  return { fetchImpl, urls };
+}
+
+async function withGlobalFetch<T>(fetchImpl: typeof fetch, body: () => Promise<T>): Promise<T> {
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    return await body();
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+// ── the resolver ─────────────────────────────────────────────────────────────
+
+test("M1 resolver · no file, no entry, no field, or an empty field ⇒ the default base", () => {
+  const dir = tempDir("acpx-m1-resolve-");
+  try {
+    assert.equal(
+      resolveOpenRouterBaseUrl({ providersPath: path.join(dir, "absent.json") }),
+      DEFAULT_OPENROUTER_BASE_URL,
+    );
+    assert.equal(
+      resolveOpenRouterBaseUrl({ providersPath: writeProviders(dir) }),
+      DEFAULT_OPENROUTER_BASE_URL,
+    );
+    assert.equal(
+      resolveOpenRouterBaseUrl({ providersPath: writeProviders(dir, "  ") }),
+      DEFAULT_OPENROUTER_BASE_URL,
+    );
+    assert.equal(DEFAULT_OPENROUTER_BASE_URL, "https://openrouter.ai/api/v1");
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+test("M1 resolver · a configured base is used as-is, trailing slashes stripped, /api/v1 never added", () => {
+  const dir = tempDir("acpx-m1-resolve-");
+  try {
+    assert.equal(
+      resolveOpenRouterBaseUrl({
+        providersPath: writeProviders(
+          dir,
+          " http://llm-gateway.llm-gateway.svc.cluster.local:8080/api/v1// ",
+        ),
+      }),
+      "http://llm-gateway.llm-gateway.svc.cluster.local:8080/api/v1",
+    );
+    // No path at all stays no path: the setting INCLUDES /api/v1 by contract.
+    assert.equal(normalizeOpenRouterBaseUrl("https://gw.example"), "https://gw.example");
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+test("M1 resolver · a bad value ⇒ ONE warning naming the setting, never the value, and the default", () => {
+  resetOpenRouterBaseUrlWarnings();
+  const dir = tempDir("acpx-m1-resolve-");
+  try {
+    // A schemeless host is the likeliest typo. (Not `openrouter.ai/…`: that is a
+    // substring of the default URL the line legitimately names.)
+    for (const bad of ["not a url", "ftp://host/api/v1", "gw.example.internal/api/v1", 42]) {
+      resetOpenRouterBaseUrlWarnings();
+      const warnings: string[] = [];
+      const options = {
+        providersPath: writeProviders(dir, bad),
+        warn: (message: string) => warnings.push(message),
+      };
+      assert.equal(resolveOpenRouterBaseUrl(options), DEFAULT_OPENROUTER_BASE_URL, String(bad));
+      assert.equal(resolveOpenRouterBaseUrl(options), DEFAULT_OPENROUTER_BASE_URL, String(bad));
+      if (typeof bad === "number") {
+        // A non-string is not a value at all (parse drops it): plain default, no line.
+        assert.deepEqual(warnings, []);
+        continue;
+      }
+      assert.equal(warnings.length, 1, `exactly one line for ${bad}, however often it is read`);
+      assert.match(warnings[0], /providers\.openrouter\.baseUrl/);
+      assert.equal(warnings[0].includes(bad), false, "the bad value itself is never echoed");
+    }
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+test("M1 resolver · `acpx providers` status shows the configured base (it is not a secret)", () => {
+  const dir = tempDir("acpx-m1-resolve-");
+  try {
+    const [status] = describeBoxProviders({ providersPath: writeProviders(dir, STUB_BASE) });
+    assert.equal(status.baseUrl, STUB_BASE);
+    assert.equal(JSON.stringify(status).includes(SYNTHETIC_KEY), false);
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+// ── structural: no call site keeps its own host ──────────────────────────────
+
+/**
+ * Every CODE line under `root` that names `openrouter.ai`, except the two constants
+ * allowed to: the default base, and pi's own shipped broken value (matched, never sent).
+ * Comment lines are documentation, not call sites.
+ */
+function hardcodedOpenRouterHosts(root: string): string[] {
+  const hits: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const full = path.join(dir, name);
+      if (statSync(full).isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!name.endsWith(".ts")) {
+        continue;
+      }
+      readFileSync(full, "utf8")
+        .split("\n")
+        .forEach((line, index) => {
+          if (!line.includes("openrouter.ai")) {
+            return;
+          }
+          const trimmed = line.trim();
+          if (/^(\/\/|\*|\/\*)/.test(trimmed)) {
+            return;
+          }
+          if (
+            /^export const DEFAULT_OPENROUTER_BASE_URL = "https:\/\/openrouter\.ai\/api\/v1";$/.test(
+              trimmed,
+            )
+          ) {
+            return;
+          }
+          if (
+            /^const PI_SHIPPED_OPENROUTER_BASE_NO_V1 = "https:\/\/openrouter\.ai\/api";$/.test(
+              trimmed,
+            )
+          ) {
+            return;
+          }
+          hits.push(`${path.relative(root, full)}:${index + 1}: ${trimmed}`);
+        });
+    }
+  };
+  walk(root);
+  return hits;
+}
+
+const SRC_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "src");
+
+test("M1 inventory · no code line in src/ names openrouter.ai outside the two allowed constants", () => {
+  assert.ok(
+    statSync(path.join(SRC_ROOT, "config", "providers.ts")).isFile(),
+    "scanning the real src/",
+  );
+  assert.deepEqual(hardcodedOpenRouterHosts(SRC_ROOT), []);
+});
+
+test("M1 inventory · NEGATIVE: the scan flags a fresh file nobody registered", () => {
+  const dir = tempDir("acpx-m1-scan-");
+  try {
+    mkdirSync(path.join(dir, "nested"));
+    writeFileSync(
+      path.join(dir, "nested", "fresh.ts"),
+      [
+        "// a comment naming https://openrouter.ai is fine",
+        'export const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";',
+        'const URL = "https://openrouter.ai/api/v1/models";',
+        "  const shimHost = (process.env.X || 'openrouter.ai').trim()",
+      ].join("\n"),
+    );
+    assert.deepEqual(hardcodedOpenRouterHosts(dir), [
+      'nested/fresh.ts:3: const URL = "https://openrouter.ai/api/v1/models";',
+      "nested/fresh.ts:4: const shimHost = (process.env.X || 'openrouter.ai').trim()",
+    ]);
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+// ── 1. catalogue: GET <base>/models ──────────────────────────────────────────
+
+test("M1 catalogue · default ⇒ today's URL; configured ⇒ <base>/models", async () => {
+  const dir = tempDir("acpx-m1-cat-");
+  try {
+    for (const [base, expected] of [
+      [undefined, "https://openrouter.ai/api/v1/models"],
+      [STUB_BASE, `${STUB_BASE}/models`],
+    ] as const) {
+      const { fetchImpl, urls } = recordingFetch({ data: [{ id: "a/b" }] });
+      await withGlobalFetch(fetchImpl, () =>
+        loadOpenRouterCatalogue({
+          cachePath: path.join(dir, `cache-${String(base)}.json`.replaceAll("/", "_")),
+          providersPath: writeProviders(dir, base),
+        }),
+      );
+      assert.deepEqual(urls, [expected]);
+    }
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+test("M1 catalogue cache · rows from the default base are NOT served after the base moves", async () => {
+  const dir = tempDir("acpx-m1-catcache-");
+  try {
+    const cachePath = path.join(dir, "models-cache.json");
+    // A pre-M1 cache: no stamp, so it belongs to the default base.
+    writeFileSync(
+      cachePath,
+      JSON.stringify({ fetchedAt: new Date().toISOString(), models: [{ id: "old/row" }] }),
+    );
+    // Same base ⇒ served (pre-M1 behaviour unchanged, no refetch on deploy).
+    const sameBase = await loadOpenRouterCatalogue({
+      cachePath,
+      providersPath: writeProviders(dir),
+      offline: true,
+    });
+    assert.deepEqual(
+      sameBase.snapshot?.models.map((m) => m.id),
+      ["old/row"],
+    );
+    assert.equal(readOpenRouterCacheSync(cachePath, DEFAULT_OPENROUTER_BASE_URL)?.models.length, 1);
+
+    // Moved base ⇒ cold, offline AND as a stale-on-error fallback AND to the price readers.
+    const providersPath = writeProviders(dir, STUB_BASE);
+    const offline = await loadOpenRouterCatalogue({ cachePath, providersPath, offline: true });
+    assert.equal(offline.snapshot, null);
+    const failed = await loadOpenRouterCatalogue({
+      cachePath,
+      providersPath,
+      fetchModels: async () => {
+        throw new Error("stub down");
+      },
+    });
+    assert.equal(failed.snapshot, null, "the other base's rows must not stand in on error");
+    assert.equal(readOpenRouterCacheSync(cachePath, STUB_BASE), null);
+
+    // A fetch from the new base re-stamps the file; the old base then reads it as cold.
+    await loadOpenRouterCatalogue({
+      cachePath,
+      providersPath,
+      fetchModels: async (base) => {
+        assert.equal(base, STUB_BASE);
+        return { fetchedAt: new Date().toISOString(), models: [{ id: "new/row" }] };
+      },
+    });
+    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).baseUrl, STUB_BASE);
+    assert.deepEqual(
+      readOpenRouterCacheSync(cachePath, STUB_BASE)?.models.map((m) => m.id),
+      ["new/row"],
+    );
+    assert.equal(readOpenRouterCacheSync(cachePath, DEFAULT_OPENROUTER_BASE_URL), null);
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+// ── 2. entitlement: GET <base>/models/user ───────────────────────────────────
+
+test("M1 entitlement · default ⇒ today's URL; configured ⇒ <base>/models/user", async () => {
+  const dir = tempDir("acpx-m1-ent-");
+  try {
+    for (const [base, expected] of [
+      [undefined, "https://openrouter.ai/api/v1/models/user"],
+      [STUB_BASE, `${STUB_BASE}/models/user`],
+    ] as const) {
+      const { fetchImpl, urls } = recordingFetch({ data: [{ id: "a/b" }] });
+      await withGlobalFetch(fetchImpl, () =>
+        loadOpenRouterEntitlement({
+          entitlementCachePath: path.join(dir, `ent-${base ? "stub" : "default"}.json`),
+          providersPath: writeProviders(dir, base),
+          // NOT process.env: the suite bootstrap sets ACPX_NO_OPENROUTER_ENTITLEMENT_FETCH there.
+          env: {},
+        }),
+      );
+      assert.deepEqual(urls, [expected]);
+    }
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+test("M1 entitlement cache · a set read from the default base is not believed after the base moves", async () => {
+  const dir = tempDir("acpx-m1-entcache-");
+  try {
+    const entitlementCachePath = path.join(dir, "openrouter-entitlement.json");
+    const defaultProviders = writeProviders(dir);
+    await loadOpenRouterEntitlement({
+      entitlementCachePath,
+      providersPath: defaultProviders,
+      env: {},
+      fetchAllowed: async (_key, base) => {
+        assert.equal(base, DEFAULT_OPENROUTER_BASE_URL);
+        return { fetchedAt: new Date().toISOString(), modelIds: ["a/b"] };
+      },
+    });
+    const sameBase = readOpenRouterEntitlementSync({
+      entitlementCachePath,
+      providersPath: defaultProviders,
+      env: {},
+    });
+    assert.deepEqual([...(sameBase.allowed ?? [])], ["a/b"]);
+
+    const moved = readOpenRouterEntitlementSync({
+      entitlementCachePath,
+      providersPath: writeProviders(dir, STUB_BASE),
+      env: {},
+    });
+    assert.equal(moved.allowed, null, "UNKNOWN (fail open), never the other base's set");
+    assert.match(moved.error ?? "", /different OpenRouter API base/);
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+// ── 3. endpoints: GET <base>/models/{author}/{slug}/endpoints ────────────────
+
+test("M1 endpoints · default ⇒ today's URL; configured (process providers.json) ⇒ <base>/models/…/endpoints", async () => {
+  for (const [base, expected] of [
+    [undefined, `https://openrouter.ai/api/v1/models/${SLUG}/endpoints`],
+    [STUB_BASE, `${STUB_BASE}/models/${SLUG}/endpoints`],
+  ] as const) {
+    await withStateHome(base, async (home) => {
+      const { fetchImpl, urls } = recordingFetch({ data: { endpoints: [] } });
+      await withGlobalFetch(fetchImpl, () =>
+        loadOpenRouterEndpoints(SLUG, SYNTHETIC_KEY, { cachePath: path.join(home, "ep.json") }),
+      );
+      assert.deepEqual(urls, [expected]);
+    });
+  }
+});
+
+test("M1 endpoints cache · rows from the default base are not served after the base moves", async () => {
+  const dir = tempDir("acpx-m1-epcache-");
+  try {
+    const cachePath = path.join(dir, "ep.json");
+    writeFileSync(
+      cachePath,
+      JSON.stringify({
+        slug: SLUG,
+        fetchedAt: new Date().toISOString(),
+        endpoints: [{ providerSlug: "x" }],
+      }),
+    );
+    const fail = async () => {
+      throw new Error("stub down");
+    };
+    const same = await loadOpenRouterEndpoints(SLUG, undefined, {
+      cachePath,
+      baseUrl: DEFAULT_OPENROUTER_BASE_URL,
+      fetchEndpoints: fail,
+    });
+    assert.equal(same.snapshot?.endpoints.length, 1, "pre-M1 file ⇒ default base, still served");
+    const moved = await loadOpenRouterEndpoints(SLUG, undefined, {
+      cachePath,
+      baseUrl: STUB_BASE,
+      fetchEndpoints: fail,
+    });
+    assert.equal(moved.snapshot, null, "not even as stale-on-error");
+  } finally {
+    removeTempHomeSync(dir);
+  }
+});
+
+// ── 4. generation: GET <base>/generation?id= ─────────────────────────────────
+
+test("M1 generation · default ⇒ today's URL; configured ⇒ <base>/generation?id=", async () => {
+  const dir = tempDir("acpx-m1-gen-");
+  try {
+    for (const [base, expected] of [
+      [undefined, "https://openrouter.ai/api/v1/generation?id=gen-M1-1"],
+      [STUB_BASE, `${STUB_BASE}/generation?id=gen-M1-1`],
+    ] as const) {
+      resetGenerationResolverState();
+      const { fetchImpl, urls } = recordingFetch({ data: { provider_name: "Modal" } });
+      await resolveTurnProvider({
+        sessionId: "m1",
+        responseId: "gen-M1-1",
+        providersPath: writeProviders(dir, base),
+        env: {},
+        fetchImpl,
+        sleep: async () => {},
+        persist: async () => {},
+      });
+      assert.deepEqual(urls, [expected]);
+    }
+  } finally {
+    resetGenerationResolverState();
+    removeTempHomeSync(dir);
+  }
+});
+
+// ── 5. refusal probe: POST <base>/chat/completions ───────────────────────────
+
+test("M1 refusal · default ⇒ today's URL; configured (process providers.json) ⇒ <base>/chat/completions", async () => {
+  for (const [base, expected] of [
+    [undefined, "https://openrouter.ai/api/v1/chat/completions"],
+    [STUB_BASE, `${STUB_BASE}/chat/completions`],
+  ] as const) {
+    await withStateHome(base, async () => {
+      const { fetchImpl, urls } = recordingFetch({});
+      await probeOpenRouterRefusal(
+        "z-ai/glm-5.3-flash",
+        {},
+        {
+          fetchImpl,
+          resolveKey: () => SYNTHETIC_KEY,
+        },
+      );
+      assert.deepEqual(urls, [expected]);
+    });
+  }
+});
+
+// ── 6. pi: models.json provider baseUrl, the /v1 repair, the provisioned row ─
+
+function piFixture(base: unknown) {
+  const root = tempDir("acpx-m1-pi-");
+  const home = path.join(root, "home");
+  const agentDir = path.join(home, ".pi", "agent");
+  mkdirSync(agentDir, { recursive: true });
+  // The box overlay with one of pi's 15 broken anthropic-messages rows.
+  writeFileSync(
+    path.join(agentDir, "models-store.json"),
+    JSON.stringify({
+      openrouter: {
+        lastModified: 1,
+        checkedAt: 1,
+        models: [
+          {
+            id: "anthropic/claude-x",
+            api: "anthropic-messages",
+            provider: "openrouter",
+            baseUrl: "https://openrouter.ai/api",
+          },
+        ],
+      },
+    }),
+  );
+  const knowledgePath = path.join(root, "pi-knowledge.json");
+  writeFileSync(knowledgePath, JSON.stringify({ fetchedAt: new Date().toISOString(), ids: [] }));
+  resetPiKnowledgeMemo();
+  return {
+    root,
+    providersPath: writeProviders(root, base),
+    env: {
+      HOME: home,
+      ACPX_PI_KNOWLEDGE_CACHE: knowledgePath,
+      ACPX_MODELS_CACHE: path.join(root, "models-cache.json"),
+      PATH: "/nonexistent-so-a-spawn-cannot-silently-succeed",
+    } as NodeJS.ProcessEnv,
+  };
+}
+
+test("M1 pi · models.json, the repaired row and a provisioned row all carry the resolved base", () => {
+  for (const [base, expected] of [
+    [undefined, "https://openrouter.ai/api/v1"],
+    [STUB_BASE, STUB_BASE],
+  ] as const) {
+    const fx = piFixture(base);
+    try {
+      const plan = applyHarnessConfigDir({
+        env: fx.env,
+        agentCommand: "node /opt/pi-acp/dist/index.js",
+        sessionId: `m1-${Math.random().toString(36).slice(2)}`,
+        provisionModelId: "openrouter/vendor/unknown-to-pi",
+        rootDir: path.join(fx.root, "cfg"),
+        providersPath: fx.providersPath,
+      });
+      assert.ok(plan);
+      const config = JSON.parse(readFileSync(path.join(plan.dir, "models.json"), "utf8"));
+      const openrouter = config.providers.openrouter;
+      // The provider id stays `openrouter`: pi's OpenRouter mode keys on it.
+      assert.deepEqual(Object.keys(config.providers), ["openrouter"]);
+      assert.equal(openrouter.baseUrl, expected);
+      // A models.json definition's own baseUrl beats the provider's in pi.
+      assert.equal(openrouter.models[0].id, "vendor/unknown-to-pi");
+      assert.equal(openrouter.models[0].baseUrl, expected);
+      const store = JSON.parse(readFileSync(path.join(plan.dir, "models-store.json"), "utf8"));
+      const repaired = store.openrouter.models.find(
+        (m: { id: string }) => m.id === "anthropic/claude-x",
+      );
+      assert.equal(repaired.baseUrl, expected, "the /v1 repair lands on the configured base");
+      assert.equal(JSON.stringify(config).includes(SYNTHETIC_KEY), false);
+      assert.equal(JSON.stringify(store).includes(SYNTHETIC_KEY), false);
+    } finally {
+      removeTempHomeSync(fx.root);
+    }
+  }
+});
+
+// ── 7. Claude picker shim: a real shim child, started by the production function ─
+
+async function captureServer() {
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(
+      `${req.method ?? "?"} ${req.url ?? ""} auth=${req.headers.authorization ? "present" : "absent"}`,
+    );
+    req.on("data", () => {});
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "gen-1", type: "message", content: [] }));
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    requests,
+    origin: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+test("M1 shim · startOpenRouterShimForSession forwards to providers.json's base, on the right route", async () => {
+  const capture = await captureServer();
+  try {
+    await withStateHome(`${capture.origin}/api/v1`, async (home) => {
+      const env: NodeJS.ProcessEnv = { HOME: home };
+      const shim = await startOpenRouterShimForSession(
+        env,
+        "m1-shim",
+        SYNTHETIC_KEY,
+        "z-ai/glm-5.3-flash",
+        undefined,
+      );
+      try {
+        assert.equal(env.ANTHROPIC_BASE_URL, `http://127.0.0.1:${shim.port}`);
+        const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages?beta=true`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "claude-opus-4-8", max_tokens: 1, messages: [] }),
+        });
+        await response.text();
+        assert.deepEqual(capture.requests, ["POST /api/v1/messages auth=present"]);
+      } finally {
+        shim.stop();
+      }
+    });
+  } finally {
+    await capture.close();
+  }
+});

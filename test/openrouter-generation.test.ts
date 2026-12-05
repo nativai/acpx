@@ -12,6 +12,7 @@ import {
   resolveTurnProvider,
   RETRY_DELAYS_MS,
 } from "../src/acp/openrouter-generation.js";
+import { DEFAULT_OPENROUTER_BASE_URL } from "../src/config/providers.js";
 import {
   cloneSessionAcpxState,
   createSessionConversation,
@@ -155,7 +156,12 @@ test("a body naming no provider is not an attribution", () => {
 
 test("🛑 404 is RETRYABLE — it is this API's `not minted yet`, not `no such generation`", async () => {
   const { fetchImpl } = scriptedFetch([() => jsonResponse(404, { error: "not found" })]);
-  const outcome = await fetchGeneration(GEN_ID, "sk-or-test-key", fetchImpl);
+  const outcome = await fetchGeneration(
+    GEN_ID,
+    "sk-or-test-key",
+    DEFAULT_OPENROUTER_BASE_URL,
+    fetchImpl,
+  );
   assert.equal(
     outcome.kind,
     "retry",
@@ -166,12 +172,16 @@ test("🛑 404 is RETRYABLE — it is this API's `not minted yet`, not `no such 
 test("429, 5xx, 408 and a network throw are retryable; 401/403 are not", async () => {
   for (const status of [408, 429, 500, 502, 503]) {
     const { fetchImpl } = scriptedFetch([() => jsonResponse(status, {})]);
-    assert.equal((await fetchGeneration(GEN_ID, "k", fetchImpl)).kind, "retry", `status ${status}`);
+    assert.equal(
+      (await fetchGeneration(GEN_ID, "k", DEFAULT_OPENROUTER_BASE_URL, fetchImpl)).kind,
+      "retry",
+      `status ${status}`,
+    );
   }
   for (const status of [400, 401, 403]) {
     const { fetchImpl } = scriptedFetch([() => jsonResponse(status, {})]);
     assert.equal(
-      (await fetchGeneration(GEN_ID, "k", fetchImpl)).kind,
+      (await fetchGeneration(GEN_ID, "k", DEFAULT_OPENROUTER_BASE_URL, fetchImpl)).kind,
       "giveUp",
       `status ${status}`,
     );
@@ -181,13 +191,19 @@ test("429, 5xx, 408 and a network throw are retryable; 401/403 are not", async (
       throw new Error("ECONNRESET");
     },
   ]);
-  assert.equal((await fetchGeneration(GEN_ID, "k", throwing)).kind, "retry");
+  assert.equal(
+    (await fetchGeneration(GEN_ID, "k", DEFAULT_OPENROUTER_BASE_URL, throwing)).kind,
+    "retry",
+  );
 });
 
 test("a 200 that names no provider is an ANSWER, not an outage — it gives up", async () => {
   // Retrying it would spin against a record that will never say more.
   const { fetchImpl } = scriptedFetch([() => jsonResponse(200, { data: {} })]);
-  assert.equal((await fetchGeneration(GEN_ID, "k", fetchImpl)).kind, "giveUp");
+  assert.equal(
+    (await fetchGeneration(GEN_ID, "k", DEFAULT_OPENROUTER_BASE_URL, fetchImpl)).kind,
+    "giveUp",
+  );
 });
 
 // --- the retry schedule -----------------------------------------------------

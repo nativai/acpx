@@ -31,6 +31,16 @@ export type ShimHandle = {
 };
 
 export type ShimOptions = {
+  /**
+   * The OpenRouter-compatible API base the shim forwards to, `/api/v1` included —
+   * `resolveOpenRouterBaseUrl()` in production (M1, brick 9a6b5469). Set on the
+   * child's env as `OR_UPSTREAM_BASE` AFTER the inherited env is spread, so an
+   * ambient variable of that name can never override `providers.json`.
+   *
+   * ⚠️ REQUIRED, NO DEFAULT. A forgotten base must fail to compile, not quietly
+   * send a gateway box's Claude turns to the public host.
+   */
+  upstreamBase: string;
   reasoningEffort?: string;
   /**
    * The box's resolved OpenRouter `provider` object
@@ -77,7 +87,7 @@ function ensureShimFile(): string {
 export function spawnOpenRouterShim(
   apiKey: string,
   model: string,
-  options: ShimOptions = {},
+  options: ShimOptions,
 ): Promise<ShimHandle> {
   const timeoutMs = options.timeoutMs ?? 5000;
   return new Promise((resolve, reject) => {
@@ -86,6 +96,7 @@ export function spawnOpenRouterShim(
       ...process.env,
       OPENROUTER_API_KEY: apiKey,
       OR_MODEL: model,
+      OR_UPSTREAM_BASE: options.upstreamBase,
       PORT: "0",
     };
     if (options.reasoningEffort) {

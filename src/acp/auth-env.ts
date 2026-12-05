@@ -24,6 +24,7 @@ import {
   type ProfileRegistry,
   type SubscriptionProfileEntry,
 } from "../config/profiles.js";
+import { resolveOpenRouterBaseUrl } from "../config/providers.js";
 import type { SubscriptionLookupOptions } from "../config/subscriptions.js";
 import {
   chooseSubscriptionConfigDir,
@@ -1948,6 +1949,9 @@ export async function startOpenRouterShimForSession(
   const routing = resolveBoxRouting(env, model);
   reportRoutingPolicyWarning(routing.warning);
   const shim = await spawnOpenRouterShim(apiKey, model, {
+    // M1: the same providers.json the key was resolved from
+    // (`resolveOpenRouterBoxCredential()`, default lookup).
+    upstreamBase: resolveOpenRouterBaseUrl(),
     reasoningEffort,
     providerObject: routing.provider,
     attributionLogPath: join(configDir, ATTRIBUTION_LOG_FILENAME),

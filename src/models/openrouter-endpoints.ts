@@ -52,6 +52,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_OPENROUTER_BASE_URL, resolveOpenRouterBaseUrl } from "../config/providers.js";
 import { writeFileReplacingSync } from "../temp-name.js";
 
 export const OPENROUTER_ENDPOINTS_TTL_MS = 5 * 60 * 1000;
@@ -83,6 +84,8 @@ export type OpenRouterEndpointsSnapshot = {
   /** ISO-8601 of the fetch these rows came from. */
   fetchedAt: string;
   endpoints: OpenRouterEndpoint[];
+  /** The API base these rows came from (M1). Absent on a pre-M1 file ⇒ the default base. */
+  baseUrl?: string;
 };
 
 export type OpenRouterEndpointsResult = {
@@ -99,10 +102,10 @@ export type OpenRouterEndpointsResult = {
   error: string | null;
 };
 
-export function endpointsUrl(slug: string): string {
+export function endpointsUrl(slug: string, baseUrl: string): string {
   // ⚠️ NOT encodeURIComponent: the slug's `/` is a PATH SEPARATOR in this API
   // (`…/models/z-ai/glm-5.3-flash/endpoints`), and percent-encoding it 404s.
-  return `https://openrouter.ai/api/v1/models/${slug}/endpoints`;
+  return `${baseUrl}/models/${slug}/endpoints`;
 }
 
 /**
@@ -131,8 +134,10 @@ export type EndpointsLoadOptions = {
   /** Force a fetch even when the cache is fresh (`--refresh`). */
   refresh?: boolean;
   now?: number;
-  /** Injected in tests; the real one needs the box key. */
-  fetchEndpoints?: (slug: string) => Promise<OpenRouterEndpointsSnapshot>;
+  /** The API base. Absent ⇒ {@link resolveOpenRouterBaseUrl} (`providers.json`). */
+  baseUrl?: string;
+  /** Injected in tests; the real one needs the box key. Receives the resolved base. */
+  fetchEndpoints?: (slug: string, baseUrl: string) => Promise<OpenRouterEndpointsSnapshot>;
 };
 
 /**
@@ -149,14 +154,19 @@ export async function loadOpenRouterEndpoints(
   apiKey: string | undefined,
   options: EndpointsLoadOptions = {},
 ): Promise<OpenRouterEndpointsResult> {
-  const { cachePath, ttlMs, now, fetchEndpoints } = resolveLoadOptions(slug, apiKey, options);
-  const cached = readCache(cachePath, slug);
+  const { cachePath, ttlMs, now, baseUrl, fetchEndpoints } = resolveLoadOptions(
+    slug,
+    apiKey,
+    options,
+  );
+  const cached = readCache(cachePath, slug, baseUrl);
   const fresh = cached !== null && isFresh(cached, ttlMs, now);
   if (fresh && options.refresh !== true) {
     return { snapshot: cached, stale: false, error: null };
   }
   try {
-    const fetched = await fetchEndpoints(slug);
+    // Stamped with the base it was asked for, whatever the fetcher returned.
+    const fetched = { ...(await fetchEndpoints(slug, baseUrl)), baseUrl };
     cacheOrWarn(cachePath, fetched);
     return { snapshot: fetched, stale: false, error: null };
   } catch (error) {
@@ -175,15 +185,19 @@ function resolveLoadOptions(
     cachePath: options.cachePath ?? endpointsCachePath(slug, env),
     ttlMs: options.ttlMs ?? OPENROUTER_ENDPOINTS_TTL_MS,
     now: options.now ?? Date.now(),
-    fetchEndpoints: options.fetchEndpoints ?? ((id: string) => fetchEndpointsLive(id, apiKey)),
+    baseUrl: options.baseUrl ?? resolveOpenRouterBaseUrl(),
+    fetchEndpoints:
+      options.fetchEndpoints ??
+      ((id: string, baseUrl: string) => fetchEndpointsLive(id, apiKey, baseUrl)),
   };
 }
 
 export async function fetchEndpointsLive(
   slug: string,
   apiKey?: string,
+  baseUrl: string = resolveOpenRouterBaseUrl(),
 ): Promise<OpenRouterEndpointsSnapshot> {
-  const url = endpointsUrl(slug);
+  const url = endpointsUrl(slug, baseUrl);
   const response = await fetch(url, {
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     // The key is sent when present — attribution and any account-level view ride
@@ -199,7 +213,12 @@ export async function fetchEndpointsLive(
     throw new Error(`${url} responded ${response.status} ${response.statusText}`);
   }
   const body: unknown = await response.json();
-  return { slug, fetchedAt: new Date().toISOString(), endpoints: parseEndpointsBody(body) };
+  return {
+    slug,
+    fetchedAt: new Date().toISOString(),
+    endpoints: parseEndpointsBody(body),
+    baseUrl,
+  };
 }
 
 /**
@@ -240,13 +259,28 @@ function providerSlugOf(entry: Record<string, unknown>): string {
   return name.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-");
 }
 
-function readCache(cachePath: string, slug: string): OpenRouterEndpointsSnapshot | null {
+/**
+ * 🛑 A file from a different API base is a cold cache (M1) — live health figures
+ * from one base say nothing about another, so after `providers.json` moves the base
+ * they are neither served fresh nor as stale-on-error.
+ */
+function readCache(
+  cachePath: string,
+  slug: string,
+  baseUrl: string,
+): OpenRouterEndpointsSnapshot | null {
   try {
     const parsed = asRecord(JSON.parse(fs.readFileSync(cachePath, "utf8")));
     if (!parsed || !Array.isArray(parsed.endpoints)) {
       return null;
     }
+    const stamped =
+      typeof parsed.baseUrl === "string" ? parsed.baseUrl : DEFAULT_OPENROUTER_BASE_URL;
+    if (stamped !== baseUrl) {
+      return null;
+    }
     return {
+      baseUrl,
       slug: typeof parsed.slug === "string" ? parsed.slug : slug,
       fetchedAt:
         typeof parsed.fetchedAt === "string" ? parsed.fetchedAt : new Date(0).toISOString(),

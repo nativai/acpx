@@ -3,7 +3,8 @@
 // time. Responsibilities:
 //   1. POST /v1/messages* — rewrite the `model` field from Claude Code's
 //      internal alias (e.g. claude-opus-4-8[1m]) to the configured OR model id,
-//      then forward to openrouter.ai with the real API key injected.
+//      then forward to the configured OpenRouter-compatible base (OR_UPSTREAM_BASE)
+//      with the real API key injected.
 //   2. GET /v1/models — return a fake Anthropic-format models list containing
 //      common Claude aliases so Claude Code's local model-validation passes
 //      even though ANTHROPIC_BASE_URL points here instead of Anthropic.
@@ -16,8 +17,10 @@
 //      buffering it.
 //   5. Drop per-message `output_config` (per-turn effort) that OpenRouter rejects
 //      for non-Anthropic providers (brick 92121ff9); top-level effort is kept.
-// Reads config from env: OR_MODEL, OPENROUTER_API_KEY, OR_REASONING_EFFORT,
-// OR_PROVIDER, OR_ATTRIBUTION_LOG, OR_UPSTREAM_HOST.
+//   6. POST /v1/messages/count_tokens — answered LOCALLY with an estimate, never
+//      forwarded (M1, brick 9a6b5469). See COUNT_TOKENS below.
+// Reads config from env: OR_MODEL, OPENROUTER_API_KEY, OR_UPSTREAM_BASE,
+// OR_REASONING_EFFORT, OR_PROVIDER, OR_ATTRIBUTION_LOG.
 // On startup writes "PORT=<n>\n" to stdout so the caller learns the bound port.
 export const OPENROUTER_SHIM_CODE = `
 import fs from 'node:fs'
@@ -28,8 +31,9 @@ const API_KEY           = process.env.OPENROUTER_API_KEY
 const MODEL             = process.env.OR_MODEL
 const REASONING_EFFORT  = process.env.OR_REASONING_EFFORT || null
 const ATTRIBUTION_LOG   = process.env.OR_ATTRIBUTION_LOG || null
-if (!API_KEY || !MODEL) {
-  process.stderr.write('[or-shim] OPENROUTER_API_KEY and OR_MODEL are required\\n')
+const UPSTREAM_BASE     = process.env.OR_UPSTREAM_BASE
+if (!API_KEY || !MODEL || !UPSTREAM_BASE) {
+  process.stderr.write('[or-shim] OPENROUTER_API_KEY, OR_MODEL and OR_UPSTREAM_BASE are required\\n')
   process.exit(1)
 }
 
@@ -45,20 +49,19 @@ try {
   process.stderr.write('[or-shim] OR_PROVIDER is not valid JSON; continuing with no provider policy\\n')
 }
 
-// TEST-ONLY UPSTREAM OVERRIDE (HoD ruling R-5). The shim is the only component
-// that sees the body OpenRouter actually receives, and it used to hardcode its
-// host — so the Claude path could only ever be checked by INFERENCE from the
-// reply. Pointing this at a capture server is what makes "the correct provider
-// object reached OpenRouter" an assertion rather than a belief. A bare host
-// keeps https (production, unchanged); a full origin lets a test use http.
-const UPSTREAM = (() => {
-  const raw = (process.env.OR_UPSTREAM_HOST || 'openrouter.ai').trim()
-  return new URL(raw.includes('://') ? raw : 'https://' + raw)
-})()
+// THE UPSTREAM IS A FULL API BASE, /api/v1 INCLUDED, HANDED IN BY acpx (M1).
+// acpx resolves it from ~/.acpx/providers.json (resolveOpenRouterBaseUrl) and
+// sets it on this child's env EXPLICITLY, after spreading its own env, so an
+// inherited value can never stand in for the box's setting. There is no default
+// here on purpose: a shim that silently fell back to a hardcoded host would bypass
+// a configured gateway with no error. Tests point it at a capture server through
+// the same spawn option production uses — there is no test-only variable.
+// (Replaces the R-5 OR_UPSTREAM_HOST seam: a bare host with /api/v1 fixed here.)
+const UPSTREAM = new URL(UPSTREAM_BASE.trim().replace(/\\/+$/, ''))
 const OR_HOST = UPSTREAM.host
 const OR_TRANSPORT = UPSTREAM.protocol === 'http:' ? http : https
 const OR_PORT = UPSTREAM.port || (UPSTREAM.protocol === 'http:' ? 80 : 443)
-const OR_BASE = '/api/v1'
+const OR_BASE = UPSTREAM.pathname.replace(/\\/+$/, '')
 
 // One NDJSON line per upstream response: WHO ACTUALLY SERVED IT.
 //
@@ -142,6 +145,53 @@ const FAKE_MODELS_RESPONSE = JSON.stringify({
   last_id: CLAUDE_MODEL_IDS[CLAUDE_MODEL_IDS.length - 1],
 })
 
+// POST /v1/messages/count_tokens IS ANSWERED HERE, WITH NO UPSTREAM CALL (M1).
+// It used to match the '/messages' PREFIX and be rewritten into a full, BILLED
+// POST /messages — a real generation, recorded as a real call, to answer a
+// question about size. Neither OpenRouter nor the phase-1 gateway serves a
+// counting route, so forwarding it as-is would only 404.
+//
+// The estimate, deterministic and documented:
+//   input_tokens = ceil(B / 4)
+//   B = UTF-8 byte length of every STRING VALUE found by walking the request's
+//       'system', 'messages' and 'tools' fields (object keys are not counted),
+//       skipping the 'data' of any base64 source block ({type:'base64', data}).
+// It is an estimate, not the model's tokenizer — Claude Code uses the answer for
+// context accounting, where a stable, roughly-right number beats a billed call.
+// An unparseable body is a 400 in Anthropic's error shape, never a forward.
+function countTextBytes(value) {
+  if (typeof value === 'string') { return Buffer.byteLength(value, 'utf8') }
+  if (Array.isArray(value)) { return value.reduce((sum, item) => sum + countTextBytes(item), 0) }
+  if (value && typeof value === 'object') {
+    let sum = 0
+    for (const [key, item] of Object.entries(value)) {
+      if (key === 'data' && value.type === 'base64') { continue }
+      sum += countTextBytes(item)
+    }
+    return sum
+  }
+  return 0
+}
+function estimateInputTokens(obj) {
+  const bytes = countTextBytes(obj.system) + countTextBytes(obj.messages) + countTextBytes(obj.tools)
+  return Math.ceil(bytes / 4)
+}
+function answerCountTokens(body, res) {
+  let reply
+  let status = 200
+  try {
+    const obj = JSON.parse(body.toString('utf8'))
+    if (!obj || typeof obj !== 'object') { throw new Error('body is not a JSON object') }
+    reply = { input_tokens: estimateInputTokens(obj) }
+  } catch (err) {
+    status = 400
+    reply = { type: 'error', error: { type: 'invalid_request_error', message: 'count_tokens: ' + (err && err.message ? err.message : 'invalid body') } }
+  }
+  const buf = Buffer.from(JSON.stringify(reply), 'utf8')
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(buf.length) })
+  res.end(buf)
+}
+
 const server = http.createServer((req, res) => {
   const chunks = []
   req.on('data', chunk => chunks.push(chunk))
@@ -155,12 +205,19 @@ const server = http.createServer((req, res) => {
     }
 
     let body = Buffer.concat(chunks)
-    // Map /v1/* → /api/v1/* (OR_BASE already contains /api/v1).
-    // Strip query string from /v1/messages requests — OpenRouter doesn't
-    // accept Anthropic beta params (?beta=true etc).
+    // Map /v1/* → <base>/* (OR_BASE is the configured base's path, /api/v1 for
+    // OpenRouter). Strip query string from /v1/messages requests — OpenRouter
+    // doesn't accept Anthropic beta params (?beta=true etc).
     const rawPath = req.url ?? '/'
     let fwdPath = rawPath.startsWith('/v1/') ? rawPath.slice(3) : rawPath
-    if (req.method === 'POST' && fwdPath.startsWith('/messages')) {
+    // ⚠️ EXACT ROUTE MATCH, NOT A PREFIX (M1). A prefix collapsed EVERY POST under
+    // /messages — count_tokens included — into a billed /messages generation.
+    const route = fwdPath.split('?')[0]
+    if (req.method === 'POST' && route === '/messages/count_tokens') {
+      answerCountTokens(body, res)
+      return
+    }
+    if (req.method === 'POST' && route === '/messages') {
       fwdPath = '/messages'  // drop query string
       try {
         const obj = JSON.parse(body.toString('utf8'))

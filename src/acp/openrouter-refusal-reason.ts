@@ -51,6 +51,7 @@
  * that spends least of the budget that is throttling us.
  */
 
+import { resolveOpenRouterBaseUrl } from "../config/providers.js";
 import { resolveOpenRouterBoxCredential } from "./openrouter-routing.js";
 
 /** One token, no streaming: the cheapest request that can still be refused. */
@@ -67,7 +68,10 @@ const PROBE_BODY = {
  */
 const PROBE_TIMEOUT_MS = 10_000;
 
-const OPENROUTER_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions";
+/** `POST <base>/chat/completions` — the base from the same providers.json as the key. */
+export function openRouterCompletionsUrl(baseUrl: string): string {
+  return `${baseUrl}/chat/completions`;
+}
 
 /**
  * pi's wording for a turn its idle bound cut. Matched loosely and case-insensitively
@@ -207,6 +211,12 @@ export type RefusalProbeDeps = {
    * is worse than none, because it makes the test LOOK hermetic.
    */
   resolveKey?: (env: NodeJS.ProcessEnv) => string | undefined;
+  /**
+   * The API base, injectable for the same reason as `resolveKey`: the default
+   * reads the PROCESS's `providers.json` (the file the key comes from), which a
+   * scoped `env` does not move.
+   */
+  resolveBaseUrl?: () => string;
 };
 
 /**
@@ -236,7 +246,8 @@ export async function probeOpenRouterRefusal(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(OPENROUTER_COMPLETIONS_URL, {
+    const baseUrl = (deps.resolveBaseUrl ?? (() => resolveOpenRouterBaseUrl()))();
+    const response = await fetchImpl(openRouterCompletionsUrl(baseUrl), {
       method: "POST",
       headers: {
         // The key is never logged anywhere in this module.

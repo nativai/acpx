@@ -19,6 +19,7 @@ import {
   PI_ROUTING_EXTENSION_CODE,
   PI_ROUTING_EXTENSION_FILENAME,
 } from "../config/pi-routing-extension-code.js";
+import { resolveOpenRouterBaseUrl } from "../config/providers.js";
 import { PiForkSourceShortReadError, PiSessionStoreUnwritableError } from "../errors.js";
 import { deriveBilling } from "../models/catalogue.js";
 import {
@@ -1097,6 +1098,11 @@ function writePiConfigDir(
     boxAgentDir,
     input.env,
     input.provisionModelId ? stripProviderPrefix(input.provisionModelId) : undefined,
+    // M1: the SAME providers.json pi's auth.json command reads the key from, so
+    // the key and the base it is sent to can never come from two different files.
+    resolveOpenRouterBaseUrl(
+      input.providersPath !== undefined ? { providersPath: input.providersPath } : undefined,
+    ),
     files,
   );
   writePiStallPolicyAndDefaultModel(dir, files);
@@ -1758,10 +1764,13 @@ function writePiStallPolicyAndDefaultModel(dir: string, files: string[]): void {
  * route and 404s. The merge is BY ID, so patching the copied entry REPAIRS the
  * bundled one rather than adding a second.
  */
-function repairAnthropicBaseUrls(models: PiCatalogueModel[]): void {
+function repairAnthropicBaseUrls(models: PiCatalogueModel[], baseUrl: string): void {
   for (const model of models) {
-    if (model.api === "anthropic-messages" && model.baseUrl === OPENROUTER_API_BASE_NO_V1) {
-      model.baseUrl = OPENROUTER_API_BASE;
+    // M1: repaired ONTO THE CONFIGURED BASE, not onto openrouter.ai — a row
+    // patched to the public host would bypass a configured gateway for exactly
+    // the 15 Anthropic models. The MATCH stays on pi's own shipped value.
+    if (model.api === "anthropic-messages" && model.baseUrl === PI_SHIPPED_OPENROUTER_BASE_NO_V1) {
+      model.baseUrl = baseUrl;
     }
   }
 }
@@ -1796,6 +1805,8 @@ function writePiModelProvisioning(
   /** `undefined` ⇒ the session named no model. There is nothing to provision, but
    *  the repair is still written; see the call site. */
   modelId: string | undefined,
+  /** The OpenRouter API base (`resolveOpenRouterBaseUrl`), `/api/v1` included. */
+  baseUrl: string,
   files: string[],
 ): void {
   // The knowledge read comes FIRST when a model is named: a read whose refresh
@@ -1808,7 +1819,7 @@ function writePiModelProvisioning(
   // The overlay is parsed fresh from disk on every call, so mutating the
   // entries here cannot reach anything else.
   const boxModels = resolvePiOverlayModels(boxAgentDir, env);
-  repairAnthropicBaseUrls(boxModels);
+  repairAnthropicBaseUrls(boxModels, baseUrl);
 
   if (modelId === undefined) {
     // Never pays `readPiAdvertisedModelIds` (a ~1-2 s spawn on a cold cache): a
@@ -1819,7 +1830,7 @@ function writePiModelProvisioning(
     // Anthropic `baseUrl` repair is not (see the call site): a session created
     // without `--model` can still `session/set_model` onto any model pi offers,
     // and would then be the one case this brick's fix did not cover.
-    writePiModelsConfig(dir, undefined, boxModels, env, files);
+    writePiModelsConfig(dir, undefined, boxModels, env, baseUrl, files);
     return;
   }
 
@@ -1845,9 +1856,9 @@ function writePiModelProvisioning(
   // `undefined`, `cost` becomes zeros and `contextWindow` becomes 128 000), just
   // as a same-id store entry replaces pi's real row. `undefined` here therefore
   // means "pi has a better entry than anything acpx could write".
-  const provisioned = alreadyKnown ? undefined : buildPiCatalogueEntry(modelId, env);
+  const provisioned = alreadyKnown ? undefined : buildPiCatalogueEntry(modelId, env, baseUrl);
 
-  writePiModelsConfig(dir, provisioned, boxModels, env, files);
+  writePiModelsConfig(dir, provisioned, boxModels, env, baseUrl, files);
   writePiModelsStore(dir, boxModels, provisioned, files);
 }
 
@@ -1890,6 +1901,7 @@ function writePiModelsConfig(
   provisioned: PiCatalogueModel | undefined,
   boxModels: PiCatalogueModel[],
   env: NodeJS.ProcessEnv,
+  baseUrl: string,
   files: string[],
 ): void {
   const openrouter: {
@@ -1898,7 +1910,12 @@ function writePiModelsConfig(
     models?: PiCatalogueModel[];
     modelOverrides?: Record<string, PiModelOverride>;
   } = {
-    baseUrl: OPENROUTER_API_BASE,
+    // M1: the configured base. pi's `applyModelsJson` puts a provider-level
+    // `baseUrl` on EVERY openrouter model it composes (bundled and store rows;
+    // pi 0.84.4 `dist/core/provider-composer.js:96-99`), and the provider id stays
+    // `openrouter`, which is what keeps pi's OpenRouter-only request fields on
+    // (`isOpenRouter = provider === "openrouter" || …`).
+    baseUrl,
   };
   if (provisioned) {
     openrouter.models = [piModelDefinition(provisioned)];
@@ -2130,8 +2147,12 @@ function writePiModelsStore(
   files.push(storePath);
 }
 
-const OPENROUTER_API_BASE = "https://openrouter.ai/api/v1";
-const OPENROUTER_API_BASE_NO_V1 = "https://openrouter.ai/api";
+/**
+ * pi's OWN shipped value on its 15 broken `anthropic-messages` openrouter rows —
+ * a value to RECOGNISE, never one to send to. Every base acpx writes comes from
+ * `resolveOpenRouterBaseUrl()`.
+ */
+const PI_SHIPPED_OPENROUTER_BASE_NO_V1 = "https://openrouter.ai/api";
 
 /** pi's fallbacks for a model whose real values acpx does not know. Named so the
  *  two "we are guessing" sites are visible instead of buried in a literal. */
@@ -2217,13 +2238,19 @@ function piCostFrom(billing: ModelBilling | undefined): PiEntryCost {
  * that renders the control, not to write a guess into pi's catalogue where it is
  * indistinguishable from the model's own declaration.
  */
-function buildPiCatalogueEntry(modelId: string, env: NodeJS.ProcessEnv): PiCatalogueModel {
-  const priced = lookupOpenRouterPricing(modelId, env);
+function buildPiCatalogueEntry(
+  modelId: string,
+  env: NodeJS.ProcessEnv,
+  baseUrl: string,
+): PiCatalogueModel {
+  const priced = lookupOpenRouterPricing(modelId, env, baseUrl);
   return {
     id: modelId,
     name: modelId,
     api: "openai-completions",
-    baseUrl: OPENROUTER_API_BASE,
+    // A `models.json` model definition's own `baseUrl` BEATS the provider-level one
+    // in pi (`modelFromJson`), so this must be the configured base too.
+    baseUrl,
     provider: "openrouter",
     // `priced === null` ⇒ acpx has no row and therefore no opinion; keep pi's
     // optimistic default rather than reading absence as a negative.
@@ -2243,6 +2270,7 @@ function buildPiCatalogueEntry(modelId: string, env: NodeJS.ProcessEnv): PiCatal
 function lookupOpenRouterPricing(
   modelId: string,
   env: NodeJS.ProcessEnv,
+  baseUrl: string,
 ): {
   billing: ModelBilling;
   contextLength: number | null;
@@ -2250,7 +2278,8 @@ function lookupOpenRouterPricing(
   reasons: boolean;
 } | null {
   // The SCOPED env, not the process's: see defaultCatalogueCachePath (brick ff298f02).
-  const snapshot = readOpenRouterCacheSync(defaultCatalogueCachePath(env));
+  // …and a cache filled from another base is cold (M1).
+  const snapshot = readOpenRouterCacheSync(defaultCatalogueCachePath(env), baseUrl);
   const row = snapshot?.models.find((model) => model.id === modelId);
   if (!row) {
     return null;

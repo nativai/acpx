@@ -68,17 +68,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  DEFAULT_OPENROUTER_BASE_URL,
   fingerprintCredential,
   loadBoxProviders,
   resolveBoxProviderKey,
+  resolveOpenRouterBaseUrl,
   type BoxProviderEntry,
   type BoxProviderLookupOptions,
 } from "../config/providers.js";
 import { writeFileReplacingSync } from "../temp-name.js";
 import type { CatalogueEntitlement } from "./types.js";
 
-/** The per-key endpoint. Answers to an ordinary key; no management credential. */
-export const OPENROUTER_MODELS_USER_URL = "https://openrouter.ai/api/v1/models/user";
+/** `GET <base>/models/user` — the per-key endpoint. Answers to an ordinary key; no management credential. */
+export function openRouterModelsUserUrl(baseUrl: string): string {
+  return `${baseUrl}/models/user`;
+}
 
 /** Same window the public catalogue uses — the allowed set changes only on a re-mint. */
 export const ENTITLEMENT_TTL_MS = 60 * 60 * 1000;
@@ -129,6 +133,8 @@ type EntitlementCacheFile = {
   fetchedAt: string;
   keyFingerprint: string;
   modelIds: string[];
+  /** The API base the set was read from (M1). Absent on a pre-M1 file ⇒ the default base. */
+  baseUrl?: string;
 };
 
 /**
@@ -193,6 +199,7 @@ function resolveOpenRouterKey(
 function readCache(
   cachePath: string,
   expectedFingerprint: string | undefined,
+  baseUrl: string,
 ): {
   snapshot: EntitlementCacheFile | null;
   reason: string | null;
@@ -213,7 +220,12 @@ function readCache(
   if (typeof parsed !== "object" || parsed === null) {
     return { snapshot: null, reason: `${cachePath} is not an object` };
   }
-  return validateCacheFile(parsed as Partial<EntitlementCacheFile>, cachePath, expectedFingerprint);
+  return validateCacheFile(
+    parsed as Partial<EntitlementCacheFile>,
+    cachePath,
+    expectedFingerprint,
+    baseUrl,
+  );
 }
 
 /** Shape + fingerprint validation. Split out for the complexity budget. */
@@ -221,6 +233,7 @@ function validateCacheFile(
   file: Partial<EntitlementCacheFile>,
   cachePath: string,
   expectedFingerprint: string | undefined,
+  baseUrl: string,
 ): { snapshot: EntitlementCacheFile | null; reason: string | null } {
   if (!Array.isArray(file.modelIds) || typeof file.keyFingerprint !== "string") {
     return { snapshot: null, reason: `${cachePath} is missing modelIds or keyFingerprint` };
@@ -234,11 +247,20 @@ function validateCacheFile(
       reason: "the cached allowed set belongs to a different OpenRouter key (re-minted?)",
     };
   }
+  // 🛑 Same rule, other axis (M1): the set a key is allowed is answered BY a base,
+  // so a set read from one base is not believed after providers.json moves it.
+  if ((file.baseUrl ?? DEFAULT_OPENROUTER_BASE_URL) !== baseUrl) {
+    return {
+      snapshot: null,
+      reason: "the cached allowed set was read from a different OpenRouter API base",
+    };
+  }
   return {
     snapshot: {
       fetchedAt: typeof file.fetchedAt === "string" ? file.fetchedAt : new Date(0).toISOString(),
       keyFingerprint: file.keyFingerprint,
       modelIds: file.modelIds.filter((id): id is string => typeof id === "string"),
+      baseUrl,
     },
     reason: null,
   };
@@ -282,9 +304,22 @@ export type EntitlementLoadOptions = BoxProviderLookupOptions & {
   offline?: boolean;
   now?: number;
   entry?: BoxProviderEntry | undefined;
-  /** Injected for tests. Receives the resolved key; returns the ids the key allows. */
-  fetchAllowed?: (key: string) => Promise<EntitlementSnapshot>;
+  /** The API base. Absent ⇒ {@link resolveOpenRouterBaseUrl} over the lookup options. */
+  baseUrl?: string;
+  /** Injected for tests. Receives the resolved key and base; returns the ids the key allows. */
+  fetchAllowed?: (key: string, baseUrl: string) => Promise<EntitlementSnapshot>;
 };
+
+/** The base this load is about — explicit, else the same file the key comes from. */
+function entitlementBaseUrl(options: EntitlementLoadOptions): string {
+  return (
+    options.baseUrl ??
+    resolveOpenRouterBaseUrl({
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+      ...(options.providersPath !== undefined ? { providersPath: options.providersPath } : {}),
+    })
+  );
+}
 
 /**
  * The allowed set from disk, **SYNCHRONOUSLY and with no network access** — the
@@ -302,7 +337,7 @@ export function readOpenRouterEntitlementSync(
   const ttlMs = options.ttlMs ?? ENTITLEMENT_TTL_MS;
   const now = options.now ?? Date.now();
   const fingerprint = openRouterKeyFingerprint(options);
-  const { snapshot, reason } = readCache(cachePath, fingerprint);
+  const { snapshot, reason } = readCache(cachePath, fingerprint, entitlementBaseUrl(options));
   if (snapshot === null) {
     return unknown(reason ?? `no cached OpenRouter allowed-model set at ${cachePath}`);
   }
@@ -332,8 +367,9 @@ export type EntitlementSnapshot = {
  */
 export async function fetchOpenRouterAllowedModels(
   key: string,
-  url = OPENROUTER_MODELS_USER_URL,
+  baseUrl: string = resolveOpenRouterBaseUrl(),
 ): Promise<EntitlementSnapshot> {
+  const url = openRouterModelsUserUrl(baseUrl);
   const response = await fetch(url, {
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers: { accept: "application/json", authorization: `Bearer ${key}` },
@@ -391,7 +427,8 @@ export async function loadOpenRouterEntitlement(
     return unknown("this box has no resolvable OpenRouter credential");
   }
   const fingerprint = fingerprintCredential(key);
-  const { snapshot, reason } = readCache(cachePath, fingerprint);
+  const baseUrl = entitlementBaseUrl(options);
+  const { snapshot, reason } = readCache(cachePath, fingerprint, baseUrl);
   if (servableWithoutRefresh(snapshot, options)) {
     return toEntitlement(snapshot, false, null);
   }
@@ -399,7 +436,7 @@ export async function loadOpenRouterEntitlement(
   if (withheld !== null) {
     return servedWithoutFetch(snapshot, reason, cachePath, withheld);
   }
-  return await refreshFromKey({ options, key, fingerprint, cachePath, snapshot });
+  return await refreshFromKey({ options, key, fingerprint, baseUrl, cachePath, snapshot });
 }
 
 /** A cache good enough to serve as-is. Split out for the complexity budget. */
@@ -418,14 +455,18 @@ async function refreshFromKey(params: {
   options: EntitlementLoadOptions;
   key: string;
   fingerprint: string;
+  baseUrl: string;
   cachePath: string;
   snapshot: EntitlementCacheFile | null;
 }): Promise<OpenRouterEntitlement> {
-  const fetchAllowed =
-    params.options.fetchAllowed ?? ((k: string) => fetchOpenRouterAllowedModels(k));
+  const fetchAllowed = params.options.fetchAllowed ?? fetchOpenRouterAllowedModels;
   try {
-    const fetched = await fetchAllowed(params.key);
-    const file: EntitlementCacheFile = { ...fetched, keyFingerprint: params.fingerprint };
+    const fetched = await fetchAllowed(params.key, params.baseUrl);
+    const file: EntitlementCacheFile = {
+      ...fetched,
+      keyFingerprint: params.fingerprint,
+      baseUrl: params.baseUrl,
+    };
     cacheOrWarn(params.cachePath, file);
     return toEntitlement(file, false, null);
   } catch (error) {

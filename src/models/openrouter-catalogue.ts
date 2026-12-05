@@ -1,17 +1,27 @@
 /**
  * The OpenRouter model list: fetch, cache, stale-on-error.
  *
- * `https://openrouter.ai/api/v1/models` is PUBLIC and needs no key (C4 §7.1) —
- * no credential goes anywhere near this module, deliberately: a box's OpenRouter
- * key is B1's concern and the catalogue must keep working on a box that has none.
+ * `<base>/models` is PUBLIC and needs no key (C4 §7.1) — no credential goes
+ * anywhere near this module, deliberately: a box's OpenRouter key is B1's concern
+ * and the catalogue must keep working on a box that has none. `<base>` is
+ * `resolveOpenRouterBaseUrl()` (default `https://openrouter.ai/api/v1`); only the
+ * base is read from `providers.json`, never the key.
  */
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  DEFAULT_OPENROUTER_BASE_URL,
+  resolveOpenRouterBaseUrl,
+  type BoxProviderLookupOptions,
+} from "../config/providers.js";
 import { writeFileReplacingSync } from "../temp-name.js";
 
-export const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models";
+/** `GET <base>/models` — the public catalogue. */
+export function openRouterModelsUrl(baseUrl: string): string {
+  return `${baseUrl}/models`;
+}
 
 /** C4 §7.1 option 2: "TTL 1 h … never on dropdown open". */
 export const CATALOGUE_TTL_MS = 60 * 60 * 1000;
@@ -45,6 +55,12 @@ export type OpenRouterSnapshot = {
   /** ISO-8601 of the fetch these rows came from. */
   fetchedAt: string;
   models: OpenRouterRawModel[];
+  /**
+   * The API base these rows were fetched from. Stamped on every write; a cache
+   * written before M1 carries none and is read as the default base's — the only
+   * base that existed then.
+   */
+  baseUrl?: string;
 };
 
 export type OpenRouterLoadResult = {
@@ -89,7 +105,31 @@ export function defaultCatalogueCachePath(env: NodeJS.ProcessEnv = process.env):
   );
 }
 
-function readCache(cachePath: string): OpenRouterSnapshot | null {
+/**
+ * The cache file, validated — or `null`.
+ *
+ * 🛑 **A CACHE FROM ANOTHER BASE IS A COLD CACHE (M1).** Rows fetched from one
+ * OpenRouter-compatible base say nothing about what another serves or what it
+ * charges, so after `providers.json` moves the base the old rows must not be
+ * served — not as fresh, not as stale-on-error, not to the price readers. The file
+ * stays where it is and is simply not believed; the next fetch overwrites it.
+ */
+/** The file's top-level shape. Split out of `readCache` for the complexity budget. */
+function isSnapshotShaped(parsed: unknown): parsed is OpenRouterSnapshot {
+  return (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    "models" in parsed &&
+    Array.isArray((parsed as OpenRouterSnapshot).models)
+  );
+}
+
+/** Whether a parsed cache was filled from `baseUrl`. Unstamped (pre-M1) ⇒ the default base. */
+function fromBase(snapshot: OpenRouterSnapshot, baseUrl: string): boolean {
+  return (snapshot.baseUrl ?? DEFAULT_OPENROUTER_BASE_URL) === baseUrl;
+}
+
+function readCache(cachePath: string, baseUrl: string): OpenRouterSnapshot | null {
   let raw: string;
   try {
     raw = fs.readFileSync(cachePath, "utf8");
@@ -98,20 +138,18 @@ function readCache(cachePath: string): OpenRouterSnapshot | null {
   }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      !("models" in parsed) ||
-      !Array.isArray((parsed as OpenRouterSnapshot).models)
-    ) {
+    if (!isSnapshotShaped(parsed)) {
       return null;
     }
-    const snapshot = parsed as OpenRouterSnapshot;
+    const snapshot = parsed;
+    if (!fromBase(snapshot, baseUrl)) {
+      return null;
+    }
     const models = snapshot.models.filter(
       (model): model is OpenRouterRawModel =>
         typeof model === "object" && model !== null && typeof model.id === "string",
     );
-    return { fetchedAt: snapshot.fetchedAt ?? new Date(0).toISOString(), models };
+    return { fetchedAt: snapshot.fetchedAt ?? new Date(0).toISOString(), models, baseUrl };
   } catch {
     // A truncated or hand-mangled cache is a cold cache, never a crash: a
     // session create must not fail because this file is unreadable.
@@ -127,12 +165,13 @@ function readCache(cachePath: string): OpenRouterSnapshot | null {
  * spawn path (brick 6253611b) and needs the price of the model it is
  * provisioning without adding a network hop to every session create. `null` is a
  * cold cache, which such a caller must handle as "no price known", never as
- * "free".
+ * "free". A cache filled from a different base than `baseUrl` is cold too.
  */
 export function readOpenRouterCacheSync(
   cachePath = defaultCatalogueCachePath(),
+  baseUrl: string = resolveOpenRouterBaseUrl(),
 ): OpenRouterSnapshot | null {
-  return readCache(cachePath);
+  return readCache(cachePath, baseUrl);
 }
 
 /** Atomic tmp + rename — a reader never sees a half-written catalogue. */
@@ -147,8 +186,9 @@ function isFresh(snapshot: OpenRouterSnapshot, ttlMs: number, now: number): bool
 }
 
 export async function fetchOpenRouterModels(
-  url = OPENROUTER_MODELS_URL,
+  baseUrl: string = resolveOpenRouterBaseUrl(),
 ): Promise<OpenRouterSnapshot> {
+  const url = openRouterModelsUrl(baseUrl);
   const response = await fetch(url, {
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers: { accept: "application/json" },
@@ -170,10 +210,10 @@ export async function fetchOpenRouterModels(
       model !== null &&
       typeof (model as { id: unknown }).id === "string",
   );
-  return { fetchedAt: new Date().toISOString(), models };
+  return { fetchedAt: new Date().toISOString(), models, baseUrl };
 }
 
-export type LoadOptions = {
+export type LoadOptions = BoxProviderLookupOptions & {
   cachePath?: string;
   ttlMs?: number;
   /** Force a fetch even when the cache is fresh (`--refresh`). */
@@ -181,7 +221,10 @@ export type LoadOptions = {
   /** Never touch the network — the session-create path (C4 §7.1 option 3). */
   offline?: boolean;
   now?: number;
-  fetchModels?: () => Promise<OpenRouterSnapshot>;
+  /** The API base. Absent ⇒ {@link resolveOpenRouterBaseUrl} over the lookup options. */
+  baseUrl?: string;
+  /** Injected in tests. Receives the resolved base. */
+  fetchModels?: (baseUrl: string) => Promise<OpenRouterSnapshot>;
 };
 
 /**
@@ -197,15 +240,24 @@ function resolveLoadOptions(options: LoadOptions) {
     cachePath: options.cachePath ?? defaultCatalogueCachePath(),
     ttlMs: options.ttlMs ?? CATALOGUE_TTL_MS,
     now: options.now ?? Date.now(),
+    baseUrl: options.baseUrl ?? resolveOpenRouterBaseUrl(providerLookup(options)),
     fetchModels: options.fetchModels ?? fetchOpenRouterModels,
+  };
+}
+
+/** Only the fields `loadBoxProviders` reads — `LoadOptions` is often a wider object. */
+function providerLookup(options: LoadOptions): BoxProviderLookupOptions {
+  return {
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(options.providersPath !== undefined ? { providersPath: options.providersPath } : {}),
   };
 }
 
 export async function loadOpenRouterCatalogue(
   options: LoadOptions = {},
 ): Promise<OpenRouterLoadResult> {
-  const { cachePath, ttlMs, now, fetchModels } = resolveLoadOptions(options);
-  const cached = readCache(cachePath);
+  const { cachePath, ttlMs, now, baseUrl, fetchModels } = resolveLoadOptions(options);
+  const cached = readCache(cachePath, baseUrl);
   const fresh = cached !== null && isFresh(cached, ttlMs, now);
 
   if (options.offline === true) {
@@ -218,7 +270,8 @@ export async function loadOpenRouterCatalogue(
   }
 
   try {
-    const fetched = await fetchModels();
+    // Stamped with the base it was asked for, whatever the fetcher returned.
+    const fetched = { ...(await fetchModels(baseUrl)), baseUrl };
     cacheOrWarn(cachePath, fetched);
     return { snapshot: fetched, stale: false, error: null };
   } catch (error) {
