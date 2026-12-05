@@ -313,6 +313,30 @@ export function resolveBoxProviderKey(
   return entry.apiKey;
 }
 
+/**
+ * The credential a SESSION is served with: the entry's literal `apiKey` ONLY — never
+ * `apiKeyEnv`, never an ambient variable (the KEY's two-scope split, O2 residual,
+ * brick 7fb0db6b; the same pattern as `resolveOpenRouterBaseUrl` vs
+ * `resolveOpenRouterLookupBaseUrl`).
+ *
+ * 🛑 WHY: an env-sourced key is read from the environment of the process serving the
+ * session, and that environment can be a CALLER's — an owner it cold-started (stripped
+ * since R1) or the caller's own process serving the session in-process (a flow's
+ * direct send, `sessions new`, `exec`). Either way the caller's own key would serve
+ * someone else's turns, on the caller's OpenRouter account. A literal in the box file
+ * is the box's, whoever runs the process. {@link resolveBoxProviderKey} (with
+ * `apiKeyEnv` and, in the routing module, the ambient fallback) is for the CLI's own
+ * lookups only.
+ *
+ * ⚠️ CONSEQUENCE, ACCEPTED: a box whose `openrouter` entry has only an env-sourced key
+ * (`apiKeyEnv`, or no entry and an ambient `OPENROUTER_API_KEY`) gets NO session
+ * service. None does today — all five boxes hold a literal `apiKey` (measured
+ * 2026-12-05).
+ */
+export function resolveBoxProviderSessionKey(entry: BoxProviderEntry): string | undefined {
+  return entry.apiKey;
+}
+
 function warnIgnoredApiKeyEnv(entry: BoxProviderEntry, warn: (message: string) => void): void {
   const provider = entry.name;
   const key = `${provider} ${entry.apiKeyEnv}`;
@@ -411,8 +435,7 @@ export function describeBoxProviders(
   options?: BoxProviderLookupOptions & { now?: Date },
 ): BoxProviderStatus[] {
   const now = options?.now ?? new Date();
-  const sourceEnv = options?.env ?? process.env;
-  return loadBoxProviders(options).providers.map((entry) => describeEntry(entry, now, sourceEnv));
+  return loadBoxProviders(options).providers.map((entry) => describeEntry(entry, now));
 }
 
 /**
@@ -453,13 +476,10 @@ function expiryOf(
   };
 }
 
-function describeEntry(
-  entry: BoxProviderEntry,
-  now: Date,
-  sourceEnv: NodeJS.ProcessEnv,
-): BoxProviderStatus {
+function describeEntry(entry: BoxProviderEntry, now: Date): BoxProviderStatus {
   const expiry = expiryOf(entry.expiresAt, now);
-  const resolved = resolveBoxProviderKey(entry, sourceEnv);
+  // `hasCredential` answers "can a SESSION be served" — the literal only (two-scope split).
+  const resolved = resolveBoxProviderSessionKey(entry);
   const status: BoxProviderStatus = {
     name: entry.name,
     env: entry.env,

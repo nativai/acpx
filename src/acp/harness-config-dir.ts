@@ -1143,7 +1143,7 @@ function writePiConfigDir(
  */
 function writePiAuthFileFailOpen(dir: string, input: HarnessConfigDirInput, files: string[]): void {
   try {
-    const authPath = writePiAuthFile(dir, input.env, input.providersPath);
+    const authPath = writePiAuthFile(dir, input.providersPath);
     if (authPath) {
       files.push(authPath);
     }

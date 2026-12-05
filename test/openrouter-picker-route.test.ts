@@ -8,6 +8,7 @@ import {
   harnessRoutesModelViaShim,
   openRouterBoxCredentialMissing,
   resolveOpenRouterBoxCredential,
+  resolveOpenRouterLookupCredential,
   resolveOpenRouterRoute,
   resolveOpenRouterRouteModel,
 } from "../src/acp/openrouter-routing.js";
@@ -254,19 +255,28 @@ test("the box credential is FILE-FIRST, and names its origin without its value",
   assert.equal(resolved?.key, "fixture-file-key", "the FILE wins over the ambient variable");
 });
 
-test("with no provider entry the ambient variable is the last resort, then it refuses", (t) => {
+test("with no provider entry the ambient variable serves CLI LOOKUPS only; a session is refused", (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "acpx-l7-providers-"));
   t.after(() => removeTempHomeSync(home));
   const absent = path.join(home, ".acpx", "providers.json");
 
-  const ambient = resolveOpenRouterBoxCredential({
+  // The KEY's two-scope split (O2 residual): the ambient last resort is a LOOKUP-scope form.
+  const ambient = resolveOpenRouterLookupCredential({
     providersPath: absent,
     env: { OPENROUTER_API_KEY: "fixture-ambient-key" },
   });
   assert.equal(ambient?.origin, "environment");
   assert.equal(ambient?.key, "fixture-ambient-key");
+  // …and never serves a session: the picker route's resolver ignores it.
+  assert.equal(
+    resolveOpenRouterBoxCredential({
+      providersPath: absent,
+      env: { OPENROUTER_API_KEY: "fixture-ambient-key" },
+    }),
+    undefined,
+  );
 
-  assert.equal(resolveOpenRouterBoxCredential({ providersPath: absent, env: {} }), undefined);
+  assert.equal(resolveOpenRouterLookupCredential({ providersPath: absent, env: {} }), undefined);
   const refusal = openRouterBoxCredentialMissing("some-vendor/some-model");
   assert.match(refusal.message, /providers\.json/);
   assert.equal(refusal.detailCode, "OPENROUTER_BOX_CREDENTIAL_MISSING");

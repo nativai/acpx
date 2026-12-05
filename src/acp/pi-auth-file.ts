@@ -1,10 +1,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  ALLOWED_API_KEY_ENV_NAMES,
   boxProvidersPath,
   loadBoxProviders,
-  resolveBoxProviderKey,
+  resolveBoxProviderSessionKey,
 } from "../config/providers.js";
 
 // pi's box OpenRouter credential — through its `auth.json`, never the environment
@@ -35,15 +34,14 @@ import {
 const OPENROUTER_PROVIDER = "openrouter";
 
 /**
- * Prints the box key on stdout. Mirrors `resolveBoxProviderKey`'s precedence
- * (`apiKeyEnv` beats a literal `apiKey`) AND ITS NAME ALLOWLIST (O2), evaluated
- * against pi's own environment.
+ * Prints the box key on stdout: the entry's literal `apiKey` ONLY — mirroring
+ * `resolveBoxProviderSessionKey`, because a pi turn SERVES A SESSION (the KEY's two-scope
+ * split, O2 residual). `apiKeyEnv` and pi's environment are never consulted.
  *
- * 🛑 THE ALLOWLIST MUST BE HERE TOO, NOT ONLY IN `resolveBoxProviderKey`. pi runs this
- * command itself, at every pi start, reading `providers.json` as it is THEN — an
- * agent that rewrote `apiKeyEnv` after acpx wrote `auth.json` would otherwise have pi
- * send any secret in pi's environment as its Bearer token. The list is embedded from
- * {@link ALLOWED_API_KEY_ENV_NAMES}, the single source.
+ * 🛑 IT MUST BE LITERAL-ONLY HERE TOO, NOT ONLY IN THE TS PRE-CHECK. pi runs this command
+ * itself, at every pi start, reading `providers.json` as it is THEN — an agent that wrote
+ * an `apiKeyEnv` after acpx wrote `auth.json` would otherwise have pi send whatever that
+ * variable holds in pi's environment as its Bearer token.
  *
  * Plain CommonJS for `node -e`; contains no single quote so the shell quoting below
  * stays trivially correct.
@@ -51,8 +49,7 @@ const OPENROUTER_PROVIDER = "openrouter";
 const READ_KEY_SCRIPT =
   `const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));` +
   `const e=(f.providers||{})[${JSON.stringify(OPENROUTER_PROVIDER)}]||{};` +
-  `const v=${JSON.stringify(ALLOWED_API_KEY_ENV_NAMES)}.includes(e.apiKeyEnv)&&process.env[e.apiKeyEnv];` +
-  `process.stdout.write(String(v&&v.trim()?v:e.apiKey||"").trim())`;
+  `process.stdout.write(String(e.apiKey||"").trim())`;
 
 /** POSIX single-quote: the only shell quoting that needs no further escaping. */
 function shellQuote(value: string): string {
@@ -94,22 +91,21 @@ function readAuthEntries(authPath: string): Record<string, unknown> {
  * Ensure `<dir>/auth.json` carries the box OpenRouter credential as a command
  * reference. Idempotent: the same spawn input writes the same bytes.
  *
- * Writes NOTHING when the box declares no `openrouter` provider, or declares one
- * whose credential does not resolve against `env` (the agent env the command will
- * run in) — an entry whose command prints nothing would only replace pi's own
- * "no key" error with a less clear one.
+ * Writes NOTHING when the box declares no `openrouter` provider, or declares one with
+ * no literal `apiKey` — the only form a session is served with (the KEY's two-scope
+ * split; `resolveBoxProviderSessionKey`) — since an entry whose command prints nothing
+ * would only replace pi's own "no key" error with a less clear one.
  *
  * @returns the path written, or `undefined` when nothing was written.
  */
 export function writePiAuthFile(
   dir: string,
-  env: NodeJS.ProcessEnv,
   providersPath: string = boxProvidersPath(),
 ): string | undefined {
   const entry = loadBoxProviders({ providersPath }).providers.find(
     (provider) => provider.name === OPENROUTER_PROVIDER,
   );
-  if (!entry || resolveBoxProviderKey(entry, env) === undefined) {
+  if (!entry || resolveBoxProviderSessionKey(entry) === undefined) {
     return undefined;
   }
   const authPath = join(dir, "auth.json");

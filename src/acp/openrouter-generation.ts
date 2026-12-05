@@ -45,7 +45,7 @@
 
 import {
   loadBoxProviders,
-  resolveBoxProviderKey,
+  resolveBoxProviderSessionKey,
   resolveOpenRouterBaseUrl,
   type BoxProviderLookupOptions,
 } from "../config/providers.js";
@@ -310,8 +310,9 @@ async function lookupWithRetries(
  * that is running and finding nothing.
  */
 function resolveLookupKey(options: ResolveTurnProviderOptions): string | undefined {
-  const env = options.env ?? process.env;
-  return nonEmpty(keyFromProvidersFile(options, env)) ?? nonEmpty(env.OPENROUTER_API_KEY);
+  // 🛑 SESSION-SERVING: the providers.json literal only — no apiKeyEnv, no ambient
+  // OPENROUTER_API_KEY (the KEY's two-scope split, `resolveBoxProviderSessionKey`).
+  return nonEmpty(keyFromProvidersFile(options, options.env ?? process.env));
 }
 
 /** Split out to keep {@link resolveLookupKey} under the repo's complexity ceiling. */
@@ -322,7 +323,7 @@ function keyFromProvidersFile(
   const entry = loadBoxProviders(providerLookup(options, env)).providers.find(
     (provider) => provider.name === OPENROUTER_SOURCE,
   );
-  return entry ? resolveBoxProviderKey(entry, env) : undefined;
+  return entry ? resolveBoxProviderSessionKey(entry) : undefined;
 }
 
 /** The same providers.json the key came from (`keyFromProvidersFile`). Split out for the complexity budget. */

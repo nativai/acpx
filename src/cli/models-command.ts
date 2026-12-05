@@ -20,7 +20,7 @@
 import { Command, InvalidArgumentError, Option } from "commander";
 import { resolveAcpxUiBaseUrl } from "../acp/auth-env.js";
 import { modelIdFormForHarnessId } from "../acp/harness-capabilities.js";
-import { resolveOpenRouterBoxCredential } from "../acp/openrouter-routing.js";
+import { resolveOpenRouterLookupCredential } from "../acp/openrouter-routing.js";
 import { warmCatalogueInBackground } from "../models/catalogue-warm.js";
 import {
   decorateFavorites,
@@ -657,7 +657,8 @@ async function handleShow(
  * providers" when the truth is "the read failed".
  */
 async function handleEndpoints(slug: string, flags: ModelsFlags): Promise<void> {
-  const credential = resolveOpenRouterBoxCredential();
+  // A CLI LOOKUP in this process — the env-sourced forms are honoured here only.
+  const credential = resolveOpenRouterLookupCredential();
   const result = await loadOpenRouterEndpoints(slug, credential?.key, {
     refresh: flags.refresh === true,
   });

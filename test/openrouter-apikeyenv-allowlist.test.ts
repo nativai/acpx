@@ -218,7 +218,7 @@ test("O2 · pi re-reads providers.json at start: apiKeyEnv rewritten AFTER auth.
   }
 });
 
-test("O2 · the ALLOWED name still works everywhere: resolver, status, pi command — no warning", () => {
+test("O2 · the ALLOWED name still works for the (lookup-scope) resolver — no warning; sessions and pi stay literal-only", () => {
   resetApiKeyEnvWarnings();
   const home = mkdtempSync(path.join(os.tmpdir(), "acpx-o2-allowed-"));
   try {
@@ -243,11 +243,12 @@ test("O2 · the ALLOWED name still works everywhere: resolver, status, pi comman
     assert.deepEqual(warnings, []);
     const [status] = describeBoxProviders({ providersPath, env: { OPENROUTER_API_KEY: "x" } });
     assert.equal(status?.hasCredential, true);
+    // A pi turn serves a session: the KEY's two-scope split gives it the literal only.
     assert.equal(
       runAsPi(piOpenRouterKeyCommand(providersPath), {
         OPENROUTER_API_KEY: "sk-or-v1-TESTONLY-INDIRECT",
       }),
-      "sk-or-v1-TESTONLY-INDIRECT",
+      LITERAL,
     );
   } finally {
     removeTempHomeSync(home);

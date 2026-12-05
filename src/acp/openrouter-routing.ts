@@ -38,6 +38,7 @@ import { loadProfileRegistry, type ProfileRegistry } from "../config/profiles.js
 import {
   loadBoxProviders,
   resolveBoxProviderKey,
+  resolveBoxProviderSessionKey,
   type BoxProviderLookupOptions,
 } from "../config/providers.js";
 import type { SubscriptionLookupOptions } from "../config/subscriptions.js";
@@ -378,17 +379,38 @@ export type OpenRouterBoxCredential = {
 };
 
 /**
- * The box's OpenRouter credential for the picker route.
+ * The box's OpenRouter credential for SERVING A SESSION — the picker route's shim and the
+ * refusal probe: the `providers.json` literal `apiKey` ONLY (`resolveBoxProviderSessionKey`).
  *
- * ⚠️ FILE FIRST. The shim's key is a credential the BOX owns, and **a rotated key never reaches an
- * already-running process** — an inherited `OPENROUTER_API_KEY` in a long-lived
- * queue owner is exactly the stale value that cost this programme a day on
- * 2026-09-06. Reading `providers.json` at spawn means the shim gets the key the
- * box actually holds now. The ambient variable is a last resort for a box that
- * declares no provider entry at all, and it is named in the returned `origin` so
- * a diagnostic can say WHICH — without ever holding the value.
+ * 🛑 NEVER `apiKeyEnv`, NEVER THE AMBIENT VARIABLE (the KEY's two-scope split, O2 residual,
+ * brick 7fb0db6b). An env-sourced key comes from the serving process's environment, which
+ * can be a caller's — a cold-started owner, or the caller's own process serving the session
+ * in-process (a flow's direct send, `sessions new`, `exec`) — so the caller's key would
+ * serve another session's turns. The CLI's own lookups use
+ * {@link resolveOpenRouterLookupCredential}.
+ *
+ * ⚠️ FILE ONLY, which also keeps the old "a rotated key never reaches an already-running
+ * process" property: an inherited `OPENROUTER_API_KEY` in a long-lived owner was exactly the
+ * stale value that cost this programme a day on 2026-09-06.
+ * ⚠️ Consequence, accepted: a box with only an env-sourced key gets no session service (none
+ * does today; all five hold a literal `apiKey`).
  */
 export function resolveOpenRouterBoxCredential(
+  options?: OpenRouterRouteOptions,
+): OpenRouterBoxCredential | undefined {
+  const entry = loadBoxProviders(providerLookup(options)).providers.find(
+    (provider) => provider.name === OPENROUTER_SOURCE,
+  );
+  const key = entry ? resolveBoxProviderSessionKey(entry) : undefined;
+  return entry && key ? { key, origin: "providers.json", envName: entry.env } : undefined;
+}
+
+/**
+ * The credential for THIS process's own CLI lookups (`acpx models endpoints`): the file —
+ * honouring an allowlisted `apiKeyEnv` — then the ambient `OPENROUTER_API_KEY` as a last
+ * resort, named in `origin` without the value. Never used to serve a session.
+ */
+export function resolveOpenRouterLookupCredential(
   options?: OpenRouterRouteOptions,
 ): OpenRouterBoxCredential | undefined {
   const sourceEnv = options?.env ?? process.env;
@@ -433,8 +455,8 @@ export function openRouterBoxCredentialMissing(
 ): OpenRouterBoxCredentialMissingError {
   return new OpenRouterBoxCredentialMissingError(
     `[acpx] --model "${routeModel}" is an OpenRouter model, but this box holds no OpenRouter ` +
-      `credential: ~/.acpx/providers.json declares no "${OPENROUTER_SOURCE}" entry and ` +
-      `OPENROUTER_API_KEY is unset.\n` +
+      `credential for sessions: ~/.acpx/providers.json has no "${OPENROUTER_SOURCE}" entry with a ` +
+      `literal apiKey (apiKeyEnv and OPENROUTER_API_KEY are honoured only by CLI lookups).\n` +
       `  run: acpx providers   (a box key is minted per box, never copied between boxes)`,
   );
 }

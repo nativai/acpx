@@ -208,3 +208,208 @@ test("R1 · a caller carrying its OWN key cold-starts another session's owner: t
     removeTempHomeSync(home);
   }
 });
+
+// ── the KEY's two-scope split: sessions take ONLY the providers.json literal ──────────────────
+//
+// Session-serving paths (the picker shim via startPickerShim, generation, refusal, pi) never read
+// `apiKeyEnv` or an ambient OPENROUTER_API_KEY — including a session served IN the caller's own
+// process, which no spawn strip can reach: a flow's direct send. Only the CLI's own lookups do.
+
+async function withProcessEnv<T>(
+  vars: Record<string, string | undefined>,
+  body: () => Promise<T>,
+): Promise<T> {
+  const saved = Object.fromEntries(Object.keys(vars).map((name) => [name, process.env[name]]));
+  for (const [name, value] of Object.entries(vars)) {
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
+  }
+  try {
+    return await body();
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
+}
+
+/** A flow's direct send, in THIS process, to a picker-route session — the caller's env is ours. */
+async function directSendAs(
+  label: string,
+  providers: Record<string, unknown> | undefined,
+  callerKey: string | undefined,
+): Promise<{ error: string | undefined; dump: Record<string, string> | undefined }> {
+  const home = mkdtempSync(path.join(os.tmpdir(), `acpx-split-${label}-`));
+  try {
+    const cwd = path.join(home, "work");
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(path.join(home, ".acpx"), { recursive: true });
+    if (providers !== undefined) {
+      writeFileSync(path.join(home, ".acpx", "providers.json"), JSON.stringify(providers), {
+        mode: 0o600,
+      });
+    }
+    const envDump = path.join(home, "adapter-env.json");
+    const agentCommand = claudeMock(home, envDump);
+    writeVictimRecord(home, `split-${label}`, agentCommand, cwd);
+    let error: string | undefined;
+    await withProcessEnv(
+      {
+        ACPX_STATE_HOME: home,
+        HOME: home,
+        ACPX_HARNESS_CONFIG_DIR_ROOT: path.join(home, "harness-config"),
+        OPENROUTER_API_KEY: callerKey,
+        ACPX_AUTH_OPENROUTER_API_KEY: undefined,
+      },
+      async () => {
+        const { sendSessionDirect } = await import("../src/cli/session/runtime.js");
+        const { createQuietCaptureOutput } = await import("../src/flows/runtime-support.js");
+        try {
+          await sendSessionDirect({
+            sessionId: `split-${label}`,
+            prompt: [{ type: "text", text: "echo split" }],
+            permissionMode: "approve-all",
+            outputFormatter: createQuietCaptureOutput().formatter,
+            timeoutMs: 30_000,
+          });
+        } catch (caught) {
+          error = caught instanceof Error ? caught.message : String(caught);
+        }
+      },
+    );
+    const dump = existsSync(envDump)
+      ? (JSON.parse(readFileSync(envDump, "utf8")) as Record<string, string>)
+      : undefined;
+    return { error, dump };
+  } finally {
+    removeTempHomeSync(home);
+  }
+}
+
+const R1_PROVIDERS = {
+  version: 1,
+  providers: { openrouter: { env: "OPENROUTER_API_KEY", apiKeyEnv: "OPENROUTER_API_KEY" } },
+};
+const R2_PROVIDERS = undefined; // no providers.json at all: the old ambient fallback
+
+for (const [label, providers] of [
+  ["R1 (apiKeyEnv, no literal)", R1_PROVIDERS],
+  ["R2 (no openrouter entry)", R2_PROVIDERS],
+] as const) {
+  test(`SPLIT · a flow's direct send under ${label}, the caller carrying its own key: refused, the key never serves the session`, async () => {
+    const { error, dump } = await directSendAs(
+      label.startsWith("R1") ? "r1" : "r2",
+      providers,
+      CALLER_KEY,
+    );
+    assert.ok(error, "the turn must not be served");
+    assert.match(error, /holds no OpenRouter credential/);
+    assert.equal(error.includes(CALLER_KEY), false);
+    assert.equal(dump?.ANTHROPIC_BASE_URL, undefined, "no shim was started for the session");
+    if (dump) {
+      assert.equal(JSON.stringify(dump).includes(CALLER_KEY), false);
+    }
+  });
+}
+
+test("SPLIT · CONTROL: the literal apiKey path is unchanged — a flow's direct send starts the shim and serves the turn", async () => {
+  const { error, dump } = await directSendAs(
+    "literal",
+    { version: 1, providers: { openrouter: { env: "OPENROUTER_API_KEY", apiKey: LITERAL_KEY } } },
+    CALLER_KEY,
+  );
+  assert.equal(error, undefined);
+  assert.match(dump?.ANTHROPIC_BASE_URL ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
+});
+
+test("SPLIT · session resolvers take only the literal; the lookup resolver still honours the env forms", async () => {
+  const { resolveOpenRouterBoxCredential, resolveOpenRouterLookupCredential } =
+    await import("../src/acp/openrouter-routing.js");
+  const { describeBoxProviders } = await import("../src/config/providers.js");
+  const { piOpenRouterKeyCommand } = await import("../src/acp/pi-auth-file.js");
+  const home = mkdtempSync(path.join(os.tmpdir(), "acpx-split-unit-"));
+  try {
+    const env = { OPENROUTER_API_KEY: CALLER_KEY };
+    const r1 = path.join(home, "r1.json");
+    writeFileSync(r1, JSON.stringify(R1_PROVIDERS));
+    const absent = path.join(home, "absent.json");
+    // Session scope: nothing under R1 or R2.
+    assert.equal(resolveOpenRouterBoxCredential({ providersPath: r1, env }), undefined);
+    assert.equal(resolveOpenRouterBoxCredential({ providersPath: absent, env }), undefined);
+    assert.equal(describeBoxProviders({ providersPath: r1, env })[0]?.hasCredential, false);
+    const { execSync } = await import("node:child_process");
+    const piKey = execSync(piOpenRouterKeyCommand(r1).slice(1), {
+      encoding: "utf8",
+      env,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    assert.equal(piKey, "", "pi's command never reads the env either");
+    // Lookup scope: R1 via the allowlisted apiKeyEnv, R2 via the ambient last resort.
+    assert.equal(resolveOpenRouterLookupCredential({ providersPath: r1, env })?.key, CALLER_KEY);
+    const ambient = resolveOpenRouterLookupCredential({ providersPath: absent, env });
+    assert.equal(ambient?.key, CALLER_KEY);
+    assert.equal(ambient?.origin, "environment");
+    // And the literal wins in both scopes.
+    const literal = path.join(home, "literal.json");
+    writeFileSync(
+      literal,
+      JSON.stringify({
+        version: 1,
+        providers: { openrouter: { env: "OPENROUTER_API_KEY", apiKey: LITERAL_KEY } },
+      }),
+    );
+    assert.equal(resolveOpenRouterBoxCredential({ providersPath: literal, env })?.key, LITERAL_KEY);
+    assert.equal(
+      resolveOpenRouterLookupCredential({ providersPath: literal, env: {} })?.key,
+      LITERAL_KEY,
+    );
+  } finally {
+    removeTempHomeSync(home);
+  }
+});
+
+test("SPLIT · the real CLI's `models endpoints` still honours the env-sourced key (R1, a listed stub base)", async () => {
+  const http = await import("node:http");
+  const { once } = await import("node:events");
+  const seen: (string | undefined)[] = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.headers.authorization);
+    req.on("data", () => {});
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: { endpoints: [] } }));
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  const base = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}/api/v1`;
+  const home = mkdtempSync(path.join(os.tmpdir(), "acpx-split-cli-"));
+  try {
+    writeProviders(home, { apiKeyEnv: "OPENROUTER_API_KEY", baseUrl: base });
+    const result = await runCli(
+      ["--format", "json", "models", "endpoints", "z-ai/glm-5.3-flash", "--refresh"],
+      home,
+      {
+        OPENROUTER_API_KEY: CALLER_KEY,
+        ACPX_OPENROUTER_BASE_ALLOW: base,
+      },
+    );
+    assert.equal(result.code, 0, result.out);
+    assert.deepEqual(
+      seen,
+      [`Bearer ${CALLER_KEY}`],
+      "the CLI's own lookup authenticates with the env key",
+    );
+  } finally {
+    server.close();
+    removeTempHomeSync(home);
+  }
+});
