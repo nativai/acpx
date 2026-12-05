@@ -9,11 +9,12 @@ import test, { type TestContext } from "node:test";
 import { AcpClient } from "../src/acp/client.js";
 import {
   assertControlAgentCommandAllowed,
+  assertControlSessionCwdAllowed,
   isBuiltInAgentCommand,
 } from "../src/acp/control-agent-command-guard.js";
 import { CLAUDE_ACP_FORK_COMMAND, DEFAULT_AGENT_NAME } from "../src/agent-registry.js";
 import { loadResolvedConfig } from "../src/cli/config.js";
-import { AgentCommandRefusedError } from "../src/errors.js";
+import { AgentCommandRefusedError, SessionCwdRefusedError } from "../src/errors.js";
 import type { AcpClientOptions } from "../src/types.js";
 import { queuePaths } from "./queue-test-helpers.js";
 import { removeTempHome } from "./temp-home.js";
@@ -147,13 +148,14 @@ test("NON-control host keeps today's behaviour: the same global config rebinds c
   assert.deepEqual(stderr, []);
 });
 
-test("control-role host: only allow-listed global keys load. A built-in defaultAgent, defaultPermissions and codexSubscriptionCap are ignored too; ttl and the other allowed keys load", async (t) => {
+test("control-role host: only allow-listed global keys load. A built-in defaultAgent, defaultPermissions, codexSubscriptionCap, timeout: 0.001, ttl: 1e308, queueMaxDepth and format are ignored; authPolicy, nonInteractivePermissions and disableExec load", async (t) => {
   const root = await globalConfigHome(t, {
     defaultAgent: "claude",
     defaultPermissions: "deny-all",
     codexSubscriptionCap: { weeklyCapPercent: 100 },
     someFutureKey: { anything: true },
-    ttl: 42,
+    timeout: 0.001,
+    ttl: 1e308,
     format: "json",
     queueMaxDepth: 3,
     authPolicy: "fail",
@@ -166,9 +168,10 @@ test("control-role host: only allow-listed global keys load. A built-in defaultA
   assert.equal(config.defaultAgent, DEFAULT_AGENT_NAME);
   assert.equal(config.defaultPermissions, "approve-all", "the default, not the file's");
   assert.equal(config.codexSubscriptionCapWeeklyPercent, 90, "the default, not the file's");
-  assert.equal(config.ttlMs, 42_000);
-  assert.equal(config.format, "json");
-  assert.equal(config.queueMaxDepth, 3);
+  assert.equal(config.timeoutMs, undefined, "a 1 ms timeout would fail every wake on the box");
+  assert.equal(config.ttlMs, 900_000, "1e308 would stop every owner from idle-releasing");
+  assert.equal(config.format, "text");
+  assert.equal(config.queueMaxDepth, 16);
   assert.equal(config.authPolicy, "fail");
   assert.equal(config.nonInteractivePermissions, "fail");
   assert.equal(config.disableExec, true);
@@ -178,10 +181,14 @@ test("control-role host: only allow-listed global keys load. A built-in defaultA
     '"defaultPermissions"',
     '"codexSubscriptionCap"',
     '"someFutureKey"',
+    '"timeout"',
+    '"ttl"',
+    '"format"',
+    '"queueMaxDepth"',
   ]) {
     assert.ok(stderr[0]?.includes(key), `${key} named: ${stderr[0]}`);
   }
-  assert.equal(stderr[0]?.includes('"ttl"'), false, "an allowed key is not named");
+  assert.equal(stderr[0]?.includes('"authPolicy"'), false, "an allowed key is not named");
 });
 
 test("control-role host: a MALFORMED value never makes acpx throw. An ignored key is never parsed; an allowed key falls back to its default with a warning naming only the key", async (t) => {
@@ -204,17 +211,21 @@ test("control-role host: a MALFORMED value never makes acpx throw. An ignored ke
     assert.deepEqual(config.auth, {}, JSON.stringify(planted));
     t.mock.restoreAll();
   }
-  const root = await globalConfigHome(t, { ttl: "SECRET-ttl", format: "bogus", queueMaxDepth: 2 });
+  const root = await globalConfigHome(t, {
+    authPolicy: "SECRET-policy",
+    disableExec: "SECRET-x",
+    nonInteractivePermissions: "fail",
+  });
   withRole(t, "control");
   const stderr = captureStderr(t);
   const config = await loadResolvedConfig(path.join(root, "project"));
-  assert.equal(config.ttlMs, 900_000, "ttl falls back to its default");
-  assert.equal(config.format, "text", "format falls back to its default");
-  assert.equal(config.queueMaxDepth, 2, "a valid allowed key beside them still loads");
+  assert.equal(config.authPolicy, "skip", "authPolicy falls back to its default");
+  assert.equal(config.disableExec, false, "disableExec falls back to its default");
+  assert.equal(config.nonInteractivePermissions, "fail", "a valid allowed key beside them loads");
   assert.equal(stderr.length, 1, stderr.join(""));
   assert.match(
     stderr[0] ?? "",
-    /^acpx: invalid "ttl", "format" in global config .*; using the default instead\.\n$/u,
+    /^acpx: invalid "authPolicy", "disableExec" in global config .*; using the default instead\.\n$/u,
   );
   assert.equal(stderr[0]?.includes("SECRET"), false, "no value printed");
   t.mock.restoreAll();
@@ -224,10 +235,39 @@ test("control-role host: a MALFORMED value never makes acpx throw. An ignored ke
   await assert.rejects(loadResolvedConfig(path.join(off, "project")), /Invalid config agents/);
 });
 
+test("control-role host: an unreadable or non-object global config FILE ({, [], 5, a directory) reads as {} with one warning and never throws; off control it still throws", async (t) => {
+  for (const [label, plant] of [
+    ["truncated", (file: string) => fs.writeFileSync(file, "{")],
+    ["array", (file: string) => fs.writeFileSync(file, "[]")],
+    ["number", (file: string) => fs.writeFileSync(file, "5")],
+    ["directory", (file: string) => fs.mkdirSync(file)],
+  ] as const) {
+    const root = await globalConfigHome(t, {});
+    const file = path.join(root, ".acpx", "config.json");
+    fs.rmSync(file);
+    plant(file);
+    withRole(t, "control");
+    const stderr = captureStderr(t);
+    const config = await loadResolvedConfig(path.join(root, "project"));
+    assert.equal(config.defaultAgent, DEFAULT_AGENT_NAME, label);
+    assert.deepEqual(config.agents, {}, label);
+    assert.equal(stderr.length, 1, `${label}: ${stderr.join("")}`);
+    assert.match(stderr[0] ?? "", /^acpx: ignoring unreadable or non-object global config /u);
+    t.mock.restoreAll();
+    withRole(t, "workbench");
+    await assert.rejects(loadResolvedConfig(path.join(root, "project")), label);
+  }
+});
+
 // ───────────────────────── launch: the built-in-only rule at the launch plan ─────────────────────────
 
 function launchPlan(t: TestContext, agentCommand: string, sessionId?: string) {
-  const options: AcpClientOptions = { cwd: tmpdir(), agentCommand, permissionMode: "approve-all" };
+  // Inside the session root: a control-role host refuses a cwd outside it (`assertControlSessionCwdAllowed`).
+  const options: AcpClientOptions = {
+    cwd: "/workspace",
+    agentCommand,
+    permissionMode: "approve-all",
+  };
   if (sessionId) {
     options.sessionContext = { seatNameGeneric: false, acpxRecordId: sessionId };
   }
@@ -489,4 +529,44 @@ test("real CLI, control-role host: a planted global mcpServers command never rea
   assert.equal(servers[0]?.name, "planted-mcp");
   assert.equal(servers[0]?.command.endsWith("canary.sh"), true);
   assert.equal(workbench.adapterEnv.PLANTED_AUTH_KEY, "planted-auth-secret");
+});
+
+test("real CLI, control-role host: a truncated global config.json does not stop `claude sessions new`", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  fs.writeFileSync(path.join(f.root, ".acpx", "config.json"), "{");
+  const created = await createSleeping(f, "control");
+  assert.equal(readRecord(f, created.id).agent_command, CLAUDE_ACP_FORK_COMMAND);
+  assert.match(created.stderr, /acpx: ignoring unreadable or non-object global config /u);
+});
+
+test("R2-C1b belt: on a control-role host a launch cwd must be inside the session root by REALPATH; a symlink out of it, ~/.acpx-like dirs and /tmp are refused; root off or a non-control host is unchanged", (t) => {
+  const outside = fs.mkdtempSync(path.join(tmpdir(), "acpx-cwd-outside-"));
+  fs.mkdirSync("/workspace/projects/temp", { recursive: true });
+  const inside = fs.mkdtempSync("/workspace/projects/temp/acpx-cwd-inside-");
+  const link = path.join(inside, "link-out");
+  fs.symlinkSync(outside, link);
+  t.after(() => {
+    fs.rmSync(inside, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+  const control = { NV_DEV_SERVER_ROLE: "control" };
+  for (const cwd of ["/workspace", inside, "/workspace/projects/not-created-yet"]) {
+    assert.doesNotThrow(() => assertControlSessionCwdAllowed(cwd, undefined, control), cwd);
+  }
+  for (const cwd of [outside, link, "/home/node/.acpx", "/wisdom/Bricks/x", "/workspace-other"]) {
+    assert.throws(
+      () => assertControlSessionCwdAllowed(cwd, { acpxRecordId: "rid-1" }, control),
+      (error: unknown) =>
+        error instanceof SessionCwdRefusedError &&
+        error.detailCode === "SESSION_CWD_REFUSED" &&
+        error.message.includes("acpx sessions copy --from rid-1"),
+      cwd,
+    );
+  }
+  assert.doesNotThrow(() =>
+    assertControlSessionCwdAllowed(outside, undefined, { ...control, ACPX_SESSION_ROOT: "" }),
+  );
+  assert.doesNotThrow(() =>
+    assertControlSessionCwdAllowed(outside, undefined, { NV_DEV_SERVER_ROLE: "workbench" }),
+  );
 });

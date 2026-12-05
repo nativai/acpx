@@ -1,4 +1,4 @@
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import {
   AGENT_REGISTRY,
@@ -7,7 +7,8 @@ import {
   listAgentLaunchForms,
 } from "../agent-registry.js";
 import { isControlPod } from "../config/control-pod.js";
-import { AgentCommandRefusedError, AgentSpawnError } from "../errors.js";
+import { resolveSessionRoot } from "../config/session-root.js";
+import { AgentCommandRefusedError, AgentSpawnError, SessionCwdRefusedError } from "../errors.js";
 
 /**
  * Whether `agentCommand` is a command acpx itself would launch for a built-in agent. That is one of:
@@ -121,4 +122,44 @@ export function controlFixedSpawnCommand(
     }
   }
   throw new AgentSpawnError(command, new Error(`not found in ${fixedAdapterPath().join(":")}`));
+}
+
+function realOrResolved(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * Belt for brick d1d9710c R2-C1b: on a control-role host whose session root is enforced (`/workspace`, the
+ * fixed root; `resolveSessionRoot`), an adapter launch's cwd must be inside that root, by REALPATH, so a
+ * symlink out of `/workspace` does not pass. A record's `cwd` is agent-writable, and the adapter reads its
+ * cwd: claude loads the project's `.claude/` settings and `CLAUDE.md` from it, and a package runner (now
+ * refused on control, `assertControlNpxLaunchAllowed`) ran `node_modules` from it.
+ *
+ * A host that is not control-role, or whose session root is switched off (`ACPX_SESSION_ROOT=`, which only
+ * a rig or test sets in its own process env), keeps today's behaviour.
+ */
+export function assertControlSessionCwdAllowed(
+  cwd: string,
+  sessionContext?: { acpxRecordId?: string },
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (!isControlPod(env)) {
+    return;
+  }
+  const sessionRoot = resolveSessionRoot(env, true);
+  if (!sessionRoot.enforced) {
+    return;
+  }
+  const root = realOrResolved(sessionRoot.root);
+  const real = realOrResolved(cwd);
+  if (real !== root && !real.startsWith(`${root}${path.sep}`)) {
+    throw new SessionCwdRefusedError({
+      sessionId: sessionContext?.acpxRecordId,
+      root: sessionRoot.root,
+    });
+  }
 }

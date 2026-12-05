@@ -214,6 +214,28 @@ export class AgentCommandRefusedError extends AcpxOperationalError {
 }
 
 /**
+ * brick d1d9710c (VERIFICATION.md R2-C1b belt) — on a control-role host whose session root is enforced, an
+ * adapter launch whose cwd (realpath) is outside that root is REFUSED. A record's `cwd` is agent-writable,
+ * and the adapter reads its cwd: claude loads the project's `.claude/` settings and `CLAUDE.md` from it.
+ */
+export class SessionCwdRefusedError extends AcpxOperationalError {
+  readonly sessionId?: string;
+
+  constructor(params: { sessionId?: string; root: string }) {
+    const id = params.sessionId;
+    super(
+      `${id ? `Session ${id} cannot start` : "Refused"}: its working directory is outside the session ` +
+        `root ${params.root}, and a control-role host starts adapters only inside it.` +
+        (id
+          ? ` Continue it as a copy, which starts in ${params.root}: acpx sessions copy --from ${id}`
+          : ""),
+      { outputCode: "RUNTIME", detailCode: "SESSION_CWD_REFUSED", origin: "runtime" },
+    );
+    this.sessionId = id;
+  }
+}
+
+/**
  * brick 45917618 §5.6 — a session's working directory is gone (a reaped worktree, a deleted temp
  * folder). The turn is REFUSED: the folder is never re-created and the session never continues
  * somewhere else. `detailCode` `SESSION_CWD_MISSING` is the contract atrium keys on.

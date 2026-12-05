@@ -151,43 +151,66 @@ const warnedGlobalConfigKeys = new Set<string>();
 
 /**
  * On a control-role host, the ONLY global-config keys acpx reads, each with the validator it must pass.
- * Each one cannot run code, cannot send a credential, cannot pick a harness and cannot weaken a gate:
- *  - `format`: the default output format of a command run without `--format`.
- *  - `ttl`: how long an idle queue owner stays up.
- *  - `timeout`: the default turn timeout.
- *  - `queueMaxDepth`: how many prompts a session's queue holds.
+ * Every value each one admits is the default or stricter. None can run code, send a credential, pick a
+ * harness, weaken a gate, or degrade the whole box:
  *  - `nonInteractivePermissions`: `deny` or `fail`. Both refuse an unanswered permission request.
  *  - `authPolicy`: `skip` (the default) or `fail` (stricter).
  *  - `disableExec`: `false` is the default; `true` is stricter.
- * The first four can still be set to hostile VALID values (a 1 ms `timeout`). That costs availability,
- * nothing more. None of them is used on devbox: its live file held only `{"agents": {}}` on 2026-12-05.
+ * None of them is used on devbox: its live file held only `{"agents": {}}` on 2026-12-05.
  *
- * ⚠️ NEVER ADD: `agents`, `defaultAgent` (an unknown name resolves to ITSELF as the command), `mcpServers`
- * (commands and endpoints the adapter starts), `auth` (each entry is written into the ADAPTER'S
- * ENVIRONMENT under its own key: `NODE_OPTIONS`, a `*_BASE_URL`), `defaultPermissions` (a gate) or
- * `codexSubscriptionCap` (raising it spends quota past the box's cap).
+ * ⚠️ NEVER ADD:
+ *  - `agents`, `defaultAgent` (an unknown name resolves to ITSELF as the command);
+ *  - `mcpServers` (commands and endpoints the adapter starts);
+ *  - `auth` (each entry is written into the ADAPTER'S ENVIRONMENT under its own key: `NODE_OPTIONS`, a
+ *    `*_BASE_URL`);
+ *  - `defaultPermissions` (a gate), `codexSubscriptionCap` (raising it spends quota past the box's cap);
+ *  - `timeout`, `ttl`, `queueMaxDepth` (measured by the check: `timeout: 0.001` failed EVERY wake on the
+ *    box, and `ttl: 1e308` stopped owners from ever idle-releasing);
+ *  - `format` (a box-wide default output format for every acpx call made without `--format`; not shown to
+ *    be safe for atrium's parsing).
  *
  * WHY (brick d1d9710c, MEASUREMENT.md + VERIFICATION.md): `~/.acpx/config.json` is NOT control-only.
  *  - The control pod's `~/.acpx` is the same NFS PVC subPath that every agent pod mounts read-write.
  *  - An agent pod is a control-role host too (`/etc/nativai/image-role` = `control`).
  *  - A planted `agents.claude` became the stored `agent_command` of EVERY later `claude sessions new`,
  *    other people's included.
- *  - A deny-list kept missing keys, and a malformed value in any parsed key made every acpx command
- *    throw. Hence an allow-list: everything else is ignored WITHOUT PARSING, and an allowed key whose
- *    value is malformed falls back to its default with a warning.
- * Test: `test/control-global-agents-guard.test.ts`.
+ *  - A deny-list kept missing keys, and a malformed value in any parsed key made every acpx command throw.
+ * So: an allow-list. Every other key is ignored WITHOUT PARSING; an allowed key whose value is malformed
+ * falls back to its default with a warning; an unreadable or non-object FILE reads as `{}`
+ * (`readGlobalConfigFile`). Test: `test/control-global-agents-guard.test.ts`.
  */
 const CONTROL_GLOBAL_CONFIG_ALLOWED: Partial<
   Record<keyof ConfigFileShape, (value: unknown, sourcePath: string) => unknown>
 > = {
-  format: parseOutputFormat,
-  ttl: parseTtlMs,
-  timeout: parseTimeoutMs,
-  queueMaxDepth: parseQueueMaxDepth,
   nonInteractivePermissions: parseNonInteractivePermissionPolicy,
   authPolicy: parseAuthPolicy,
   disableExec: parseDisableExec,
 };
+
+const warnedUnreadableGlobalConfig = new Set<string>();
+
+/**
+ * The global config file. On a control-role host, a file that exists but cannot be read or is not a JSON
+ * object (`{`, `[]`, `5`, a directory) reads as `{}`, with one warning line and no value. Anywhere else it
+ * throws, as before. An agent pod can write that file, and a throw here failed every acpx command on the
+ * box (VERIFICATION.md Round 2).
+ */
+async function readGlobalConfigFile(filePath: string): Promise<ConfigFileLoadResult> {
+  if (!isControlPod()) {
+    return readConfigFile(filePath);
+  }
+  try {
+    return await readConfigFile(filePath);
+  } catch {
+    if (!warnedUnreadableGlobalConfig.has(filePath) && !projectConfigWarningSuppressed) {
+      process.stderr.write(
+        `acpx: ignoring unreadable or non-object global config ${JSON.stringify(filePath)} on a control-role host; using built-in defaults.\n`,
+      );
+      warnedUnreadableGlobalConfig.add(filePath);
+    }
+    return { exists: true, config: {} };
+  }
+}
 
 function controlAllowedGlobalConfig(
   config: ConfigFileShape | undefined,
@@ -509,7 +532,7 @@ export async function loadResolvedConfig(cwd: string): Promise<ResolvedAcpxConfi
   const projectPath = projectConfigPath(cwd);
 
   const [globalResult, projectResult] = await Promise.all([
-    readConfigFile(globalPath),
+    readGlobalConfigFile(globalPath),
     readProjectConfigFile(projectPath),
   ]);
 
