@@ -385,7 +385,7 @@ test("M1 · an inherited OR_UPSTREAM_BASE cannot override the spawn option", asy
   }
 });
 
-/** ceil(UTF-8 bytes of every string value in system/messages/tools ÷ 4), base64 data skipped. */
+/** ceil(UTF-8 bytes of every string value in system/messages/tools ÷ 2.4), base64 data skipped. */
 const COUNT_TOKENS_PAYLOAD = {
   model: "claude-opus-4-8",
   system: [{ type: "text", text: "abcd" }], // 4 + "text" 4 = 8 bytes
@@ -403,8 +403,8 @@ const COUNT_TOKENS_PAYLOAD = {
   ],
   tools: [{ name: "t", description: "xyz" }], // 1 + 3 = 4
 };
-// 8 + 4 + 10 + 5 + 6 + 9 + 4 = 46 bytes → ceil(46 / 4) = 12
-const COUNT_TOKENS_EXPECTED = 12;
+// 8 + 4 + 10 + 5 + 6 + 9 + 4 = 46 bytes → ceil(46 / 2.4) = 20 (÷4 would give 12)
+const COUNT_TOKENS_EXPECTED = 20;
 
 test("M1 · count_tokens is answered locally with ZERO upstream requests", async () => {
   const capture = await captureServer();

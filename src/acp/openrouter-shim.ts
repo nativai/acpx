@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OPENROUTER_SHIM_CODE } from "../config/openrouter-shim-code.js";
+import { writeFileReplacingSync } from "../temp-name.js";
 import type { RoutingPolicyWarning } from "./openrouter-provider-policy.js";
 
 export type ShimHandle = {
@@ -62,21 +64,49 @@ export type ShimOptions = {
   timeoutMs?: number;
 };
 
-// Ensure the shim file exists on disk (idempotent; no-op if already written).
-// Written once per process run to a fixed path so concurrent sessions share
-// a single copy rather than thrashing the FS with per-session writes.
-let shimPath: string | undefined;
-
-function ensureShimFile(): string {
-  if (shimPath) {
-    return shimPath;
+/**
+ * The shim's file on disk, CONTENT-ADDRESSED: `shim-<sha256(code)[0:16]>.mjs`.
+ *
+ * 🛑 NEVER ONE FIXED NAME SHARED BY EVERY BUILD (M1 TE finding F-2). It used to
+ * be `/tmp/acpx-or-shim/shim.mjs`, rewritten by whichever acpx process started a
+ * shim last. During a box refresh old and new builds coexist on one pod, and the
+ * TE demonstrated both failure directions: a NEW process executing the OLD shim
+ * (a gateway-configured Claude turn, box key included, sent to openrouter.ai), and
+ * an OLD process executing the NEW shim, which refuses to start without
+ * `OR_UPSTREAM_BASE`. With the digest in the name a build can only ever execute
+ * its own code: a different code is a different file.
+ *
+ * Written ATOMICALLY (unique temp + rename, `writeFileReplacingSync`), so a
+ * concurrent spawn never executes a half-written file; rewritten whenever the
+ * file on disk does not hold exactly this code. Nothing deletes superseded
+ * files: each is a few KB in the pod-local `/tmp`, one per acpx build that ran a
+ * shim on this pod, gone at the next pod restart — accepted.
+ *
+ * `test/openrouter-shim-file.test.ts` proves two codes give two files, each
+ * executing its own.
+ */
+export function shimFileFor(code: string, dir: string = join(tmpdir(), "acpx-or-shim")): string {
+  const digest = createHash("sha256").update(code).digest("hex").slice(0, 16);
+  const path = join(dir, `shim-${digest}.mjs`);
+  if (readIfPresent(path) !== code) {
+    mkdirSync(dir, { recursive: true });
+    writeFileReplacingSync(path, code, { mode: 0o644 });
   }
-  const dir = join(tmpdir(), "acpx-or-shim");
-  mkdirSync(dir, { recursive: true });
-  const p = join(dir, "shim.mjs");
-  writeFileSync(p, OPENROUTER_SHIM_CODE, { mode: 0o644 });
-  shimPath = p;
-  return p;
+  return path;
+}
+
+function readIfPresent(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+// Checked on every spawn (one small read): a `/tmp` cleaned under a long-lived
+// queue owner is rewritten instead of failing the next session's shim.
+function ensureShimFile(): string {
+  return shimFileFor(OPENROUTER_SHIM_CODE);
 }
 
 /**

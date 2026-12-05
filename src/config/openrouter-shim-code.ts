@@ -152,13 +152,29 @@ const FAKE_MODELS_RESPONSE = JSON.stringify({
 // counting route, so forwarding it as-is would only 404.
 //
 // The estimate, deterministic and documented:
-//   input_tokens = ceil(B / 4)
+//   input_tokens = ceil(B / 2.4)
 //   B = UTF-8 byte length of every STRING VALUE found by walking the request's
 //       'system', 'messages' and 'tools' fields (object keys are not counted),
 //       skipping the 'data' of any base64 source block ({type:'base64', data}).
 // It is an estimate, not the model's tokenizer — Claude Code uses the answer for
-// context accounting, where a stable, roughly-right number beats a billed call.
+// context accounting (and so, plausibly, for when to auto-compact).
+//
+// 🛑 THE DIVISOR IS DELIBERATELY CONSERVATIVE: AN UNDER-COUNT DELAYS COMPACTION,
+// AN OVER-COUNT ONLY BRINGS IT FORWARD. Calibrated 2026-12-05 against Claude
+// Code 2.1.332's own estimate (the number it shows when count_tokens fails), on
+// one real 'claude -p "/context" --model sonnet' run, fresh CLAUDE_CONFIG_DIR —
+// 25 count_tokens calls, sum B = 63,650 over them:
+//              total   System prompt   System tools   (deferred tools*)
+//   Claude     12.9k        2.3k            8.5k           10.2k
+//   B / 4       8.3k        1.7k            4.5k            3.4k   ← 35 % low
+//   B / 2.5    13.2k        2.8k            8.4k            7.0k   ← tools still low
+//   B / 2.4    13.8k        2.9k            8.8k            7.4k   ← chosen
+//   B / 2.25   14.7k        3.1k            9.5k            8.1k
+// (* not part of /context's total.) The sample is tool-schema-heavy; on plain
+// prose (~4 bytes/token) this over-counts ~1.6x, i.e. compacts early — the safe
+// side. Do not "fix" it back to /4 for prose without re-running that comparison.
 // An unparseable body is a 400 in Anthropic's error shape, never a forward.
+const COUNT_TOKENS_BYTES_PER_TOKEN = 2.4
 function countTextBytes(value) {
   if (typeof value === 'string') { return Buffer.byteLength(value, 'utf8') }
   if (Array.isArray(value)) { return value.reduce((sum, item) => sum + countTextBytes(item), 0) }
@@ -174,7 +190,7 @@ function countTextBytes(value) {
 }
 function estimateInputTokens(obj) {
   const bytes = countTextBytes(obj.system) + countTextBytes(obj.messages) + countTextBytes(obj.tools)
-  return Math.ceil(bytes / 4)
+  return Math.ceil(bytes / COUNT_TOKENS_BYTES_PER_TOKEN)
 }
 function answerCountTokens(body, res) {
   let reply
