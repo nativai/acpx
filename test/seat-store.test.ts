@@ -19,6 +19,7 @@ import {
   withSeatStoreWrite,
 } from "../src/session/persistence/seat-store.js";
 import { withTempDir } from "./runtime-test-helpers.js";
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 
 /** An absolute path for pure parse rows — only ever echoed into refusals, never opened. */
 const TEST_STORE_PATH = "/rig/sessions/seats.json";
@@ -195,7 +196,7 @@ test("a row written before `favorite` existed reads back as `undefined` — NOT 
       // no `favorite` key at all — every seat on the fleet, pre-D-STAR.
     };
     await fs.writeFile(
-      seatStorePath(dir),
+      stampedSeatStoreFileIn(dir),
       `${JSON.stringify({ [seatId]: preMigration })}\n`,
       "utf8",
     );
@@ -220,7 +221,11 @@ test("a PRESENT but wrong-typed favorite still makes the row malformed (D8 stric
       closed_at: null,
       favorite: "yes",
     };
-    await fs.writeFile(seatStorePath(dir), `${JSON.stringify({ [seatId]: bad })}\n`, "utf8");
+    await fs.writeFile(
+      stampedSeatStoreFileIn(dir),
+      `${JSON.stringify({ [seatId]: bad })}\n`,
+      "utf8",
+    );
     const store = await readSeatStore(dir);
     assert.deepEqual(store.malformedSeatIds, [seatId]);
   });
@@ -283,7 +288,7 @@ test("migrateSeatFavorite THROWS on a malformed row rather than silently skippin
   await withTempDir("acpx-seat-store-", async (dir) => {
     const seatId = "55555555-5555-4555-8555-555555555555";
     await fs.writeFile(
-      seatStorePath(dir),
+      stampedSeatStoreFileIn(dir),
       `${JSON.stringify({ [seatId]: { seat_id: seatId } })}\n`,
       "utf8",
     );
@@ -464,7 +469,7 @@ test("F1 · the three FILE states are three answers, not one — and the remedie
 
 test("F1 · the writer still refuses over an unhealthy file, naming the real repair", async () => {
   await withTempDir("acpx-seat-store-", async (dir) => {
-    await fs.writeFile(seatStorePath(dir), "{ this is not json", "utf8");
+    await fs.writeFile(stampedSeatStoreFileIn(dir), "{ this is not json", "utf8");
     await assert.rejects(
       () =>
         withSeatStoreWrite(dir, () => ({
@@ -569,9 +574,17 @@ test("a write leaves no .tmp file behind — the rename is the publish", async (
       mutation: { kind: "write", seats: new Map([[written.seatId, written]]) },
       result: undefined,
     }));
-    const leftovers = (await fs.readdir(dir)).filter((f) => f.endsWith(".tmp"));
+    const leftovers = (await fs.readdir(path.dirname(seatStorePath(dir)))).filter((f) =>
+      f.endsWith(".tmp"),
+    );
     assert.deepEqual(leftovers, [], "a temp file survived the write");
-    assert.deepEqual(await fs.readdir(dir), [SEAT_STORE_FILE]);
+    // The store file and its stamp, in the store's own directory — and nothing at the old path (brick 201a9307).
+    assert.deepEqual((await fs.readdir(path.dirname(seatStorePath(dir)))).toSorted(), [
+      ".migrated-by-acpx",
+      SEAT_STORE_FILE,
+    ]);
+    // beside it, the legacy path now holds the TOMBSTONE (and nothing else: no temp file survives)
+    assert.deepEqual((await fs.readdir(dir)).toSorted(), [SEAT_STORE_FILE]);
   });
 });
 

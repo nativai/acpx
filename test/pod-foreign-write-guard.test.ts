@@ -28,7 +28,10 @@ const SAVED = {
   ACPX_POD_TEST_HOME: process.env.ACPX_POD_TEST_HOME,
 };
 
-function sandbox(place: "agent-pod" | "control"): { home: string; sessions: string } {
+function sandbox(place: "agent-pod" | "control"): {
+  home: string;
+  sessions: string;
+} {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "acpx-fwg-")));
   if (place === "agent-pod") {
     fs.writeFileSync(path.join(home, ".nv-agent"), "ag-fwg\n");

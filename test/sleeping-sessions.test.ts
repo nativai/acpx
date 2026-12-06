@@ -8,6 +8,7 @@ import { readLedgerFile } from "../src/capacity/ledger.js";
 import { reapLeftBehindTranscripts } from "../src/config/transcript-reap.js";
 import { connectAndLoadSession } from "../src/runtime/engine/reconnect.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
+import { seatStoreFileIn } from "./seat-store-fixture.js";
 import { removeTempHomeSync } from "./temp-home.js";
 import {
   admissionDir,
@@ -25,7 +26,6 @@ import {
   runCli,
   sessionsDir,
 } from "./umq-rig.js";
-
 // UMQ lane A2 (CONCEPTION §6, CONTRACTS §4) — sleeping sessions: `sessions new|copy --sleeping`
 // writes the record and starts nothing; the first wake materialises it; every reader of
 // `acpSessionId` reads "" as "not started". Each N-A2-* id below is a committed negative case the
@@ -63,7 +63,7 @@ function jsonOf(run: { stdout: string }): Created {
 
 const seatCount = (f: Fixture): number => {
   try {
-    const store = JSON.parse(fs.readFileSync(path.join(sessionsDir(f), "seats.json"), "utf8")) as {
+    const store = JSON.parse(fs.readFileSync(seatStoreFileIn(sessionsDir(f)), "utf8")) as {
       seats?: Record<string, unknown>;
     };
     return Object.keys(store.seats ?? store).length;
@@ -217,7 +217,11 @@ test("N-A2-6 · G7: a sleeping record's first prompt materialises it — session
   assert.equal(record.acpx.sleeping, undefined, "sleeping deleted");
   assert.equal(record.acpx.session_options?.model, "sonnet", "the pin survives the turn");
   const indexRaw = JSON.parse(fs.readFileSync(path.join(sessionsDir(f), "index.json"), "utf8")) as {
-    entries: Array<{ acpxRecordId: string; sleeping?: boolean; acpSessionId: string }>;
+    entries: Array<{
+      acpxRecordId: string;
+      sleeping?: boolean;
+      acpSessionId: string;
+    }>;
   };
   const entry = indexRaw.entries.find((candidate) => candidate.acpxRecordId === id);
   assert.equal(entry?.sleeping, undefined, "the index entry no longer says sleeping");
@@ -489,7 +493,11 @@ test("sleeping copy: nothing is forked at create; the fork notice is returned; t
   assert.equal(sleeping.acpx.sleeping?.fork?.from, template);
   assert.equal(sleeping.forked_from_session_id, template);
   const entries = JSON.parse(fs.readFileSync(path.join(sessionsDir(f), "index.json"), "utf8")) as {
-    entries: Array<{ acpxRecordId: string; sleeping?: boolean; forkTemplate?: unknown }>;
+    entries: Array<{
+      acpxRecordId: string;
+      sleeping?: boolean;
+      forkTemplate?: unknown;
+    }>;
   };
   const entry = entries.entries.find(
     (candidate) => candidate.acpxRecordId === created.acpxRecordId,

@@ -12,7 +12,7 @@ import {
   withTempHome as withTempHomeFixture,
   writeSessionRecordFile,
 } from "./runtime-test-helpers.js";
-
+import { seatStoreFileIn } from "./seat-store-fixture.js";
 /**
  * brick `6cb4f4dc` — A SEAT EXISTS ONLY FOR A SESSION THAT HAS A RECORD.
  *
@@ -148,7 +148,7 @@ async function seedPopulation(homeDir: string): Promise<void> {
 test("HL1: a DRY RUN counts and LISTS the holder-less seat, and writes nothing", async () => {
   await withTempHome(async (homeDir) => {
     await seedPopulation(homeDir);
-    const before = await fs.readFile(path.join(sessionsDir(homeDir), "seats.json"), "utf8");
+    const before = await fs.readFile(seatStoreFileIn(sessionsDir(homeDir)), "utf8");
 
     const result = await runCli(["seats", "backfill"], homeDir);
     assert.equal(result.code, 0, result.stderr);
@@ -166,7 +166,7 @@ test("HL1: a DRY RUN counts and LISTS the holder-less seat, and writes nothing",
       );
     }
     assert.equal(
-      await fs.readFile(path.join(sessionsDir(homeDir), "seats.json"), "utf8"),
+      await fs.readFile(seatStoreFileIn(sessionsDir(homeDir)), "utf8"),
       before,
       "a dry run writes nothing",
     );
@@ -179,7 +179,9 @@ test("HL2: --apply REMOVES the holder-less seat and exactly that one", async () 
 
     const result = await runCli(["seats", "backfill", "--apply", "--format", "json"], homeDir);
     assert.equal(result.code, 0, result.stderr);
-    const report = JSON.parse(result.stdout.trim()) as { holderlessSeats?: string[] };
+    const report = JSON.parse(result.stdout.trim()) as {
+      holderlessSeats?: string[];
+    };
     assert.deepEqual(report.holderlessSeats, [GONE], "the report lists what it reaped");
 
     assert.deepEqual(
@@ -270,12 +272,12 @@ test("HL6: control — a store of normal seats reports zero and reaps nothing", 
   await withTempHome(async (homeDir) => {
     await writeSessionRecordFile(homeDir, makeRecord("normal", { seatId: LIVE }));
     await plantRow(homeDir, LIVE, "normal");
-    const before = await fs.readFile(path.join(sessionsDir(homeDir), "seats.json"), "utf8");
+    const before = await fs.readFile(seatStoreFileIn(sessionsDir(homeDir)), "utf8");
 
     const result = await runCli(["seats", "backfill", "--apply"], homeDir);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(
-      await fs.readFile(path.join(sessionsDir(homeDir), "seats.json"), "utf8"),
+      await fs.readFile(seatStoreFileIn(sessionsDir(homeDir)), "utf8"),
       before,
       "nothing to reap ⇒ the store is byte-identical",
     );

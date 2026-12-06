@@ -7,7 +7,7 @@ import { classifyArgv } from "../src/pod/command-classes.js";
 import { ownTargetRecordId } from "../src/pod/own-target.js";
 import { decidePlacement } from "../src/pod/placement-step.js";
 import { agentPodName } from "../src/pod/placement.js";
-
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 // brick 7eb9686f, R2-a (LOW, from the A1 re-test, VERIFICATION.md "RE-TEST @ 36f869df"): `own-target`
 // answered "own" on INEXACT evidence in 8 shapes. The pass-through now depends on that answer, so
 // each shape is a negative row here: an input right in every respect but the one the clause
@@ -24,7 +24,7 @@ const POD = agentPodName(OWN);
 function sessionsDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acpx-own-target-"));
   fs.writeFileSync(
-    path.join(dir, "seats.json"),
+    settledSeatStoreFileIn(dir),
     JSON.stringify({
       [OWN_SEAT]: { active_holder_id: OWN, closed_at: null },
       [OTHER_SEAT]: { active_holder_id: OTHER, closed_at: null },

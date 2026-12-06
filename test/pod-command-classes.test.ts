@@ -595,6 +595,9 @@ test("the light graph: the CLI entry and the class table reach no commander and 
           "config/control-pod.ts",
           "cli/queue/paths.ts",
           "session/persistence/session-base-dir.ts",
+          // brick 201a9307 — the seat store's location (own-target.ts reads it): node builtins only, no other import.
+          "session/persistence/seat-store-location.ts",
+          "session/persistence/session-dir-files.ts",
         ].includes(f),
     );
     assert.deepEqual(heavy, [], `${entry} statically reaches heavy modules`);
@@ -733,8 +736,10 @@ test("the SHIPPED bundle: dist/cli.js and dist/pod/command-classes.js statically
       [],
       entry,
     );
+    // 10 + 2: `seat-store-location` and `session-dir-files` (brick 201a9307) — the seat store's read rules, which own-target.ts
+    // applies in an agent pod. Both import node builtins only; no heavy module comes with them.
     assert.ok(
-      seen.size <= 10,
+      seen.size <= 12,
       `${entry} statically reaches ${seen.size} chunks — the world crept in`,
     );
   }

@@ -27,6 +27,7 @@ import {
 import { startRecordedAtrium } from "./pod-kit/recorded-atrium.js";
 import type { AtriumScript, RecordedAtrium } from "./pod-kit/recorded-atrium.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 
 // K5 — a routed command answers as if it ran locally — BY CONSTRUCTION (brick 46b827ba; the spike is FINDINGS.md there).
 // In an agent pod a command about a session atrium cannot find (or finds twice) is answered by acpx's REAL local path,
@@ -499,8 +500,12 @@ const CORPUS: Line[] = [
   { argv: ["sessions", "set-os", GHOST, "default", "--dry-run"] },
   { argv: ["sessions", "set-metadata", "k", "v", "--session-id", GHOST] },
   { argv: ["sessions", "set-metadata", "k", "v", "--session-url", U(GHOST)] },
-  { argv: ["sessions", "set-parent", "--session-id", GHOST, "--parent-id", PARENT] },
-  { argv: ["sessions", "set-parent", "--children-of", GHOST, "--parent-id", PARENT] },
+  {
+    argv: ["sessions", "set-parent", "--session-id", GHOST, "--parent-id", PARENT],
+  },
+  {
+    argv: ["sessions", "set-parent", "--children-of", GHOST, "--parent-id", PARENT],
+  },
   {
     argv: [
       "sessions",
@@ -527,21 +532,31 @@ const CORPUS: Line[] = [
   },
   { argv: ["people", "set-owner", "<P>", "--session", GHOST] },
   { argv: ["people", "set-owner", "<P>", "--session", U(GHOST)] },
-  { argv: ["claude", "status", "--session-url", `https://atrium.example/?session=%20${GHOST}%20`] },
+  {
+    argv: ["claude", "status", "--session-url", `https://atrium.example/?session=%20${GHOST}%20`],
+  },
   // A-52: two records match
   { argv: ["claude", "cancel", "--session-id", "ab12"] },
   { argv: ["sessions", "set-os", "ab12", "default"] },
   { argv: ["claude", "status", "--session-id", "acp-shared-by-two"] },
-  { argv: ["sessions", "set-parent", "--children-of", "444444444444", "--parent-id", PARENT] },
+  {
+    argv: ["sessions", "set-parent", "--children-of", "444444444444", "--parent-id", PARENT],
+  },
   // the verbs' own pre-resolve refusals (R2-F1, R3-F1)
   { argv: ["sessions", "set-parent", "--session-id", GHOST] },
   { argv: ["sessions", "set-parent", "--session-id", GHOST, "--parent-id", ""] },
   { argv: ["sessions", "set-os", GHOST, "relative/os"], expect: "os-relative" },
   { argv: ["sessions", "set-metadata", "", "v", "--session-id", GHOST] },
   { argv: ["sessions", "set-metadata", "k", "", "--session-id", GHOST] },
-  { argv: ["sessions", "set-metadata", "principal_id", "x", "--session-id", GHOST] },
-  { argv: ["sessions", "set-metadata", "atrium_os_x", "x", "--session-id", GHOST] },
-  { argv: ["sessions", "set-metadata", "brick", "notuuid", "--session-id", GHOST] },
+  {
+    argv: ["sessions", "set-metadata", "principal_id", "x", "--session-id", GHOST],
+  },
+  {
+    argv: ["sessions", "set-metadata", "atrium_os_x", "x", "--session-id", GHOST],
+  },
+  {
+    argv: ["sessions", "set-metadata", "brick", "notuuid", "--session-id", GHOST],
+  },
   {
     argv: ["claude", "set", "subscription", "nosuchsub", "--session-id", GHOST],
     expect: "registry",
@@ -567,7 +582,9 @@ const CORPUS: Line[] = [
   { argv: ["sessions", "set-os", GHOST] },
   { argv: ["claude", "status", "extra", "--session-id", GHOST] },
   { argv: ["--timeout", "abc", "claude", "status", "--session-id", GHOST] },
-  { argv: ["sessions", "set-parent", "--children-of", GHOST, "--parent-id", PARENT, "--unset"] },
+  {
+    argv: ["sessions", "set-parent", "--children-of", GHOST, "--parent-id", PARENT, "--unset"],
+  },
   { argv: ["sessions", "set-os", GHOST, "default", "--dry-run=true"] },
   {
     argv: ["sessions", "set-metadata", "k", "v", "--session-id", GHOST, "--session-url", U(GHOST)],
@@ -602,8 +619,12 @@ const CORPUS: Line[] = [
     ],
   },
   { argv: ["--json-strict", "sessions", "owner-status", GHOST] },
-  { argv: ["--format", "text", "--json-strict", "sessions", "owner-status", GHOST] },
-  { argv: ["--format", "quiet", "--json-strict", "sessions", "owner-status", GHOST] },
+  {
+    argv: ["--format", "text", "--json-strict", "sessions", "owner-status", GHOST],
+  },
+  {
+    argv: ["--format", "quiet", "--json-strict", "sessions", "owner-status", GHOST],
+  },
   // no selector at all (an explicit agent, the agent-less form, `sessions close`)
   { argv: ["claude", "status"] },
   { argv: ["claude", "cancel"] },
@@ -615,7 +636,9 @@ const CORPUS: Line[] = [
   { argv: ["claude", "sessions", "set-metadata", "k", "v"] },
   // seats, positional names, `-s`, `--`, the agent-less verbs
   { argv: ["claude", "status", "--seat", SEAT] },
-  { argv: ["claude", "status", "--session-url", `https://atrium.example/?seat=${SEAT}`] },
+  {
+    argv: ["claude", "status", "--session-url", `https://atrium.example/?seat=${SEAT}`],
+  },
   {
     argv: [
       "claude",
@@ -1392,7 +1415,10 @@ test("seam: outside a pod too, an ordinary process given the verdict variable be
 // ---- ensureSessionDir: a stat before the mkdir changes nothing off the pod path ---------------------------------------
 
 async function withStateHome<T>(home: string, run: () => Promise<T>): Promise<T> {
-  const saved = { HOME: process.env.HOME, ACPX_STATE_HOME: process.env.ACPX_STATE_HOME };
+  const saved = {
+    HOME: process.env.HOME,
+    ACPX_STATE_HOME: process.env.ACPX_STATE_HOME,
+  };
   process.env.HOME = home;
   process.env.ACPX_STATE_HOME = home;
   try {
@@ -1455,7 +1481,7 @@ const SEAT_OF_HOLDER = "22222222-2222-4222-8222-2222222222bb";
 async function seatStoreWith(home: string, holder: string | null): Promise<void> {
   await seedStore(home, [{ id: HOLDER, acp: "acp-holder" }]);
   await fs.writeFile(
-    path.join(home, ".acpx", "sessions", "seats.json"),
+    settledSeatStoreFileIn(path.join(home, ".acpx", "sessions")),
     JSON.stringify({
       [SEAT_OF_HOLDER]: {
         seat_id: SEAT_OF_HOLDER,
@@ -1511,7 +1537,8 @@ test("F2 (a seat file that cannot be read): a truncated seats.json is never read
     {},
     undefined,
     {
-      pod: (home) => fs.writeFile(path.join(home, ".acpx", "sessions", "seats.json"), '{"2222'),
+      pod: (home) =>
+        fs.writeFile(settledSeatStoreFileIn(path.join(home, ".acpx", "sessions")), '{"2222'),
     },
   );
   assertDoorRefusal(rigged.pod, "seats.json mid-write");
@@ -1634,7 +1661,9 @@ test("F8: a registry refusal (`set subscription|profile <unknown>`) is the POD's
   ]) {
     const registryOnControlOnly = await bothAnswer(argv, "text", {}, undefined, {
       control: async (home) => {
-        await fs.mkdir(path.join(home, ".acpx", "subscriptions"), { recursive: true });
+        await fs.mkdir(path.join(home, ".acpx", "subscriptions"), {
+          recursive: true,
+        });
         await fs.writeFile(
           path.join(home, ".acpx", "subscriptions", "registry.json"),
           JSON.stringify({

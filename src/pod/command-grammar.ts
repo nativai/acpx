@@ -182,6 +182,7 @@ export const COMMAND_GRAMMAR: Readonly<Record<string, GrammarNode>> = {
   "seats favorite": { valueFlags: ["--format"] },
   "seats delete": { valueFlags: ["--format"] },
   "seats backfill": { valueFlags: ["--format"] },
+  "seats control-init": { valueFlags: ["--format"] },
   "seats close": { valueFlags: ["--format"] },
   "seats reopen": { valueFlags: ["--format"] },
   "seats show": { valueFlags: ["--format"] },

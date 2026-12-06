@@ -26,6 +26,7 @@ import {
   withTempHome as withTempHomeFixture,
   writeSessionRecordFile,
 } from "./runtime-test-helpers.js";
+import { seatStoreFileIn, stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 
 /**
  * B10 — `acpx seats backfill`. Brick `f65262c1`, the conception ruling of
@@ -257,6 +258,11 @@ async function snapshot(homeDir: string): Promise<Map<string, string>> {
   for (const name of (await fs.readdir(dir)).toSorted()) {
     out.set(name, await sha256(path.join(dir, name)));
   }
+  // The seat store lives in the control state directory, OUTSIDE the sessions dir (brick 201a9307): keyed `control/<name>`.
+  const control = path.dirname(seatStoreFileIn(dir));
+  for (const name of (await fs.readdir(control).catch(() => [] as string[])).toSorted()) {
+    out.set(`control/${name}`, await sha256(path.join(control, name)));
+  }
   return out;
 }
 
@@ -278,9 +284,10 @@ async function readRecordJson(homeDir: string, id: string): Promise<Record<strin
 }
 
 async function readRawStore(homeDir: string): Promise<Record<string, Record<string, unknown>>> {
-  return JSON.parse(
-    await fs.readFile(path.join(sessionsDir(homeDir), SEAT_STORE_FILE), "utf8"),
-  ) as Record<string, Record<string, unknown>>;
+  return JSON.parse(await fs.readFile(seatStoreFileIn(sessionsDir(homeDir)), "utf8")) as Record<
+    string,
+    Record<string, unknown>
+  >;
 }
 
 // ─── IR — the verb is answered by the SHIPPED binary ─────────────────────────
@@ -572,8 +579,12 @@ test("R2b: the backfill REFUSES to overwrite a malformed ROW and carries it verb
     ]);
     // A row present and unreadable: `closed_at` absent. The FILE is fine, so this is
     // not the R1/R4 refusal — it is the row-scoped one, and the two must not collapse.
-    const storePath = path.join(sessionsDir(homeDir), SEAT_STORE_FILE);
-    const corruptRow = { seat_id: seatId, created_at: "2026-01-01T00:00:00.000Z", next_ordinal: 2 };
+    const storePath = stampedSeatStoreFileIn(sessionsDir(homeDir));
+    const corruptRow = {
+      seat_id: seatId,
+      created_at: "2026-01-01T00:00:00.000Z",
+      next_ordinal: 2,
+    };
     await fs.writeFile(storePath, `${JSON.stringify({ [seatId]: corruptRow })}\n`, "utf8");
 
     const report = await backfillRefusing(homeDir, ["--apply"]);
@@ -687,11 +698,11 @@ test("FAV3: AC4 — a second --apply touches ZERO rows, with a positive control 
     const first = await backfill(homeDir, ["--apply"]);
     assert.equal(first.favoritesMigrated, 1, "control: the counter must see this real change");
 
-    const bytes = await fs.readFile(path.join(sessionsDir(homeDir), SEAT_STORE_FILE), "utf8");
+    const bytes = await fs.readFile(seatStoreFileIn(sessionsDir(homeDir)), "utf8");
     const second = await backfill(homeDir, ["--apply"]);
     assert.equal(second.favoritesMigrated, 0, "AC4: re-run touches zero rows");
     assert.equal(
-      await fs.readFile(path.join(sessionsDir(homeDir), SEAT_STORE_FILE), "utf8"),
+      await fs.readFile(seatStoreFileIn(sessionsDir(homeDir)), "utf8"),
       bytes,
       "a re-run with nothing to migrate must not rewrite the store",
     );
@@ -750,7 +761,7 @@ test("FAV5: a row with NO favorite key at all (real pre-migration shape) is migr
       closed_at: null,
     };
     await fs.writeFile(
-      path.join(dir, SEAT_STORE_FILE),
+      stampedSeatStoreFileIn(dir),
       `${JSON.stringify({ [seatId]: preMigrationRow })}\n`,
       "utf8",
     );
@@ -1070,10 +1081,20 @@ test("L14: --apply leaves a .bak-mig-<TS> copy of the record, the index AND seat
     const suffix = report.backupSuffix ?? "";
     assert.match(suffix, /^\.bak-mig-/, "no rollback suffix was recorded");
 
-    const names = (await fs.readdir(sessionsDir(homeDir))).filter((n) => n.includes(suffix));
+    const names = [
+      ...(await fs.readdir(sessionsDir(homeDir))).filter((n) => n.includes(suffix)),
+      // the seat store's copy sits beside the store file, in the control directory
+      ...(await fs.readdir(path.dirname(seatStoreFileIn(sessionsDir(homeDir)))))
+        .filter((n) => n.includes(suffix))
+        .map((n) => `control/${n}`),
+    ];
     assert.deepEqual(
       names.toSorted(),
-      [`index.json${suffix}`, `l14.json${suffix}`, `${SEAT_STORE_FILE}${suffix}`].toSorted(),
+      [
+        `index.json${suffix}`,
+        `l14.json${suffix}`,
+        `control/${SEAT_STORE_FILE}${suffix}`,
+      ].toSorted(),
       "all three pre-apply copies must exist — record, index AND seats.json",
     );
   });
@@ -1108,10 +1129,12 @@ test("L15: RESTORING the copies returns records, index and store to byte-identic
     // 🔑 ROLLBACK ASSERTED AS A RESTORE, NOT AS "WE TOOK A COPY". The copy is a claim
     // about intent; the restore is the claim an operator needs at the worst moment.
     const suffix = report.backupSuffix ?? "";
-    const dir = sessionsDir(homeDir);
-    for (const name of await fs.readdir(dir)) {
-      if (name.endsWith(suffix)) {
-        await fs.rename(path.join(dir, name), path.join(dir, name.slice(0, -suffix.length)));
+    // the copies sit beside what they copy: the records and index in sessions/, the store in control/
+    for (const dir of [sessionsDir(homeDir), path.dirname(seatStoreFileIn(sessionsDir(homeDir)))]) {
+      for (const name of await fs.readdir(dir)) {
+        if (name.endsWith(suffix)) {
+          await fs.rename(path.join(dir, name), path.join(dir, name.slice(0, -suffix.length)));
+        }
       }
     }
 
@@ -1128,7 +1151,7 @@ test("L15: RESTORING the copies returns records, index and store to byte-identic
 test("R1: a MALFORMED seats.json is refused — and nothing is written", async () => {
   await withTempHome(async (homeDir) => {
     await seed(homeDir, [makeRecord({ acpxRecordId: "r1" })]);
-    await fs.writeFile(path.join(sessionsDir(homeDir), SEAT_STORE_FILE), "{ not json", "utf8");
+    await fs.writeFile(stampedSeatStoreFileIn(sessionsDir(homeDir)), "{ not json", "utf8");
     const before = await snapshot(homeDir);
 
     const result = await runCli(["seats", "backfill", "--apply"], homeDir);
@@ -1155,7 +1178,7 @@ test("R1b: the SINGLE WRITER is what fails closed — backfillSeatRow refuses to
   await withTempHome(async (homeDir) => {
     const dir = sessionsDir(homeDir);
     await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(path.join(dir, SEAT_STORE_FILE), "[]", "utf8");
+    await fs.writeFile(stampedSeatStoreFileIn(dir), "[]", "utf8");
     // Behavioural, not textual: only a write going through `withSeatStoreWrite`
     // inherits the fail-closed guard. A second writer would happily overwrite.
     await assert.rejects(
@@ -1172,7 +1195,7 @@ test("R1b: the SINGLE WRITER is what fails closed — backfillSeatRow refuses to
       (error: unknown) =>
         error instanceof SeatStoreUnwritableError && error.fileState === "malformed",
     );
-    assert.equal(await fs.readFile(path.join(dir, SEAT_STORE_FILE), "utf8"), "[]");
+    assert.equal(await fs.readFile(seatStoreFileIn(dir), "utf8"), "[]");
   });
 });
 
@@ -1207,7 +1230,7 @@ test("R3: an index that fails the all-or-nothing contract is refused, not rebuil
 test("R4: an UNREADABLE store is refused, and it is a DIFFERENT answer from absent", async () => {
   await withTempHome(async (homeDir) => {
     await seed(homeDir, [makeRecord({ acpxRecordId: "r4" })]);
-    const storePath = path.join(sessionsDir(homeDir), SEAT_STORE_FILE);
+    const storePath = stampedSeatStoreFileIn(sessionsDir(homeDir));
     await fs.writeFile(storePath, "{}", "utf8");
     await fs.chmod(storePath, 0o000);
     try {
@@ -1315,7 +1338,7 @@ test("R6 · ALL THREE preflight refusals carry a stable data.detailCode — the 
   // (b) a malformed seats.json — mirrors R1.
   await withTempHome(async (homeDir) => {
     await seed(homeDir, [makeRecord({ acpxRecordId: "r6b" })]);
-    await fs.writeFile(path.join(sessionsDir(homeDir), SEAT_STORE_FILE), "{ not json", "utf8");
+    await fs.writeFile(stampedSeatStoreFileIn(sessionsDir(homeDir)), "{ not json", "utf8");
     const result = await runCli(["seats", "backfill", "--apply", "--format", "json"], homeDir);
     assert.notEqual(result.code, 0, "a malformed store must not exit 0");
     assert.equal(detailCodeOf(result.stdout), "SEAT_STORE_UNWRITABLE");
@@ -2196,7 +2219,10 @@ test(
       );
       assert.equal(closedRow?.closedAt, null, "the SEAT is not closed — only its holder is");
       assert.equal(store.seats.get(seatOpen)?.activeHolderId, "lk1-open", "control: the open seat");
-      assert.deepEqual(store.seats.get(seatOpen)?.brickId, { ref: BRICK_B, validated: false });
+      assert.deepEqual(store.seats.get(seatOpen)?.brickId, {
+        ref: BRICK_B,
+        validated: false,
+      });
     });
   },
 );
@@ -2390,7 +2416,10 @@ test(
       );
       assert.deepEqual(after.seats.get(ids.pointed)?.brickId, { ref: BRICK_C, validated: true });
       assert.equal(after.seats.get(ids.abolished)?.activeHolderId, null);
-      assert.deepEqual(after.seats.get(ids.abolished)?.brickId, { ref: BRICK_A, validated: false });
+      assert.deepEqual(after.seats.get(ids.abolished)?.brickId, {
+        ref: BRICK_A,
+        validated: false,
+      });
       assert.equal(after.seats.get(ids.abolished)?.closedAt, "2026-02-02T00:00:00.000Z");
 
       // A second run reports 0 and writes nothing.

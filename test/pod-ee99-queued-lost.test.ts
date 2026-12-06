@@ -17,6 +17,7 @@ import { serializeSessionRecordForDisk } from "../src/session/persistence/serial
 import { startFakeApiServer, type PodSeed } from "./pod-kit/fake-apiserver.js";
 import { type BrokerScript, startFakeBroker } from "./pod-kit/fake-broker.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 import {
   agentStarts,
   type Fixture,
@@ -29,7 +30,6 @@ import {
   startStubAtrium,
   writeAtriumJson,
 } from "./umq-rig.js";
-
 // brick ee9980e3 — "the message stays queued" must be true, or not said.
 //
 // On a pod-mode control pod every `prompt` is routed (`routed-ensure`) and never reaches atrium's message
@@ -128,7 +128,7 @@ function writeRecord(f: Fixture, command: string): void {
     `${JSON.stringify(serializeSessionRecordForDisk(record))}\n`,
   );
   fs.writeFileSync(
-    path.join(dir, "seats.json"),
+    settledSeatStoreFileIn(dir),
     JSON.stringify({
       [SEAT]: {
         seat_id: SEAT,

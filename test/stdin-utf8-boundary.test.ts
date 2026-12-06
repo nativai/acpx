@@ -12,8 +12,8 @@ import { serializeSessionRecordForDisk } from "../src/session/persistence/serial
 import { startFakeApiServer } from "./pod-kit/fake-apiserver.js";
 import { startFakeBroker } from "./pod-kit/fake-broker.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 import { removeTempHome } from "./temp-home.js";
-
 // brick 6ea6485d — a stdin reader that decodes each read separately turns a multi-byte character that
 // straddles two reads into U+FFFD: silent, exit 0. Three readers had the shape
 // (`routed-branches.ts` and `utility-branch.ts` on the control pod, `readPromptInputFromStdin` in
@@ -143,7 +143,7 @@ async function podRun(args: string[], stdin: Buffer) {
     `${JSON.stringify(serializeSessionRecordForDisk(record))}\n`,
   );
   fs.writeFileSync(
-    path.join(sessions, "seats.json"),
+    stampedSeatStoreFileIn(sessions),
     JSON.stringify({
       [SEAT]: {
         seat_id: SEAT,

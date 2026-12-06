@@ -8,6 +8,7 @@ import { serializeSessionRecordForDisk } from "../src/session/persistence/serial
 import { startFakeApiServer } from "./pod-kit/fake-apiserver.js";
 import { startFakeBroker } from "./pod-kit/fake-broker.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 import {
   makeBox,
   recordPath,
@@ -16,7 +17,6 @@ import {
   startStubAtrium,
   writeAtriumJson,
 } from "./umq-rig.js";
-
 // brick da4b08ec — atrium's batch spawn at a spawned child's first wake, on a pod-mode control pod.
 //
 // atrium's `prompt --no-wait --session-id <id> --batch-file -` carries the batch on STDIN. A routed call
@@ -93,7 +93,7 @@ async function run(batchFlag: string[], stdin: string, options: { noPod?: boolea
     `${JSON.stringify(serializeSessionRecordForDisk(record))}\n`,
   );
   fs.writeFileSync(
-    path.join(dir, "seats.json"),
+    settledSeatStoreFileIn(dir),
     JSON.stringify({
       [SEAT]: {
         seat_id: SEAT,

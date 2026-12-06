@@ -18,7 +18,7 @@ import {
   withTempHome,
   writeSessionRecordFile,
 } from "./runtime-test-helpers.js";
-
+import { seatStoreFileIn } from "./seat-store-fixture.js";
 // Brick eadfe315 (TE-1e13-1): a held first-run dry run (or apply) used to return before the dry-run predictions, so it left out
 // the lone spawn-state removals and the seat folds that the ALLOWED apply makes. A dry run must list everything the apply
 // would do — measured here by comparing the held run's prediction with what the allowed apply then actually does.
@@ -84,7 +84,7 @@ const loneLines = (warnings: string[]): string[] =>
 test("a HELD first-run dry run and a HELD first-run apply both predict the lone spawn-state removal and the seat fold — and the allowed apply then does exactly that", async () => {
   await withTempHome("acpx-archive-first-run-complete-", async (home) => {
     const { hot, lone } = await rig(home);
-    const seatsBefore = await fs.readFile(path.join(hot, "seats.json"), "utf8");
+    const seatsBefore = await fs.readFile(seatStoreFileIn(hot), "utf8");
 
     for (const dryRun of [true, false]) {
       const held = await wave(hot, { dryRun, allowFirstRun: false });
@@ -101,7 +101,7 @@ test("a HELD first-run dry run and a HELD first-run apply both predict the lone 
       assert.equal(held.seatArchive?.seatStoreWrites, 0, "a prediction writes nothing");
       // and it touched nothing
       assert.equal(await fileExists(lone), true);
-      assert.equal(await fs.readFile(path.join(hot, "seats.json"), "utf8"), seatsBefore);
+      assert.equal(await fs.readFile(seatStoreFileIn(hot), "utf8"), seatsBefore);
       await assert.rejects(fs.stat(path.join(home, ".acpx", "sessions-archive")));
     }
 

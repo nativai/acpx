@@ -1,3 +1,4 @@
+import path from "node:path";
 /**
  * THE REGISTRY OF FILES IN `SESSIONS_DIR` THAT ARE NOT SESSION RECORDS.
  *
@@ -54,6 +55,21 @@ export const SESSION_INDEX_FILE = "index.json";
  * It lives INSIDE `SESSIONS_DIR` deliberately: acpx-ui's `fs.watch` covers that
  * directory and not `~/.acpx/`, so a store one level up would not be watched at all. */
 export const SEAT_STORE_FILE = "seats.json";
+
+/** Directory name of the control state: `<acpx home>/control/`, a DIRECT CHILD of the `~/.acpx` mount root and the sibling of
+ * `sessions/` (brick 201a9307; `seat-store-location.ts` has the whole story). Phase 2's sidecars go to `control/sidecars/`. */
+export const CONTROL_DIR_NAME = "control";
+
+/** The control state directory for a sessions directory: its sibling `control`; for a sessions directory not named `sessions`
+ * (tests) the sibling `<sessionDir>.control`. Never inside `sessionDir`. Here, with no imports, so the light module graph
+ * (`pod/armed-guards.ts`) can name it. */
+export function controlStateDir(sessionDir: string): string {
+  const resolved = path.resolve(sessionDir);
+  if (path.basename(resolved) === "sessions") {
+    return path.join(path.dirname(resolved), CONTROL_DIR_NAME);
+  }
+  return `${resolved}.${CONTROL_DIR_NAME}`;
+}
 
 /**
  * True when `filename` is a file acpx keeps in `SESSIONS_DIR` that is NOT a session

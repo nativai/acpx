@@ -56,6 +56,7 @@ import {
   withTempHome,
   writeSessionRecordFile,
 } from "./runtime-test-helpers.js";
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 
 const SEAT = "5eae5eae-5eae-4eae-8eae-5eae5eae5eae";
 const HOLDER = "seat-name-line-holder";
@@ -535,7 +536,9 @@ test("S5 a failed refresh KEEPS the last value — generic stays generic through
     turns: 3,
     // The store goes corrupt after turn 1. A read that answered `generic: false` on failure
     // (`seatNamingForRecord`'s fail-safe) would end the line at turn 2.
-    between: () => [async () => await fs.writeFile(seatStorePath(sessionBaseDir()), "{not json")],
+    between: () => [
+      async () => await fs.writeFile(stampedSeatStoreFileIn(sessionBaseDir()), "{not json"),
+    ],
   });
   assert.deepEqual(tops.map(hasLine), [true, true, true]);
 });
@@ -552,7 +555,9 @@ test("S5 a failed refresh KEEPS the last value — a refreshed `named` beats a s
         await renameSeat(homeDir, "Named mid-turn");
       },
     ],
-    between: () => [async () => await fs.writeFile(seatStorePath(sessionBaseDir()), "{not json")],
+    between: () => [
+      async () => await fs.writeFile(stampedSeatStoreFileIn(sessionBaseDir()), "{not json"),
+    ],
   });
   assert.deepEqual(tops.map(hasLine), [true, false]);
 });
@@ -563,7 +568,7 @@ test("S5 refreshSeatNameTurnFlag itself: a failed read leaves the flag, a good r
     const env = { ACPX_SESSION_RECORD_ID: "r-s5" };
     setSeatNameGenericFlag("r-s5", true);
     await fs.mkdir(sessionBaseDir(), { recursive: true });
-    await fs.writeFile(seatStorePath(sessionBaseDir()), "{not json");
+    await fs.writeFile(stampedSeatStoreFileIn(sessionBaseDir()), "{not json");
     await refreshSeatNameTurnFlag(record);
     assert.equal(seatUnnamedLineForTurnStart(env), SEAT_UNNAMED_LINE, "kept through a failed read");
     // CONTROL: a readable store with the seat named replaces it.

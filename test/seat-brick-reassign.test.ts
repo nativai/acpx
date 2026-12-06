@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { withTempHome } from "./runtime-test-helpers.js";
-
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 /**
  * brick 641ea2f3 / a91f8d23 — "a session is assigned to a brick and then stays there": re-pointing a
  * seat that is ALREADY on a DIFFERENT brick is refused unless `--reassign`. Contract:
@@ -64,7 +64,7 @@ async function withRig(run: (homeDir: string) => Promise<void>): Promise<void> {
 }
 
 function storePath(homeDir: string): string {
-  return path.join(homeDir, ".acpx", "sessions", "seats.json");
+  return stampedSeatStoreFileIn(path.join(homeDir, ".acpx", "sessions"));
 }
 
 async function plantSeat(homeDir: string): Promise<void> {

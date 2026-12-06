@@ -40,6 +40,7 @@ import {
   stopProcess,
   writeQueueOwnerLock,
 } from "./queue-test-helpers.js";
+import { seatStoreFileIn } from "./seat-store-fixture.js";
 import { withTempHome as sharedWithTempHome } from "./temp-home.js";
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.js", import.meta.url));
@@ -2400,7 +2401,7 @@ test("sessions new accepts -s as shorthand for --name, and it names the SEAT", a
     );
     const record = JSON.parse(await fs.readFile(recordPath, "utf8")) as { seat_id?: string };
     const seats = JSON.parse(
-      await fs.readFile(path.join(homeDir, ".acpx", "sessions", "seats.json"), "utf8"),
+      await fs.readFile(seatStoreFileIn(path.join(homeDir, ".acpx", "sessions")), "utf8"),
     ) as Record<string, { name?: string }>;
     assert.equal(seats[String(record.seat_id)]?.name, "ci");
   });
@@ -2445,7 +2446,9 @@ test("sessions new --brick writes record/index, injects env, stamps, and resolve
 
     const index = JSON.parse(
       await fs.readFile(path.join(homeDir, ".acpx", "sessions", "index.json"), "utf8"),
-    ) as { entries?: Array<{ acpxRecordId?: unknown; metadataBrick?: unknown }> };
+    ) as {
+      entries?: Array<{ acpxRecordId?: unknown; metadataBrick?: unknown }>;
+    };
     assert.equal(
       index.entries?.find((entry) => entry.acpxRecordId === childId)?.metadataBrick,
       BRICK_X,
@@ -3262,7 +3265,9 @@ test("a CANCEL with no close still ends the delivery cancelled — only a close 
     const messageId = "9f8e7d6c-1111-4222-8333-444455556666";
     const { cwd, id } = await freshSleepingTarget(homeDir, messageId);
     const cancelled = await runCli(["--cwd", cwd, "codex", "cancel", "--session-id", id], homeDir, {
-      env: { ACPX_SESSION_PRIMER_COMMAND: "/nonexistent/acpx-test-primer.sh" },
+      env: {
+        ACPX_SESSION_PRIMER_COMMAND: "/nonexistent/acpx-test-primer.sh",
+      },
     });
     assert.equal(cancelled.code, 0, cancelled.stderr);
     const terminal = await waitFor(
@@ -6858,7 +6863,9 @@ test("B3 regression: the template auto-fire and copy handoff still submit throug
     const cwd = path.join(homeDir, "workspace");
     await fs.mkdir(cwd, { recursive: true });
     await writeCodexAgentConfig(homeDir, `${MOCK_AGENT_COMMAND} --supports-fork-session`);
-    const env = { ACPX_SESSION_PRIMER_COMMAND: "/nonexistent/acpx-test-primer.sh" };
+    const env = {
+      ACPX_SESSION_PRIMER_COMMAND: "/nonexistent/acpx-test-primer.sh",
+    };
 
     const base = await runCli(
       ["--cwd", cwd, "--format", "json", "codex", "sessions", "new", "--name", "b3-tpl-base"],
@@ -7766,7 +7773,9 @@ test("sessions template --enable marks + closes and survives a re-read; --disabl
     assert.equal(stored.closed, true);
 
     const listed = await runCli(["--format", "json", "codex", "sessions", "templates"], homeDir);
-    const list = JSON.parse(listed.stdout.trim()) as Array<{ acpxRecordId: string }>;
+    const list = JSON.parse(listed.stdout.trim()) as Array<{
+      acpxRecordId: string;
+    }>;
     assert.ok(
       list.some((s) => s.acpxRecordId === "to-template"),
       "now listed as a template",
@@ -7779,7 +7788,10 @@ test("sessions template --enable marks + closes and survives a re-read; --disabl
     assert.equal(disabled.code, 0, disabled.stderr);
     const storedAfter = JSON.parse(
       await fs.readFile(sessionFilePath(homeDir, "to-template"), "utf8"),
-    ) as { template?: { enabled?: unknown; created_at?: unknown }; closed?: unknown };
+    ) as {
+      template?: { enabled?: unknown; created_at?: unknown };
+      closed?: unknown;
+    };
     assert.equal(storedAfter.template?.enabled, false, "marker retracted, not erased");
     assert.equal(typeof storedAfter.template?.created_at, "string", "the block is kept (K10)");
     assert.equal(storedAfter.closed, true, "disable does not reopen");
@@ -7788,7 +7800,9 @@ test("sessions template --enable marks + closes and survives a re-read; --disabl
       ["--format", "json", "codex", "sessions", "templates"],
       homeDir,
     );
-    const listAfter = JSON.parse(listedAfter.stdout.trim()) as Array<{ acpxRecordId: string }>;
+    const listAfter = JSON.parse(listedAfter.stdout.trim()) as Array<{
+      acpxRecordId: string;
+    }>;
     assert.ok(!listAfter.some((s) => s.acpxRecordId === "to-template"), "no longer listed");
   });
 });
@@ -8012,8 +8026,9 @@ async function seatNameOfRecord(homeDir: string, recordId: string): Promise<stri
   const record = JSON.parse(
     await fs.readFile(path.join(sessionsDir, `${encodeURIComponent(recordId)}.json`), "utf8"),
   ) as { seat_id?: string };
-  const seats = JSON.parse(
-    await fs.readFile(path.join(sessionsDir, "seats.json"), "utf8"),
-  ) as Record<string, { name?: string }>;
+  const seats = JSON.parse(await fs.readFile(seatStoreFileIn(sessionsDir), "utf8")) as Record<
+    string,
+    { name?: string }
+  >;
   return seats[String(record.seat_id)]?.name;
 }

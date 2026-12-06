@@ -14,7 +14,7 @@ import {
   withTempHome as withTempHomeFixture,
   writeSessionRecordFile,
 } from "./runtime-test-helpers.js";
-
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 // brick fb1a7a9c — a seated session's brick is decided by its SEAT's brick_id; `metadata.brick`
 // on the record is a CACHE (Daniel, D-BRICK-ON-SEAT: "in future a session doesn't have a brick
 // connection, instead the seat has"). Every row below is a seated record whose SEAT brick
@@ -113,7 +113,9 @@ test("(a) a seated session whose seat brick ≠ its stale metadata.brick gets AC
 
 test("(a) a seated session whose record carries NO metadata.brick still gets the seat's brick", async () => {
   await withTempHome(async (homeDir) => {
-    await plantSeat(homeDir, { brickId: { ref: SEAT_BRICK, validated: false } });
+    await plantSeat(homeDir, {
+      brickId: { ref: SEAT_BRICK, validated: false },
+    });
     const ctx = await connectedSessionContext(seatedRecord(homeDir, "seated-bare", undefined));
     assert.equal(ctx?.brick, SEAT_BRICK);
   });
@@ -151,8 +153,14 @@ test("(b) a seatId whose seat row is missing FAILS OPEN to metadata.brick — a 
 
 test("(b) a malformed seats.json FAILS OPEN to metadata.brick", async () => {
   await withTempHome(async (homeDir) => {
-    await fs.mkdir(path.join(homeDir, ".acpx", "sessions"), { recursive: true });
-    await fs.writeFile(path.join(homeDir, ".acpx", "sessions", "seats.json"), "{ not json", "utf8");
+    await fs.mkdir(path.join(homeDir, ".acpx", "sessions"), {
+      recursive: true,
+    });
+    await fs.writeFile(
+      stampedSeatStoreFileIn(path.join(homeDir, ".acpx", "sessions")),
+      "{ not json",
+      "utf8",
+    );
     const ctx = await connectedSessionContext(
       seatedRecord(homeDir, "seat-corrupt", { brick: STALE_BRICK }),
     );
@@ -449,7 +457,10 @@ test("O3 · `sessions set-metadata brick X` of a container brick (full card over
       BRICK_SHIM_CARD_BYTES: String(2 * 1024 * 1024),
     });
     assert.equal(out.code, 0, out.stderr);
-    assert.deepEqual(await readSeatBrick(homeDir), { ref: NEW_BRICK, validated: true });
+    assert.deepEqual(await readSeatBrick(homeDir), {
+      ref: NEW_BRICK,
+      validated: true,
+    });
     assert.equal((await readCache(homeDir, "o3-holder"))?.brick_validation, "validated");
   });
 });

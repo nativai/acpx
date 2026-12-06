@@ -1,4 +1,5 @@
 import { InvalidArgumentError, type Command } from "commander";
+import { isControlPod } from "../config/control-pod.js";
 import { SessionNotFoundError } from "../errors.js";
 import { describeAbandonedRecordSweep } from "../session/abandoned-record-sweep.js";
 import {
@@ -27,6 +28,10 @@ import {
   reconcileSeatArchive,
   seatArchiveReportLines,
 } from "../session/persistence/seat-archive.js";
+import {
+  controlInitSeatStore,
+  SeatStoreControlInitRefusedError,
+} from "../session/persistence/seat-store.js";
 import {
   countStaleSeatIndexEntries,
   explainSeatRowMissing,
@@ -309,9 +314,9 @@ function parseSeatNameOrThrow(value: string): string {
  * present-and-corrupt store answering ABSENT, which sends an operator to a backfill
  * that refuses to run against a malformed store.
  */
-function refuseUnwritableStore(store: SeatStore, sessionDir: string): void {
+function refuseUnwritableStore(store: SeatStore): void {
   if (store.fileState === "malformed" || store.fileState === "unreadable") {
-    throw new SeatStoreUnwritableError(seatStorePath(sessionDir), store.fileState);
+    throw new SeatStoreUnwritableError(store.storePath, store.fileState);
   }
 }
 
@@ -546,7 +551,7 @@ async function handleSeatsSetBrick(
       reassign: flags.reassign === true,
       sessionDir,
       guard: (store) => {
-        refuseUnwritableStore(store, sessionDir);
+        refuseUnwritableStore(store);
         return requireSeatRow(store, seatId);
       },
     });
@@ -618,7 +623,7 @@ async function handleSeatsRename(
     const name = parseSeatNameOrThrow(nameRef);
     const sessionDir = sessionBaseDir();
     const renamed = await withSeatStoreWrite(sessionDir, (store) => {
-      refuseUnwritableStore(store, sessionDir);
+      refuseUnwritableStore(store);
       const row = requireSeatRow(store, seatId);
       const seats = new Map(store.seats);
       // 🛑 THE SEAT ROW, AND NOTHING ELSE, inside the hold. The one record write of this verb
@@ -703,10 +708,13 @@ async function handleSeatsFavorite(
     const favorite = parseSeatFavoriteFlag(flags);
     const sessionDir = sessionBaseDir();
     const result = await withSeatStoreWrite<SeatFavoriteResult>(sessionDir, (store) => {
-      refuseUnwritableStore(store, sessionDir);
+      refuseUnwritableStore(store);
       const row = requireSeatRow(store, seatId);
       if (row.favorite === favorite) {
-        return { mutation: SEAT_STORE_NO_CHANGE, result: { kind: "no-change", favorite } };
+        return {
+          mutation: SEAT_STORE_NO_CHANGE,
+          result: { kind: "no-change", favorite },
+        };
       }
       const seats = new Map(store.seats);
       // SPREAD the fresh row — this touches `favorite` and nothing else, same
@@ -856,6 +864,48 @@ export function buildSeatDeletion(
   return { seats, outcome };
 }
 
+async function handleSeatsControlInit(
+  command: Command,
+  config: ResolvedAcpxConfig,
+  flags: { podsRecycled?: boolean },
+): Promise<void> {
+  const { format } = resolveGlobalFlags(command, config);
+  // REFUSED unless control-role: in pod placement only the control pod may bring `control/` into use. (Off pod placement there
+  // is no agent pod to distinguish, so a dev box may run it.)
+  if (process.env.ACPX_OWNER_PLACEMENT === "pod" && !isControlPod()) {
+    throw new SeatStoreControlInitRefusedError(
+      "this is not the control pod; run it on the control pod only (an agent pod's `control/` is a read-only bind)",
+    );
+  }
+  const result = await controlInitSeatStore(sessionBaseDir(), {
+    podsRecycled: flags.podsRecycled === true,
+  });
+  if (
+    emitJsonResult(format, {
+      ok: true,
+      ...result,
+      action: `seats_control_init_${result.action}`,
+      result: result.action,
+    })
+  ) {
+    return;
+  }
+  if (format === "quiet") {
+    return;
+  }
+  const evidenceLine =
+    result.evidence === undefined
+      ? ""
+      : ` The bytes found where the tombstone belongs are kept, never read, as ${result.evidence} in the sessions directory: REPORT this to the security coordinator.`;
+  const wiped =
+    result.wiped.length > 0
+      ? ` Removed from control/ before the copy: ${result.wiped.join(", ")}.`
+      : "";
+  process.stdout.write(
+    `seats control-init: ${result.action} ${result.controlDir} (${result.seats} seats).${wiped}${evidenceLine}\n`,
+  );
+}
+
 async function handleSeatsDelete(
   seatRefs: string[],
   command: Command,
@@ -877,7 +927,7 @@ async function handleSeatsDelete(
     const seatIds = [...new Set(seatRefs.map((ref) => parseSeatIdOrThrow(ref)))];
     const sessionDir = sessionBaseDir();
     const outcome = await withSeatStoreWrite(sessionDir, (store) => {
-      refuseUnwritableStore(store, sessionDir);
+      refuseUnwritableStore(store);
       const { seats, outcome: result } = buildSeatDeletion(store, seatIds);
       if (result.deleted.length === 0) {
         // 🛑 `SEAT_STORE_NO_CHANGE`, NOT "write the store back unchanged". Writing an
@@ -1308,7 +1358,7 @@ async function handleSeatsClose(
     // store or a missing/malformed row is refused right here, before any async
     // holder resolution — never as a bare "seat not found" (F1's defect).
     const preflightStore = await readSeatStore(sessionDir);
-    refuseUnwritableStore(preflightStore, sessionDir);
+    refuseUnwritableStore(preflightStore);
     const preflightRow = requireSeatRow(preflightStore, seatId);
 
     // PHASE B — unlocked, async. The record read `mutate` structurally cannot do.
@@ -1320,9 +1370,12 @@ async function handleSeatsClose(
     // statements rather than widening to `SeatCloseResult`, and the branches
     // disagree on `result.kind`'s literal type.
     const result = await withSeatStoreWrite<SeatCloseResult>(sessionDir, (store) => {
-      refuseUnwritableStore(store, sessionDir);
+      refuseUnwritableStore(store);
       const freshRow = requireSeatRow(store, seatId);
-      const decision = decideSeatClose(freshRow, { id: vetted.id, open: vetted.open });
+      const decision = decideSeatClose(freshRow, {
+        id: vetted.id,
+        open: vetted.open,
+      });
       switch (decision.kind) {
         case "already-closed": {
           const outcome: SeatCloseResult = {
@@ -1357,7 +1410,10 @@ async function handleSeatsClose(
             closedAt,
             holderUnresolvable: vetted.dangling ? (vetted.id ?? undefined) : undefined,
           };
-          return { mutation: { kind: "write", seats } as const, result: outcome };
+          return {
+            mutation: { kind: "write", seats } as const,
+            result: outcome,
+          };
         }
         default: {
           // Exhaustive over `SeatCloseDecision["kind"]` — the compiler proves it
@@ -1444,13 +1500,16 @@ async function handleSeatsReopen(
     const seatId = parseSeatIdOrThrow(seatRef);
     const sessionDir = sessionBaseDir();
     const result = await withSeatStoreWrite<SeatReopenResult>(sessionDir, (store) => {
-      refuseUnwritableStore(store, sessionDir);
+      refuseUnwritableStore(store);
       const row = requireSeatRow(store, seatId);
       const decision = decideSeatReopen(row);
       if (decision.kind === "already-open") {
         return {
           mutation: SEAT_STORE_NO_CHANGE,
-          result: { kind: "already-open", activeHolderId: row.activeHolderId },
+          result: {
+            kind: "already-open",
+            activeHolderId: row.activeHolderId,
+          },
         };
       }
       const seats = new Map(store.seats);
@@ -1966,7 +2025,7 @@ export function registerSeatsCommand(parent: Command, config: ResolvedAcpxConfig
     // ⚠️ NAMES EVERY VERB. This string is the only place an operator discovers
     // what exists, so a merge that keeps one lane's wording silently un-advertises
     // the other lane's verbs while every verb still works.
-    "The seat store (~/.acpx/sessions/seats.json): set a seat's brick, rename a seat, " +
+    "The seat store (~/.acpx/sessions/control/seats.json): set a seat's brick, rename a seat, " +
       "star/un-star a seat, close or reopen a seat, delete seat rows, list/show seats, " +
       "backfill seats for sessions that predate the store, and reconcile a holder's seat with " +
       "the ledger of archived seats. acpx owns every write to this store; call these verbs " +
@@ -2147,6 +2206,45 @@ VARIADIC ON PURPOSE. The sweep is a synchronous batch loop, so one invocation pe
     )
     .action(async function (this: Command, seats: string[]) {
       await handleSeatsDelete(seats, this, config);
+    });
+
+  seatsCommand
+    .command("control-init")
+    .description(
+      "Bring the control state directory (~/.acpx/control) into use: wipe whatever is in it, copy the seat store in, " +
+        "stamp it, and tombstone the legacy seats.json. Control pod only; needs --pods-recycled.",
+    )
+    .option(
+      "--pods-recycled",
+      "Acknowledge that every pod that could write the acpx volume now carries the read-only bind on control/ (acpx cannot verify it).",
+    )
+    .option("--format <fmt>", "Output format: text, json, quiet", parseOutputFormat)
+    .addHelpText(
+      "after",
+      `
+WHAT IT DOES, IN THIS ORDER, UNDER THE SEAT LOCK
+  1. lstat control/: it must be a REAL directory (a symlink or a file STOPS it, nothing changed; missing STOPS it in pod
+     placement: infra creates it, empty).
+  2. wipe its CONTENTS (never the directory itself): a pod may have planted a forged seats.json, a symlink or a hard link there
+     before the read-only bind landed. Needs --pods-recycled, because acpx cannot see that the last unbound pod is gone.
+  3. COPY the legacy seats.json in (temp + fsync + rename inside control/, never a hard link), write the stamp, replace the
+     legacy file with a tombstone (its bytes are kept as seats.json.pre-control-<ts>-<hex>), upgrade the stamp.
+Until this has run, pod placement keeps using the legacy seats.json and does not touch control/. After it, a missing,
+symlinked, hard-linked or unreadable control/seats.json is a loud error and never a fallback; the code never removes, renames or
+recreates control/ itself.
+
+IT WIPES ONLY WHEN NO STAMP EXISTS (a first init, after the roll's step 2b). A stamped control/ is genuine: its store is NEVER
+wiped, copied over or rebuilt by this verb, whatever sessions/seats.json says. Re-running it:
+  - on an initialised box: \`already-initialized\` (or \`completed\`, after a crash between the tombstone and the stamp upgrade);
+  - when a pod has overwritten the tombstone: \`tombstone-restored\` — the bytes found there move aside to
+    sessions/seats.json.overwritten-<ts>-<hex> (evidence, never read), the tombstone is written again, the live store is untouched.
+    Report it to the security coordinator;
+  - when the stamp is unreadable or not a stamp, or the store is missing or refused (nlink, symlink, not a regular file): it STOPS
+    and changes nothing.
+`,
+    )
+    .action(async function (this: Command, flags: { podsRecycled?: boolean }) {
+      await handleSeatsControlInit(this, config, flags);
     });
 
   seatsCommand

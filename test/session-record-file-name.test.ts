@@ -517,6 +517,9 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   ),
   "session/persistence/repository.ts::pruneSessions": NOT("per-id stream-file lookup by id prefix"),
   "session/persistence/seat-archive.ts::readSeatArchiveLedger": NOT("the seat-archive dir"),
+  "session/persistence/seat-store.ts::wipeControlContents": NOT(
+    "the control state directory (never the sessions dir): every name in it is removed by `acpx seats control-init`",
+  ),
   "session/persistence/seat-archive.ts::unfoldRacedHolders": NOT(
     "a Set of hot names for `<id>.json` existence checks (Set.has)",
   ),

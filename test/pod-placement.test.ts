@@ -29,7 +29,7 @@ import {
 import { runCli } from "./pod-a3-helpers.js";
 import { startRecordedAtrium } from "./pod-kit/recorded-atrium.js";
 import { makeSessionRecord, writeSessionRecordFile } from "./runtime-test-helpers.js";
-
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 // brick b479441f — C1.1 (the switch, "where am I"), its amendment (NV_POD_UID), C1.2's dispatch and
 // C7.2's `unclassified_command`. Every guarantee has a negative case: an input right in every other
 // respect and wrong in exactly what the clause protects.
@@ -343,11 +343,21 @@ test("agent pod: a target-dependent class decides by the own-session check, aske
   );
   assert.equal(summary(decide(["prompt", "hi"], { pod, target: null })), "branch:message-route");
   assert.equal(
-    summary(decide(["sessions", "set-os", "x", "default"], { pod, target: "rec-own" })),
+    summary(
+      decide(["sessions", "set-os", "x", "default"], {
+        pod,
+        target: "rec-own",
+      }),
+    ),
     "local",
   );
   assert.equal(
-    summary(decide(["sessions", "set-os", "x", "default"], { pod, target: "rec-other" })),
+    summary(
+      decide(["sessions", "set-os", "x", "default"], {
+        pod,
+        target: "rec-other",
+      }),
+    ),
     "branch:pass-through",
   );
   assert.equal(summary(decide(["cancel"], { pod, target: "rec-other" })), "branch:pass-through");
@@ -909,7 +919,7 @@ test("F2: the own-session check answers OWN only on exact evidence, read-only", 
     }),
   );
   fs.writeFileSync(
-    path.join(dir, "seats.json"),
+    settledSeatStoreFileIn(dir),
     JSON.stringify({ "seat-1": { active_holder_id: rec } }),
   );
   const own = (target: Parameters<typeof ownTargetRecordId>[0]) =>
@@ -917,11 +927,22 @@ test("F2: the own-session check answers OWN only on exact evidence, read-only", 
   assert.equal(own({ via: "flag", flag: "--session-id", value: rec }), rec, "record id");
   assert.equal(own({ via: "operand", value: rec }), rec, "operand");
   assert.equal(
-    own({ via: "flag", flag: "--session-url", value: `https://a/?session=${rec}` }),
+    own({
+      via: "flag",
+      flag: "--session-url",
+      value: `https://a/?session=${rec}`,
+    }),
     rec,
   );
   assert.equal(own({ via: "flag", flag: "--seat", value: "seat-1" }), rec, "seat → active holder");
-  assert.equal(own({ via: "flag", flag: "--session-url", value: "https://a/?seat=seat-1" }), rec);
+  assert.equal(
+    own({
+      via: "flag",
+      flag: "--session-url",
+      value: "https://a/?seat=seat-1",
+    }),
+    rec,
+  );
   assert.equal(own({ via: "flag", flag: "--session-id", value: acp }), rec, "ACP id via the index");
   assert.equal(
     own({ via: "flag", flag: "--session-id", value: "444444444444" }),
@@ -930,7 +951,11 @@ test("F2: the own-session check answers OWN only on exact evidence, read-only", 
   );
   // Negatives: another session, an ambiguous suffix, nothing, unreadable files.
   assert.equal(
-    own({ via: "flag", flag: "--session-id", value: "cccccccc-0000-4000-8000-000000000a99" }),
+    own({
+      via: "flag",
+      flag: "--session-id",
+      value: "cccccccc-0000-4000-8000-000000000a99",
+    }),
     null,
   );
   assert.equal(own({ via: "flag", flag: "--session-id", value: "a99" }), null, "ambiguous suffix");

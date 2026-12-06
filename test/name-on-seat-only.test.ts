@@ -8,7 +8,7 @@ import { toSessionIndexEntry, writeSessionIndex } from "../src/session/persisten
 import { parseSessionRecord } from "../src/session/persistence/parse.js";
 import { seatDisplayName } from "../src/session/seat-display-name.js";
 import { makeSessionRecord, withTempHome } from "./runtime-test-helpers.js";
-
+import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
 /**
  * D-NAME-HARD-MIGRATION (brick 15f4ad42, spec AMENDMENT-2026-10-05-NAME-ON-SEAT-ONLY §1/§4):
  * the NAME lives on the SEAT only. The session record has no `name`, no writer sets one, and the
@@ -90,9 +90,18 @@ const ALLOWED_NAME_READS: ReadonlyMap<string, { count: number; why: string }> = 
   ],
   [
     "prompt-content.ts",
-    { count: 4, why: "a prompt content block's `name` (resource/tool blocks), not a session name" },
+    {
+      count: 4,
+      why: "a prompt content block's `name` (resource/tool blocks), not a session name",
+    },
   ],
-  ["errors.ts", { count: 1, why: "`new.target.name` — an Error subclass's own class name" }],
+  [
+    "errors.ts",
+    {
+      count: 1,
+      why: "`new.target.name` — an Error subclass's own class name",
+    },
+  ],
   ["session/messages-log.ts", { count: 1, why: "a tool-use block's `name`" }],
   ["runtime/public/events.ts", { count: 1, why: "a content block's `name`" }],
   [
@@ -105,7 +114,10 @@ const ALLOWED_NAME_READS: ReadonlyMap<string, { count: number; why: string }> = 
   ["agent-registry.ts", { count: 1, why: "an npm package.json `name`" }],
   [
     "models/claude-advertised-label.ts",
-    { count: 1, why: "an advertised model option's `name` (the SDK select option, not a record)" },
+    {
+      count: 1,
+      why: "an advertised model option's `name` (the SDK select option, not a record)",
+    },
   ],
   ["models/catalogue.ts", { count: 1, why: "a model catalogue row's `name`" }],
   ["models/matcher.ts", { count: 1, why: "a model row's `name`" }],
@@ -124,7 +136,10 @@ const ALLOWED_NAME_READS: ReadonlyMap<string, { count: number; why: string }> = 
   ["session/conversation-model.ts", { count: 1, why: "a tool entry's `name`" }],
   [
     "session/persistence/person.ts",
-    { count: 3, why: "a people-list row's display name (C4 leg 3), not a session's name" },
+    {
+      count: 3,
+      why: "a people-list row's display name (C4 leg 3), not a session's name",
+    },
   ],
 ]);
 
@@ -351,8 +366,11 @@ test("an unreadable seat store leaves the index's names exactly as they stand", 
   await withTempHome("acpx-name-on-seat-", async (homeDir) => {
     const dir = path.join(homeDir, ".acpx", "sessions");
     await seedSeat(homeDir, "seat-a", "alpha-seat");
-    await writeSessionIndex(dir, { files: ["a.json"], entries: [entryFor("a", "seat-a")] });
-    await fs.writeFile(path.join(dir, "seats.json"), "{ not json", "utf8");
+    await writeSessionIndex(dir, {
+      files: ["a.json"],
+      entries: [entryFor("a", "seat-a")],
+    });
+    await fs.writeFile(stampedSeatStoreFileIn(dir), "{ not json", "utf8");
     await writeSessionIndex(dir, {
       files: ["a.json"],
       entries: [entryFor("a", "seat-a", "alpha-seat")],

@@ -18,7 +18,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type { MessageLedgerLine } from "../src/cli/message-ledger.js";
 import { withTempHome } from "./runtime-test-helpers.js";
-
+import { seatStoreFileIn } from "./seat-store-fixture.js";
 const CLI_PATH = fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const MOCK_AGENT_PATH = fileURLToPath(new URL("./mock-agent.js", import.meta.url));
 // `--supports-fork-session`: `--from-template` refuses an agent without it.
@@ -127,7 +127,7 @@ async function withRig(run: (rig: Rig) => Promise<void>): Promise<void> {
       return entry;
     };
     const seatRows = async () =>
-      (await readJson(path.join(sessionsDir, "seats.json")).catch(() => ({}))) as Record<
+      (await readJson(seatStoreFileIn(sessionsDir)).catch(() => ({}))) as Record<
         string,
         Record<string, unknown>
       >;
@@ -335,6 +335,10 @@ test("new refuses every invalid first-turn / parent combination before creating 
         error: /--no-parent cannot be combined/,
       },
       { flags: ["--no-parent", "--parent-seat", existingSeat], error: /--no-parent cannot be/ },
+      {
+        flags: ["--no-parent", "--parent-seat", existingSeat],
+        error: /--no-parent cannot be/,
+      },
       {
         flags: ["--no-parent", "--parent-session-url", `${UI_BASE}/?session=${existingId}`],
         error: /--no-parent cannot be combined/,
@@ -1006,7 +1010,10 @@ test("new --from X --prompt-file: the advised handover command, run as printed b
       const target = String(targetResult.acpxRecordId);
       const targetSeat = String(targetResult.seatId);
       const brief = await writePromptFile(rig.stateHome, "the handover brief\n");
-      const env = { ...(await rig.agentEnv(caller)), ACPX_UI_INTERNAL_URL: origin };
+      const env = {
+        ...(await rig.agentEnv(caller)),
+        ACPX_UI_INTERNAL_URL: origin,
+      };
 
       const refused = await rig.cli(
         [...rig.base, "sessions", "new", "--from", target, "--prompt-file", brief],
