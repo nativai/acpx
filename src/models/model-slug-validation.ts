@@ -22,8 +22,14 @@
  */
 
 import {
+  CLAUDE_MANAGED_BASE_URL_PIN_REASON,
+  managedBaseUrlPinMessage,
+  readManagedAnthropicBaseUrlPin,
+} from "../acp/claude-managed-policy.js";
+import {
   depthMechanismForAgentCommand,
   depthRequestUnroutableReason,
+  HARNESS_FACTS,
   harnessIdForAgentCommand,
   harnessProvisionsModelCatalogue,
   isDepthRequestRoutable,
@@ -327,6 +333,35 @@ function assertClaudeFamilyPolicy(ref: ParsedModelRef, agentCommand: string | un
 }
 
 /**
+ * The managed-Claude-policy refusal, create tier (brick 60ffb95f): on a box whose managed
+ * Claude policy pins ANTHROPIC_BASE_URL, an OpenRouter model for a via-shim harness (claude)
+ * cannot be served — the pin overrides the shim URL (M1-D2). Refused at create so a
+ * record-only create (pod mode) fails here rather than at its first turn; the spawn path
+ * (`client.ts` `startPickerShim`) refuses too, for every other way a turn starts.
+ */
+function assertNoManagedBaseUrlPin(
+  requested: string,
+  agentCommand: string | undefined,
+  source: string | null,
+): void {
+  const harness = harnessIdForAgentCommand(agentCommand);
+  if (harness === undefined || HARNESS_FACTS[harness].arbitraryModelSupport !== "via-shim") {
+    return;
+  }
+  if (source !== "openrouter") {
+    return;
+  }
+  const pin = readManagedAnthropicBaseUrlPin();
+  if (pin) {
+    throw new ModelSlugError(
+      managedBaseUrlPinMessage(requested, pin),
+      "MODEL_CLAUDE_MANAGED_BASE_URL_PIN",
+      CLAUDE_MANAGED_BASE_URL_PIN_REASON,
+    );
+  }
+}
+
+/**
  * Returns the resolved model when the catalogue could answer, `null` when it
  * stood aside (cold cache, or nothing to validate). Throws one of the five
  * shapes otherwise.
@@ -372,6 +407,8 @@ export function validateModelSelection(
   // would inherit it exactly: register an alias, and this control stops applying
   // with nothing failing anywhere.
   assertClaudeFamilyPolicy(ref, input.agentCommand);
+  // An explicit `openrouter:` prefix settles the route with no catalogue (cold cache too).
+  assertNoManagedBaseUrlPin(ref.raw, input.agentCommand, ref.source);
 
   const byId = findModelsById(catalogue, ref.id);
   const candidates = candidatesFor(byId, ref, input.agentName);
@@ -388,6 +425,8 @@ export function validateModelSelection(
   if (model === undefined) {
     return null;
   }
+  // A bare slug that resolves to an OpenRouter row takes the picker route on claude.
+  assertNoManagedBaseUrlPin(ref.raw, input.agentCommand, model.source);
   assertModelAvailable(model, ref, input.agentName);
   assertEffortInLadder(model, input.reasoningEffort);
   if (input.assertBracketAsEffort === true) {

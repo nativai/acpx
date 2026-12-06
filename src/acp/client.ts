@@ -165,6 +165,10 @@ import {
   resolveOsRevision,
 } from "./atrium-os.js";
 import {
+  ClaudeManagedBaseUrlPinError,
+  readManagedAnthropicBaseUrlPin,
+} from "./claude-managed-policy.js";
+import {
   HARNESS_FACTS,
   harnessIdForAgentCommand,
   harnessProvisionsModelCatalogue,
@@ -1902,6 +1906,15 @@ export class AcpClient {
     routeModel: string,
     profileBypass: ProfileBypass | undefined,
   ): Promise<void> {
+    // 🛑 FIRST, before the key, the shim and the adapter spawn (`applyProfileEnv` runs ahead of
+    // the spawn): a managed Claude policy that pins ANTHROPIC_BASE_URL overrides the shim URL,
+    // so the turn could only end as Anthropic's "401 Invalid bearer token" (M1-D2). Refuse the
+    // route with the real reason instead. Every picker spawn passes here — owner turns, an
+    // in-process create, a flow's direct send, `exec` (brick 60ffb95f).
+    const pin = readManagedAnthropicBaseUrlPin();
+    if (pin) {
+      throw new ClaudeManagedBaseUrlPinError(routeModel, pin);
+    }
     const credential = resolveOpenRouterBoxCredential();
     if (!credential) {
       throw openRouterBoxCredentialMissing(routeModel);
