@@ -484,6 +484,17 @@ export async function readQueueOwnerRecord(
   return file.kind === "ok" ? file.record : undefined;
 }
 
+/**
+ * Does the session have a LIVE queue owner — a lease whose heartbeat is no older than three missed beats
+ * (`QUEUE_OWNER_STALE_HEARTBEAT_MS`)? One file read: it judges, signals and unlinks nothing and asks no API server,
+ * so a routed call may use it to size its deadline (`ownerLive`, routed-call.ts). A released owner removes its
+ * lease, so "no lease" is "no live owner"; a lease that cannot be read is "not live" too.
+ */
+export async function queueOwnerHeartbeatFresh(sessionId: string): Promise<boolean> {
+  const owner = await readQueueOwnerRecord(sessionId);
+  return owner !== undefined && !isQueueOwnerHeartbeatStale(owner);
+}
+
 /** `matchesQueueOwner` (port of openclaw/acpx 92cd5f8d): one tenure of one owner process. */
 export function matchesQueueOwner(
   lease: Pick<QueueOwnerLease, "sessionId" | "ownerGeneration" | "pod">,

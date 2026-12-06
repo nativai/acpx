@@ -65,6 +65,8 @@ export type BranchDeps = {
   sessionLabels?: (record: RoutedRecord) => Promise<SessionLabels>;
   harnessOf: (agentCommand: string) => string | undefined;
   lookup: AgentPodLookup;
+  /** `owner-ensure` only: does the session have a live queue owner (a fresh lease heartbeat)? Sizes the call's deadline. */
+  ownerLive?: (sessionId: string) => Promise<boolean>;
   /**
    * The uid of the pod the session's LEASE names — the pod the failed call targeted. The DELETE's uid
    * comes from here and nowhere else (C4's precondition exists so a pod that replaced it meanwhile is
@@ -324,6 +326,7 @@ function runOptions(
     ...(plan ? { payload: plan.text } : {}),
     ...(deps.payloadDir ? { payloadDir: deps.payloadDir } : {}),
     ...(routedClass === "owner-ensure" ? { releases: deps.releases() } : {}),
+    ...(routedClass === "owner-ensure" && deps.ownerLive ? { ownerLive: deps.ownerLive } : {}),
   };
 }
 
@@ -546,6 +549,8 @@ async function liveDeps(): Promise<BranchDeps> {
     },
     harnessOf: (command) => agentCommand.acpAdapterKind(command),
     lookup: createAgentPodLookup(process.env),
+    ownerLive: async (sessionId) =>
+      await (await import("../cli/queue/lease-store.js")).queueOwnerHeartbeatFresh(sessionId),
     leasePodUid: async (sessionId) =>
       (await (await import("../cli/queue/lease-store.js")).readQueueOwnerRecord(sessionId))?.pod
         ?.uid,

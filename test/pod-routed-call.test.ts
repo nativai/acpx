@@ -16,6 +16,7 @@ import {
   brokerClassOf,
   buildTransportEnv,
   isUnderSharedRoot,
+  OWNER_ENSURE_COLD_DEADLINE_MS,
   OWNER_ENSURE_DEADLINE_MS,
   OWNER_IF_POD_DEADLINE_MS,
   RELEASE_TOOLS_OPTIONAL,
@@ -773,7 +774,8 @@ test("owner-ensure: no pod → the broker is asked (C4 body incl. releases), the
     const [call] = stub.calls();
     assert.equal(flag(call, "--expect-uid"), UID);
     const delta = Number(flag(call, "--deadline-ms")) - Date.now();
-    assert.ok(delta > 40_000 && delta <= OWNER_ENSURE_DEADLINE_MS);
+    // no pod → the broker started one → a COLD start: 120 s (22e669c7); the 45 s live-owner row is test/pod-owner-cold-deadline.test.ts
+    assert.ok(delta > 115_000 && delta <= OWNER_ENSURE_COLD_DEADLINE_MS);
   } finally {
     await broker.close();
   }
@@ -1333,7 +1335,7 @@ test("M1 F-B fix round 2: the broker's WAKE BOUND is what is left after the call
   assert.ok(over < 1_000, `a spent bound ends the wait at once: ${over}`);
 });
 
-test("deadline counts from the CALL START: a 20 s wake leaves a 25 s deadline in the per-call values", async () => {
+test("deadline counts from the CALL START: a 20 s wake leaves a 100 s (cold) deadline in the per-call values", async () => {
   const broker = await startFakeBroker({ default: { steps: ["scheduling"], final: READY } });
   try {
     const stub = makeStub();
@@ -1344,8 +1346,8 @@ test("deadline counts from the CALL START: a 20 s wake leaves a 25 s deadline in
     await runRoutedCall(ensureOptions(stub, broker.url, { now }));
     const [call] = stub.calls();
     assert.ok(call);
-    assert.equal(Number(flag(call, "--deadline-ms")), base + OWNER_ENSURE_DEADLINE_MS);
-    assert.equal(Number(flag(call, "--deadline-ms")) - (base + 20_000), 25_000);
+    assert.equal(Number(flag(call, "--deadline-ms")), base + OWNER_ENSURE_COLD_DEADLINE_MS);
+    assert.equal(Number(flag(call, "--deadline-ms")) - (base + 20_000), 100_000);
   } finally {
     await broker.close();
   }

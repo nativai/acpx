@@ -50,6 +50,14 @@ export { isReleaseName, RELEASE_NAME, releaseNameOf } from "./placement.js";
 export const ROUTED_CONTRACT_VERSION = 1;
 /** C2 deadlines by class. One named constant each: fault-run calibration may still move them. */
 export const OWNER_ENSURE_DEADLINE_MS = 45_000;
+/**
+ * `owner-ensure` when the session has NO LIVE OWNER (its lease is absent or its heartbeat stale) or its pod was not
+ * Ready (the broker was asked): the call must cover a cold owner start, measured at 40–56 s for an empty session and
+ * longer for a multi-MB transcript (brick 22e669c7, F3 of 30f5e778). At 45 s such a call was killed
+ * (`ROUTED outcome=unknown reason=deadline`), its owner came up prompt-less and idle-released after 5 min, and the
+ * next retry was cold again. `owner-if-pod` (`recover`, `close`, `status`, …) starts no owner and keeps its own 20 s.
+ */
+export const OWNER_ENSURE_COLD_DEADLINE_MS = 120_000;
 export const OWNER_IF_POD_DEADLINE_MS = 20_000;
 /**
  * C2 amendment (program HoD): a transport `75 agent_unreachable` is held as `pod_starting
@@ -153,6 +161,12 @@ export type RoutedCallOptions = {
   releases?: ResolveReleasesResult;
   /** The API server's view of the pod. Required for `owner-ensure` and `owner-if-pod`. */
   lookup?: AgentPodLookup;
+  /**
+   * `owner-ensure`: does the session have a LIVE queue owner right now (a lease with a fresh heartbeat)? `false`,
+   * a throw, or an absent seam all mean "cold" and give the call {@link OWNER_ENSURE_COLD_DEADLINE_MS}: no
+   * information never shortens the deadline.
+   */
+  ownerLive?: (sessionId: string) => Promise<boolean>;
   /** `one-shot` only: the uid the caller expects (the pod's, from its lookup). */
   expectUid?: string;
   callId?: string;
@@ -449,7 +463,12 @@ function isRefusalCandidate(firstLine: string): boolean {
   return REFUSAL_LINE_RE.test(firstLine);
 }
 
-type EnsuredPod = { uid: string; ip?: string };
+type EnsuredPod = {
+  uid: string;
+  ip?: string;
+  /** The API server showed no READY pod for the key, so the broker was asked to start one: a cold start. */
+  podWasStarted?: true;
+};
 
 function sessionUrlField(value: RoutedCallTarget["sessionUrl"]): { sessionUrl?: string } {
   const url = typeof value === "function" ? value() : value;
@@ -797,7 +816,7 @@ async function ensureOwnerPod(options: RoutedCallOptions, callId: string): Promi
     refuseReadyPodWithoutPi(options, found.releases, callId);
     return { uid: found.uid, ip: found.ip };
   }
-  return await askBroker(options, callId);
+  return { ...(await askBroker(options, callId)), podWasStarted: true };
 }
 
 /**
@@ -837,9 +856,27 @@ async function resolvePod(
   return { uid: found.uid, ip: found.ip };
 }
 
-function deadlineFor(options: RoutedCallOptions): number {
+/**
+ * `owner-ensure` is COLD when its pod was not Ready (the broker was asked) or the session has no live owner
+ * (`ownerLive`: lease + fresh heartbeat, the state acpx keeps in `~/.acpx/queues`). Every other class is never cold.
+ */
+async function isColdOwnerStart(options: RoutedCallOptions, pod: EnsuredPod): Promise<boolean> {
+  if (options.class !== "owner-ensure") {
+    return false;
+  }
+  if (pod.podWasStarted) {
+    return true;
+  }
+  try {
+    return !(await options.ownerLive?.(options.target.sessionId));
+  } catch {
+    return true;
+  }
+}
+
+function deadlineFor(options: RoutedCallOptions, cold = false): number {
   const byClass: Record<RoutedClass, number | undefined> = {
-    "owner-ensure": OWNER_ENSURE_DEADLINE_MS,
+    "owner-ensure": cold ? OWNER_ENSURE_COLD_DEADLINE_MS : OWNER_ENSURE_DEADLINE_MS,
     "owner-if-pod": OWNER_IF_POD_DEADLINE_MS,
     "one-shot": options.deadlineMs,
   };
@@ -889,6 +926,8 @@ async function dispatch(
     payloadPath: string | undefined;
     /** C2 (stream HoD, 2026-11-21): the deadline counts from the CALL START, the broker POST included. */
     callStartMs: number;
+    /** `owner-ensure` only: the call must cover a cold owner start ({@link isColdOwnerStart}). */
+    cold: boolean;
     debug: NonNullable<RoutedCallOptions["debug"]>;
   },
 ): Promise<RoutedCallResult> {
@@ -899,7 +938,7 @@ async function dispatch(
     args: transportArgs({
       key: options.key,
       callId: ctx.callId,
-      deadlineAtMs: ctx.callStartMs + deadlineFor(options),
+      deadlineAtMs: ctx.callStartMs + deadlineFor(options, ctx.cold),
       expectUid: pod.uid,
       address: pod.ip,
       payloadPath: ctx.payloadPath,
@@ -961,7 +1000,8 @@ export async function runRoutedCall(options: RoutedCallOptions): Promise<RoutedC
     }
     const debug =
       options.debug ?? appendDroppedStderr(path.join(path.dirname(payloadDir), "routed-calls.log"));
-    return await dispatch(options, pod, { callId, now, payloadPath, callStartMs, debug });
+    const cold = await isColdOwnerStart(options, pod);
+    return await dispatch(options, pod, { callId, now, payloadPath, callStartMs, cold, debug });
   } finally {
     removeQuietly(payloadPath);
   }
