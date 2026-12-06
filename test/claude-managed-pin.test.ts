@@ -178,6 +178,7 @@ test("CREATE · an OpenRouter model for claude is refused on a pinned box (prefi
   const bare = catalogue.models.find((m) => m.source === "openrouter" && m.availability.claude?.ok);
   assert.ok(bare);
   const dir = managedDir({ pin: "https://api.anthropic.com" });
+  const openDir = managedDir();
   try {
     await withSeam(dir, () => {
       for (const model of [`openrouter:${bare.id}`, bare.id]) {
@@ -210,7 +211,7 @@ test("CREATE · an OpenRouter model for claude is refused on a pinned box (prefi
       );
     });
     // CONTROL: no pin ⇒ the same claude create validates.
-    await withSeam(managedDir(), () => {
+    await withSeam(openDir, () => {
       assert.doesNotThrow(() =>
         validateModelSelection(catalogue, {
           model: `openrouter:${bare.id}`,
@@ -221,6 +222,7 @@ test("CREATE · an OpenRouter model for claude is refused on a pinned box (prefi
     });
   } finally {
     removeTempHomeSync(dir);
+    removeTempHomeSync(openDir);
   }
 });
 
@@ -386,6 +388,7 @@ test("CLI · `claude sessions new --model openrouter:<slug>` on a pinned box is 
 
 test("CLI · `models list --agent claude` on a pinned box marks OpenRouter rows unavailable with the reason", async () => {
   const dir = managedDir({ pin: "https://api.anthropic.com" });
+  const openDir = managedDir();
   const home = tempDir("acpx-managed-list-");
   try {
     fs.mkdirSync(path.join(home, ".acpx"), { recursive: true });
@@ -401,12 +404,13 @@ test("CLI · `models list --agent claude` on a pinned box marks OpenRouter rows 
     assert.match(listed.out, new RegExp(CLAUDE_MANAGED_BASE_URL_PIN_REASON));
     // CONTROL: the same list without the pin carries no such reason.
     const open = await runCli(["--format", "json", "models", "list", "--agent", "claude"], home, {
-      [CLAUDE_MANAGED_SETTINGS_DIR_TEST_ENV]: managedDir(),
+      [CLAUDE_MANAGED_SETTINGS_DIR_TEST_ENV]: openDir,
     });
     assert.equal(open.code, 0, open.out);
     assert.doesNotMatch(open.out, new RegExp(CLAUDE_MANAGED_BASE_URL_PIN_REASON));
   } finally {
     removeTempHomeSync(home);
     removeTempHomeSync(dir);
+    removeTempHomeSync(openDir);
   }
 });
