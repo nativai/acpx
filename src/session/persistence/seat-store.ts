@@ -1279,7 +1279,10 @@ function compactStamp(): string {
  *    `sessions/seats.json.pre-control-<ts>-<hex>` — a name no reader reads, the ROLLBACK COPY — and the tombstone
  *    replaces it (temp + rename; the temp name does not start with `seats.json.`, so no seat-store observer counts it).
  */
-async function tombstoneLegacyStore(sessionDir: string): Promise<void> {
+async function tombstoneLegacyStore(
+  sessionDir: string,
+  copyKind: "pre-control" | "overwritten" = "pre-control",
+): Promise<string | null> {
   const legacy = legacySeatStorePath(sessionDir);
   assertBoxWideWriteAllowed("seat-store", legacy);
   let existing: string | undefined;
@@ -1291,11 +1294,11 @@ async function tombstoneLegacyStore(sessionDir: string): Promise<void> {
     }
   }
   if (existing !== undefined && isSeatStoreTombstone(existing)) {
-    return;
+    return null;
   }
   let rollbackCopy: string | null = null;
   if (existing !== undefined) {
-    rollbackCopy = `${SEAT_STORE_FILE}.pre-control-${compactStamp()}-${randomUUID().slice(0, 8)}`;
+    rollbackCopy = `${SEAT_STORE_FILE}.${copyKind}-${compactStamp()}-${randomUUID().slice(0, 8)}`;
     await fs.writeFile(path.join(sessionDir, rollbackCopy), existing, {
       encoding: "utf8",
       flag: "wx",
@@ -1309,6 +1312,7 @@ async function tombstoneLegacyStore(sessionDir: string): Promise<void> {
     await fs.rm(tempFile, { force: true });
     throw error;
   }
+  return rollbackCopy;
 }
 
 /** The migration's closing steps, after the store file exists: tombstone the legacy file, THEN upgrade the stamp to `migrated`.
@@ -1406,11 +1410,13 @@ export class SeatStoreControlInitRefusedError extends AcpxOperationalError {
 }
 
 export type ControlInitResult = {
-  readonly action: "initialized" | "already-initialized" | "completed";
+  readonly action: "initialized" | "already-initialized" | "completed" | "tombstone-restored";
   readonly controlDir: string;
   /** Entries removed from `control/` (names only): whatever was there before init is not trusted. */
   readonly wiped: readonly string[];
   readonly seats: number;
+  /** `tombstone-restored` only: the file (in `sessions/`) holding the bytes found where the tombstone should be. EVIDENCE, never read. */
+  readonly evidence?: string;
 };
 
 async function lstatOrUndefinedAsync(file: string): Promise<import("node:fs").Stats | undefined> {
@@ -1500,6 +1506,7 @@ async function initResult(
   action: ControlInitResult["action"],
   sessionDir: string,
   wiped: readonly string[],
+  evidence?: string | null,
 ): Promise<ControlInitResult> {
   const file = seatStorePath(sessionDir);
   return {
@@ -1507,21 +1514,8 @@ async function initResult(
     controlDir: controlStateDir(sessionDir),
     wiped,
     seats: seatCount(await readStoreFile(file, file)),
+    ...(typeof evidence === "string" ? { evidence } : {}),
   };
-}
-
-/** An initialised box: a no-op that NEVER wipes the live store, and refuses (loudly) when the store is missing or refused. */
-async function alreadyInitialized(sessionDir: string): Promise<ControlInitResult> {
-  const problem = await seatStoreFileProblem(sessionDir);
-  const missing = (await lstatOrUndefinedAsync(seatStorePath(sessionDir))) === undefined;
-  if (missing || problem !== undefined) {
-    throw refuseInit(
-      `the stamp says ${controlStateDir(sessionDir)} is initialised but its store ${problem ?? "is missing"}. Init never ` +
-        `rebuilds over an initialised store and does not wipe it; restore it from the rollback copy named by the tombstone ` +
-        `(see the roll order)`,
-    );
-  }
-  return await initResult("already-initialized", sessionDir, []);
 }
 
 /** What init would copy in: the legacy store, or an empty one on a box with none. A tombstone or a store that does not parse STOPS it. */
@@ -1542,33 +1536,73 @@ function payloadForInit(legacyBytes: string | undefined): string {
   return legacyBytes;
 }
 
-/** GENUINE init is proven by the TOMBSTONE (control wrote it, in `sessions/`), never by the stamp alone: a pod may have planted a
- * stamp and a store in `control/` before the bind landed, and that is exactly what init exists to wipe. An initialised box is a
- * no-op; a crash after the tombstone is finished; anything else (`undefined`) is wiped and initialised. */
-async function settleExistingInit(
+/**
+ * WHEN INIT MAY WIPE (ruling of 2026-12-06, round 2): ONLY when NO stamp exists — a first init, after the roll's step 2b. After
+ * 2b a valid stamp in `control/` can only have been written by `control-init`, so a stamped `control/` is genuine and its store is
+ * NEVER wiped, copied over or rebuilt by init, whatever `sessions/seats.json` says (a pod can overwrite that file at will).
+ *  - an unreadable stamp, or a file at the stamp's path that is not a stamp ⇒ STOP, nothing changed;
+ *  - a valid stamp but the store file missing or refused (nlink, symlink, not regular) ⇒ STOP (`alreadyInitialized`'s refusal);
+ *  - a valid stamp, a sound store, and the TOMBSTONE in place ⇒ `already-initialized`, or `completed` when the stamp is still `migrating`;
+ *  - a valid stamp, a sound store, and anything else where the tombstone belongs ⇒ `tombstone-restored`: those bytes move aside
+ *    as evidence (`sessions/seats.json.overwritten-<ts>-<hex>`), the tombstone is written again, the stamp becomes `migrated`.
+ *    The live store is byte-identical before and after.
+ * Returns `undefined` only for "no stamp": the caller then wipes and initialises.
+ */
+/** STOP (nothing changed) on a stamp init cannot judge, and on a stamped control/ whose store is missing or refused. */
+async function refuseUnjudgeableOrBroken(
+  sessionDir: string,
+  stamp: SeatStoreStampState,
+): Promise<void> {
+  if (stamp === "invalid" || stamp === "error") {
+    throw refuseInit(
+      `${seatStoreStampPath(sessionDir)} ${stamp === "invalid" ? "exists but is not a stamp" : "could not be read"}. Init does not ` +
+        `wipe or rewrite anything around a stamp it cannot judge: nothing was changed. Investigate it (a pod without the bind may ` +
+        `have written it), then remove it by hand on the control pod and re-run`,
+    );
+  }
+  const problem = await seatStoreFileProblem(sessionDir);
+  const missing = (await lstatOrUndefinedAsync(seatStorePath(sessionDir))) === undefined;
+  if (missing || problem !== undefined) {
+    throw refuseInit(
+      `the stamp says ${controlStateDir(sessionDir)} is initialised but its store ${problem ?? "is missing"}. Init never rebuilds over ` +
+        `a stamped control directory and does not wipe it; restore the store from the rollback copy named by the tombstone ` +
+        `(see the roll order). If this is a crash between the stamp and the store, remove ${seatStoreStampPath(sessionDir)} by hand ` +
+        `and re-run`,
+    );
+  }
+}
+
+async function settleStampedInit(
   sessionDir: string,
   legacyBytes: string | undefined,
 ): Promise<ControlInitResult | undefined> {
-  if (legacyBytes === undefined || !isSeatStoreTombstone(legacyBytes)) {
+  const stamp = await seatStoreStampState(sessionDir);
+  if (stamp === "absent") {
     return undefined;
   }
-  const stamp = await seatStoreStampState(sessionDir);
-  if (stamp === "migrated") {
-    return await alreadyInitialized(sessionDir);
-  }
-  const storePresent = (await lstatOrUndefinedAsync(seatStorePath(sessionDir))) !== undefined;
-  if (stamp === "migrating" && storePresent) {
+  await refuseUnjudgeableOrBroken(sessionDir, stamp);
+  if (legacyBytes !== undefined && isSeatStoreTombstone(legacyBytes)) {
+    if (stamp === "migrated") {
+      return await initResult("already-initialized", sessionDir, []);
+    }
     await finishMigrationOrThrow(sessionDir);
     return await initResult("completed", sessionDir, []);
   }
-  return undefined;
+  const evidence = await tombstoneLegacyStore(sessionDir, "overwritten");
+  await writeSeatStoreStamp(sessionDir, "migrated");
+  process.stderr.write(
+    `[acpx] ERROR SEAT_STORE_TOMBSTONE_RESTORED: ${legacySeatStorePath(sessionDir)} was not the tombstone (a pod overwrote it). ` +
+      `Its bytes are kept as ${evidence === null ? "(there was no file)" : path.join(sessionDir, evidence)}, never read; the tombstone is ` +
+      `back and the live store ${seatStorePath(sessionDir)} was not touched. Report this to the security coordinator.\n`,
+  );
+  return await initResult("tombstone-restored", sessionDir, [], evidence);
 }
 
 async function controlInitHold(sessionDir: string, lockPath: string): Promise<ControlInitResult> {
   const dir = controlStateDir(sessionDir);
   await requireRealControlDir(dir);
   const legacyBytes = await readOrUndefined(legacySeatStorePath(sessionDir));
-  const settled = await settleExistingInit(sessionDir, legacyBytes);
+  const settled = await settleStampedInit(sessionDir, legacyBytes);
   if (settled !== undefined) {
     return settled;
   }

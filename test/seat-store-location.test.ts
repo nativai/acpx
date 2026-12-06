@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -29,6 +30,7 @@ import {
   withSeatStoreWrite,
   type SeatRecord,
 } from "../src/session/persistence/seat-store.js";
+import { runSeatBackfill } from "../src/session/seat-backfill.js";
 
 // brick 201a9307 — the seat store lives in its own directory (`<acpx home>/control/`), so infra can mount it
 // read-only in agent pods. Rows: the migration, the ENOENT-only fallback, the unstamped-file refusal, the lock.
@@ -715,13 +717,12 @@ test("INIT · control/ missing in pod placement STOPS (infra creates it; acpx ne
   });
 });
 
-test("INIT · wipes planted contents (file, symlink, hard link, subdirectory), COPIES the legacy store (new inode, nlink 1), tombstones, never replaces the directory", async () => {
+test("INIT · with NO stamp, wipes planted contents (file, symlink, hard link, subdirectory), COPIES the legacy store (new inode, nlink 1), tombstones, never replaces the directory", async () => {
   await asPodPlacement(async () => {
     const dir = await podBox();
     const control = controlStateDir(dir);
     const dirInode = (await fs.stat(control)).ino;
     await fs.writeFile(seatStorePath(dir), persisted(PLANTED, "intruder"), "utf8");
-    await fs.writeFile(seatStoreStampPath(dir), seatStoreStampPayload("migrated"), "utf8");
     await fs.symlink(path.join(dir, "nowhere"), path.join(control, "link"));
     await fs.link(legacySeatStorePath(dir), path.join(control, "hard"));
     await fs.mkdir(path.join(control, "sidecars"));
@@ -730,7 +731,7 @@ test("INIT · wipes planted contents (file, symlink, hard link, subdirectory), C
 
     const result = await controlInitSeatStore(dir, { podsRecycled: true });
     assert.equal(result.action, "initialized");
-    assert.deepEqual(result.wiped, [".migrated-by-acpx", "hard", "link", "seats.json", "sidecars"]);
+    assert.deepEqual(result.wiped, ["hard", "link", "seats.json", "sidecars"]);
     const st = await fs.stat(seatStorePath(dir));
     assert.equal(st.nlink, 1);
     assert.notEqual(st.ino, legacyInode, "the store is a COPY, not a link to the legacy inode");
@@ -764,15 +765,38 @@ test("INIT · after init, seat writes and a second init never remove, rename or 
   });
 });
 
-test("INIT · crash after the stamp (migrating, no store file): pod writes REFUSE (init in progress); re-running init completes it", async () => {
+test("INIT · crash after the stamp (migrating, no store file): pod writes REFUSE; init STOPS (a stamped control/ is never wiped); removing the stamp by hand and re-running initialises", async () => {
   await asPodPlacement(async () => {
     const dir = await podBox();
     await plantStamp(dir, "migrating");
     await assert.rejects(addSeat(dir, NEW_SEAT, "x"), /SEAT_STORE_INIT_IN_PROGRESS/);
+    await assert.rejects(controlInitSeatStore(dir, { podsRecycled: true }), /remove .*by hand/);
+    assert.equal(await exists(seatStoreStampPath(dir)), true, "nothing was changed");
+    await fs.rm(seatStoreStampPath(dir));
     const result = await controlInitSeatStore(dir, { podsRecycled: true });
     assert.equal(result.action, "initialized");
     await addSeat(dir, NEW_SEAT, "holder-b");
     assert.equal((await readSeatStore(dir)).seats.size, 2);
+  });
+});
+
+test("INIT · crash after the store file (migrating stamp, store, legacy still real): init is `tombstone-restored`, the store is untouched, the legacy bytes are kept as evidence", async () => {
+  await asPodPlacement(async () => {
+    resetSeatStoreRefusalWarnings();
+    const dir = await podBox();
+    const original = await fs.readFile(legacySeatStorePath(dir), "utf8");
+    await plantStamp(dir, "migrating");
+    await fs.writeFile(seatStorePath(dir), original, "utf8");
+    const before = await sha(seatStorePath(dir));
+    await withStderr(async () => {
+      const result = await controlInitSeatStore(dir, { podsRecycled: true });
+      assert.equal(result.action, "tombstone-restored");
+      assert.match(result.evidence ?? "", /^seats\.json\.overwritten-/);
+      assert.equal(await fs.readFile(path.join(dir, result.evidence ?? ""), "utf8"), original);
+    });
+    assert.equal(await sha(seatStorePath(dir)), before);
+    assert.equal(JSON.parse(await fs.readFile(seatStoreStampPath(dir), "utf8")).phase, "migrated");
+    assert.equal(isSeatStoreTombstone(await fs.readFile(legacySeatStorePath(dir), "utf8")), true);
   });
 });
 
@@ -897,7 +921,7 @@ test("HARDLINK · a SYMLINKED control directory, or a symlinked store file, afte
   assert.match(stderr, /SEAT_STORE_NOT_REGULAR_REFUSED/);
 });
 
-test("STRICT · pod placement: a FORGED stamp + store planted in control/ before init is never trusted (no tombstone) and init wipes it", async () => {
+test("STRICT · pod placement: a FORGED stamp + store planted in control/ before init is never trusted by a reader; the roll's step 2b (not init) removes it, and the first init then reports `initialized`", async () => {
   await asPodPlacement(async () => {
     resetSeatStoreRefusalWarnings();
     const dir = await podBox();
@@ -914,8 +938,13 @@ test("STRICT · pod placement: a FORGED stamp + store planted in control/ before
       assert.equal((await locateSeatStore(dir)).kind, "closed");
     });
     assert.match(stderr, new RegExp(SEAT_STORE_FAILED_CLOSED_TOKEN));
+    // ROLL-ORDER step 2b: remove the CONTENTS of control/ by hand, never the directory
+    for (const name of await fs.readdir(controlStateDir(dir))) {
+      await fs.rm(path.join(controlStateDir(dir), name), { recursive: true, force: true });
+    }
     const result = await controlInitSeatStore(dir, { podsRecycled: true });
     assert.equal(result.action, "initialized");
+    assert.deepEqual(result.wiped, []);
     const store = await readSeatStore(dir);
     assert.equal(store.seats.has(PLANTED), false);
     assert.equal(store.seats.get(REAL)?.activeHolderId, "holder-a");
@@ -944,5 +973,191 @@ test("STRICT · pod placement: an OVERWRITTEN tombstone (a planted real legacy f
       assert.equal(store.fileState, "unreadable");
       assert.equal(store.seats.has(PLANTED), false);
     });
+  });
+});
+
+// ─── ROUND 2 (ruling of 2026-12-06) ──────────────────────────────────────────────────────────────────────────────
+
+async function sha(file: string): Promise<string> {
+  return createHash("sha256")
+    .update(await fs.readFile(file))
+    .digest("hex");
+}
+
+test("R2a · after init, a pod overwrites the tombstone with a forged real store: readers are closed, control-init says `tombstone-restored`, the live store's sha256 is unchanged, no reader honours the forged bytes at any point, the evidence file holds them", async () => {
+  await asPodPlacement(async () => {
+    resetSeatStoreRefusalWarnings();
+    const dir = await podBox();
+    await controlInitSeatStore(dir, { podsRecycled: true });
+    await addSeat(dir, NEW_SEAT, "holder-b"); // a post-init write the forged legacy file knows nothing of
+    const live = await sha(seatStorePath(dir));
+    const dirInode = (await fs.stat(controlStateDir(dir))).ino;
+    const forged = persisted(PLANTED, "intruder");
+    await fs.writeFile(legacySeatStorePath(dir), forged, "utf8");
+    await withStderr(async () => {
+      assert.equal((await readSeatStore(dir)).fileState, "unreadable", "closed before the repair");
+      assert.equal((await locateSeatStore(dir)).kind, "closed");
+      const result = await controlInitSeatStore(dir, { podsRecycled: true });
+      assert.equal(result.action, "tombstone-restored");
+      assert.deepEqual(result.wiped, []);
+      assert.match(result.evidence ?? "", /^seats\.json\.overwritten-\d+T\d+Z-[0-9a-f]{8}$/);
+      assert.equal(await fs.readFile(path.join(dir, result.evidence ?? ""), "utf8"), forged);
+    });
+    assert.equal(await sha(seatStorePath(dir)), live, "the live store is byte-identical");
+    assert.equal((await fs.stat(controlStateDir(dir))).ino, dirInode);
+    assert.equal(isSeatStoreTombstone(await fs.readFile(legacySeatStorePath(dir), "utf8")), true);
+    const after = await readSeatStore(dir);
+    assert.equal(after.fileState, "ok");
+    assert.equal(after.seats.has(PLANTED), false);
+    assert.equal(after.seats.size, 2, "the post-init write is still there");
+    // and a re-run is now a plain no-op
+    assert.equal(
+      (await controlInitSeatStore(dir, { podsRecycled: true })).action,
+      "already-initialized",
+    );
+  });
+});
+
+test("R2a · the tombstone DELETED (not overwritten) is restored the same way, with no evidence file", async () => {
+  await asPodPlacement(async () => {
+    resetSeatStoreRefusalWarnings();
+    const dir = await podBox();
+    await controlInitSeatStore(dir, { podsRecycled: true });
+    const live = await sha(seatStorePath(dir));
+    await fs.rm(legacySeatStorePath(dir));
+    await withStderr(async () => {
+      const result = await controlInitSeatStore(dir, { podsRecycled: true });
+      assert.equal(result.action, "tombstone-restored");
+      assert.equal(result.evidence, undefined);
+    });
+    assert.equal(await sha(seatStorePath(dir)), live);
+    assert.equal(isSeatStoreTombstone(await fs.readFile(legacySeatStorePath(dir), "utf8")), true);
+  });
+});
+
+test("R2b · an INVALID stamp file makes control-init STOP, nothing changed; so does an unreadable one", async () => {
+  await asPodPlacement(async () => {
+    const dir = await podBox();
+    await fs.writeFile(seatStoreStampPath(dir), "not a stamp", "utf8");
+    await fs.writeFile(seatStorePath(dir), persisted(PLANTED, "intruder"), "utf8");
+    const legacyBefore = await fs.readFile(legacySeatStorePath(dir), "utf8");
+    const control = controlStateDir(dir);
+    const before = (await fs.readdir(control)).toSorted();
+    await assert.rejects(
+      controlInitSeatStore(dir, { podsRecycled: true }),
+      /exists but is not a stamp/,
+    );
+    assert.deepEqual((await fs.readdir(control)).toSorted(), before, "nothing wiped");
+    assert.equal(await fs.readFile(seatStoreStampPath(dir), "utf8"), "not a stamp");
+    assert.equal(await fs.readFile(legacySeatStorePath(dir), "utf8"), legacyBefore);
+    // unreadable: a directory where the stamp should be
+    await fs.rm(seatStoreStampPath(dir));
+    await fs.mkdir(seatStoreStampPath(dir));
+    await assert.rejects(controlInitSeatStore(dir, { podsRecycled: true }), /could not be read/);
+    assert.equal(await fs.readFile(legacySeatStorePath(dir), "utf8"), legacyBefore);
+    assert.equal(await exists(seatStorePath(dir)), true, "the planted file was not wiped");
+  });
+});
+
+test("R2c · a first init after step 2b still reports `initialized`, with nothing wiped", async () => {
+  await asPodPlacement(async () => {
+    const dir = await podBox();
+    const result = await controlInitSeatStore(dir, { podsRecycled: true });
+    assert.equal(result.action, "initialized");
+    assert.deepEqual(result.wiped, []);
+  });
+});
+
+test("R2 · a stamped control/ whose store is refused (nlink 2) or missing STOPS init and changes nothing", async () => {
+  await asPodPlacement(async () => {
+    resetSeatStoreRefusalWarnings();
+    const dir = await podBox();
+    await controlInitSeatStore(dir, { podsRecycled: true });
+    await fs.link(seatStorePath(dir), path.join(dir, "extra-name"));
+    const live = await fs.readFile(seatStorePath(dir), "utf8");
+    await assert.rejects(controlInitSeatStore(dir, { podsRecycled: true }), /HARDLINK_REFUSED/);
+    assert.equal(await fs.readFile(seatStorePath(dir), "utf8"), live);
+    await fs.rm(path.join(dir, "extra-name"));
+    await fs.rm(seatStorePath(dir));
+    await assert.rejects(controlInitSeatStore(dir, { podsRecycled: true }), /is missing/);
+  });
+});
+
+// ─── `isOwn` on the check's three layouts (the pod reader refuses a closed store) ───────────────────────────────
+
+test("OWN · the pod reader reads NOTHING from a closed store: `isOwn` is false for the check's three layouts", async () => {
+  await asPodPlacement(async () => {
+    resetSeatStoreRefusalWarnings();
+    const own = "aaaaaaaa-1111-4222-8333-444444444444";
+    const pod = agentPodName(own);
+    const forgedOwn = JSON.stringify({ [REAL]: { active_holder_id: own } });
+    const isOwn = (dir: string): boolean =>
+      ownTargetRecordId({ via: "flag", flag: "--seat", value: REAL }, pod, dir) === own;
+    // (a) pre-init: a forged `migrated` stamp + a forged store naming the caller; the legacy file is real and names someone else
+    const a = await podBox();
+    fsSync.writeFileSync(path.join(a, "index.json"), JSON.stringify({ entries: [] }));
+    await fs.writeFile(seatStoreStampPath(a), seatStoreStampPayload("migrated"), "utf8");
+    await fs.writeFile(seatStorePath(a), forgedOwn, "utf8");
+    await withStderr(async () => {
+      assert.equal(isOwn(a), false, "(a) forged migrated stamp + forged store");
+    });
+    // (b) post-init: the store has two names (nlink 2) and its content says OWN
+    const b = await podBox();
+    fsSync.writeFileSync(path.join(b, "index.json"), JSON.stringify({ entries: [] }));
+    await controlInitSeatStore(b, { podsRecycled: true });
+    await fs.writeFile(seatStorePath(b), forgedOwn, "utf8");
+    await fs.link(seatStorePath(b), path.join(b, "second-name"));
+    await withStderr(async () => {
+      assert.equal(isOwn(b), false, "(b) nlink-2 store");
+    });
+    // (c) post-init: control/ is a symlink to a directory holding a forged, stamped store
+    const c = await podBox();
+    fsSync.writeFileSync(path.join(c, "index.json"), JSON.stringify({ entries: [] }));
+    await controlInitSeatStore(c, { podsRecycled: true });
+    const forgedDir = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-forged-control-"));
+    await fs.writeFile(path.join(forgedDir, "seats.json"), forgedOwn, "utf8");
+    await fs.writeFile(
+      path.join(forgedDir, ".migrated-by-acpx"),
+      seatStoreStampPayload("migrated"),
+      "utf8",
+    );
+    await fs.rename(controlStateDir(c), `${controlStateDir(c)}-real`);
+    await fs.symlink(forgedDir, controlStateDir(c));
+    await withStderr(async () => {
+      assert.equal(isOwn(c), false, "(c) control/ symlinked to a forged stamped directory");
+    });
+    // positive control: the same reader DOES answer own on a sound store naming the caller
+    const d = await podBox();
+    fsSync.writeFileSync(path.join(d, "index.json"), JSON.stringify({ entries: [] }));
+    await controlInitSeatStore(d, { podsRecycled: true });
+    await fs.writeFile(seatStorePath(d), forgedOwn, "utf8");
+    assert.equal(isOwn(d), true, "control: a sound store naming the caller is own");
+  });
+});
+
+// ─── backfill and the display name on a closed / refused store ──────────────────────────────────────────────────
+
+test("BACKFILL · a closed or refused store is never copied aside as if it were the store, and the run refuses", async () => {
+  await asPodPlacement(async () => {
+    resetSeatStoreRefusalWarnings();
+    const dir = await podBox();
+    await controlInitSeatStore(dir, { podsRecycled: true });
+    await fs.link(seatStorePath(dir), path.join(dir, "second-name"));
+    await withStderr(async () => {
+      await assert.rejects(
+        runSeatBackfill({ sessionDir: dir, apply: true }),
+        SeatStoreUnwritableError,
+      );
+    });
+    const control = await fs.readdir(controlStateDir(dir));
+    assert.equal(
+      control.some((n) => n.includes(".bak-mig-")),
+      false,
+      "no copy of the refused store",
+    );
+    assert.equal(
+      (await fs.readdir(dir)).some((n) => n.includes(".bak-mig-seats")),
+      false,
+    );
   });
 });

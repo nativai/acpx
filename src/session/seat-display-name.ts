@@ -189,6 +189,15 @@ async function readSeatStorePayload(file: string): Promise<string> {
   }
 }
 
+/** The file a label read may open. A CLOSED location (a refused store) reads nothing: it throws, the caller's catch means "no labels". */
+async function readableSeatStoreFile(sessionDir: string): Promise<string> {
+  const location = await locateSeatStore(sessionDir);
+  if (location.kind === "closed") {
+    throw new Error("seat store closed");
+  }
+  return location.file;
+}
+
 /**
  * The session's display name and brick for the broker's agent-pod request (brick 8dc8170f), from ONE
  * parse of the seat store — the name is the seat's ({@link seatDisplayName}), the brick the seat's link with
@@ -203,7 +212,7 @@ export async function seatLabelsForRecord(
   let seat: SeatRecord | undefined;
   if (record.seatId !== undefined) {
     try {
-      const file = (await locateSeatStore(sessionBaseDir())).file;
+      const file = await readableSeatStoreFile(sessionBaseDir());
       seat = seatFromStore(parseSeatStore(await readSeatStorePayload(file), file), record.seatId);
     } catch {
       seat = undefined;

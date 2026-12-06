@@ -119,7 +119,10 @@ function readJson(file: string): unknown {
 type SeatRow = { active_holder_id?: unknown; closed_at?: unknown };
 
 function readSeatRow(sessionsDir: string, seatId: string): SeatRow | undefined {
-  const store = readJson(locateSeatStoreSync(sessionsDir).file);
+  // `closed` (a refused store: forged stamp, nlink != 1, a symlinked control/, a missing store after init) reads NOTHING: no holder,
+  // so not own. The location's `file` for `closed` is the store path, which may exist and must not be read.
+  const location = locateSeatStoreSync(sessionsDir);
+  const store = location.kind === "closed" ? undefined : readJson(location.file);
   const row =
     store && typeof store === "object" ? (store as Record<string, unknown>)[seatId] : undefined;
   return row && typeof row === "object" ? (row as SeatRow) : undefined;

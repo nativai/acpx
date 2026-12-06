@@ -793,8 +793,13 @@ function backupSuffixFor(now: Date): string {
 async function takeStoreBackups(sessionDir: string, suffix: string): Promise<string[]> {
   const made: string[] = [];
   // The seat store: the file a read would use (the store file, or the pre-move one on a box not yet migrated).
-  const seatStoreFile = (await locateSeatStore(sessionDir)).file;
-  for (const target of [sessionIndexPath(sessionDir), seatStoreFile]) {
+  // A CLOSED location (a refused store) is never copied aside as if it were the store.
+  const seatStore = await locateSeatStore(sessionDir);
+  const targets = [
+    sessionIndexPath(sessionDir),
+    ...(seatStore.kind === "closed" ? [] : [seatStore.file]),
+  ];
+  for (const target of targets) {
     const copy = await copyAside(target, suffix);
     if (copy) {
       made.push(copy);

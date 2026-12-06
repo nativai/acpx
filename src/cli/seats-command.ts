@@ -893,12 +893,16 @@ async function handleSeatsControlInit(
   if (format === "quiet") {
     return;
   }
+  const evidenceLine =
+    result.evidence === undefined
+      ? ""
+      : ` The bytes found where the tombstone belongs are kept, never read, as ${result.evidence} in the sessions directory: REPORT this to the security coordinator.`;
   const wiped =
     result.wiped.length > 0
       ? ` Removed from control/ before the copy: ${result.wiped.join(", ")}.`
       : "";
   process.stdout.write(
-    `seats control-init: ${result.action} ${result.controlDir} (${result.seats} seats).${wiped}\n`,
+    `seats control-init: ${result.action} ${result.controlDir} (${result.seats} seats).${wiped}${evidenceLine}\n`,
   );
 }
 
@@ -2227,7 +2231,16 @@ WHAT IT DOES, IN THIS ORDER, UNDER THE SEAT LOCK
      legacy file with a tombstone (its bytes are kept as seats.json.pre-control-<ts>-<hex>), upgrade the stamp.
 Until this has run, pod placement keeps using the legacy seats.json and does not touch control/. After it, a missing,
 symlinked, hard-linked or unreadable control/seats.json is a loud error and never a fallback; the code never removes, renames or
-recreates control/ itself. Re-running after a crash completes it; on an initialised box it changes nothing.
+recreates control/ itself.
+
+IT WIPES ONLY WHEN NO STAMP EXISTS (a first init, after the roll's step 2b). A stamped control/ is genuine: its store is NEVER
+wiped, copied over or rebuilt by this verb, whatever sessions/seats.json says. Re-running it:
+  - on an initialised box: \`already-initialized\` (or \`completed\`, after a crash between the tombstone and the stamp upgrade);
+  - when a pod has overwritten the tombstone: \`tombstone-restored\` — the bytes found there move aside to
+    sessions/seats.json.overwritten-<ts>-<hex> (evidence, never read), the tombstone is written again, the live store is untouched.
+    Report it to the security coordinator;
+  - when the stamp is unreadable or not a stamp, or the store is missing or refused (nlink, symlink, not a regular file): it STOPS
+    and changes nothing.
 `,
     )
     .action(async function (this: Command, flags: { podsRecycled?: boolean }) {
