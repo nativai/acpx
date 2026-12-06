@@ -19,8 +19,8 @@ import { sessionArchiveDirFor } from "../session/archive/paths.js";
 import { parseSessionRecord } from "../session/persistence/parse.js";
 import { acpxStateRoot, sessionBaseDir } from "../session/persistence/session-base-dir.js";
 import {
+  controlStateDir,
   isSessionRecordFileName,
-  CONTROL_DIR,
   SEAT_STORE_FILE,
   SESSION_INDEX_FILE,
 } from "../session/persistence/session-dir-files.js";
@@ -207,7 +207,7 @@ function kindIn(resolved: string, hot: string, archive: string): StoreKind | und
     return hotKindOf(base);
   }
   // The seat store's own directory (brick 201a9307): `seats.json` there is the store, the same evidence as the legacy file.
-  if (dir === path.join(hot, CONTROL_DIR)) {
+  if (dir === controlStateDir(hot)) {
     return base === SEAT_STORE_FILE ? "seats" : undefined;
   }
   return dir === archive && isSessionRecordFileName(base) ? "record" : undefined;

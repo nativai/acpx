@@ -8,7 +8,7 @@ import { serializeSessionRecordForDisk } from "../src/session/persistence/serial
 import { startFakeApiServer } from "./pod-kit/fake-apiserver.js";
 import { startFakeBroker } from "./pod-kit/fake-broker.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
-import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 import {
   makeBox,
   recordPath,
@@ -93,7 +93,7 @@ async function run(batchFlag: string[], stdin: string, options: { noPod?: boolea
     `${JSON.stringify(serializeSessionRecordForDisk(record))}\n`,
   );
   fs.writeFileSync(
-    stampedSeatStoreFileIn(dir),
+    settledSeatStoreFileIn(dir),
     JSON.stringify({
       [SEAT]: {
         seat_id: SEAT,

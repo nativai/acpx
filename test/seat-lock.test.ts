@@ -142,7 +142,7 @@ function pre0aMintInChild(dir: string): Promise<void> {
     const path = require("node:path");
     (async () => {
       const lock = path.join(${JSON.stringify(dir)}, "index.json.lock");
-      const store = path.join(${JSON.stringify(dir)}, "control", "seats.json");
+      const store = ${JSON.stringify(seatStorePath(dir))};
       const deadline = Date.now() + 2000;
       let locked = false;
       while (Date.now() < deadline) {

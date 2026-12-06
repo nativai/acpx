@@ -27,7 +27,7 @@ import {
 import { startRecordedAtrium } from "./pod-kit/recorded-atrium.js";
 import type { AtriumScript, RecordedAtrium } from "./pod-kit/recorded-atrium.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
-import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 
 // K5 — a routed command answers as if it ran locally — BY CONSTRUCTION (brick 46b827ba; the spike is FINDINGS.md there).
 // In an agent pod a command about a session atrium cannot find (or finds twice) is answered by acpx's REAL local path,
@@ -1481,7 +1481,7 @@ const SEAT_OF_HOLDER = "22222222-2222-4222-8222-2222222222bb";
 async function seatStoreWith(home: string, holder: string | null): Promise<void> {
   await seedStore(home, [{ id: HOLDER, acp: "acp-holder" }]);
   await fs.writeFile(
-    stampedSeatStoreFileIn(path.join(home, ".acpx", "sessions")),
+    settledSeatStoreFileIn(path.join(home, ".acpx", "sessions")),
     JSON.stringify({
       [SEAT_OF_HOLDER]: {
         seat_id: SEAT_OF_HOLDER,
@@ -1538,7 +1538,7 @@ test("F2 (a seat file that cannot be read): a truncated seats.json is never read
     undefined,
     {
       pod: (home) =>
-        fs.writeFile(stampedSeatStoreFileIn(path.join(home, ".acpx", "sessions")), '{"2222'),
+        fs.writeFile(settledSeatStoreFileIn(path.join(home, ".acpx", "sessions")), '{"2222'),
     },
   );
   assertDoorRefusal(rigged.pod, "seats.json mid-write");

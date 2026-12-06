@@ -439,6 +439,7 @@ test("PATH · the quarantine advice, RUN from the refused state (corrupt store):
     const target = named[1];
     assert.equal(target, storePath(homeDir));
     await fs.rename(target, `${target}.corrupt-20260101T000000Z`);
+    await fs.writeFile(target, "{}\n", "utf8"); // the printed advice's second step: an empty store in its place
     const backfilled = await runCli(["seats", "backfill", "--apply", "--format", "json"], homeDir);
     assert.equal(backfilled.code, 0, backfilled.output);
     const shown = await runCli(["seats", "show", seatId], homeDir);

@@ -8,7 +8,22 @@ import { withIdentityFileLock } from "./identity-file-lock.js";
 import { isSessionIndexLockHeld, withSessionIndexLock } from "./index-lock.js";
 import {
   legacySeatStorePath,
-  seatStoreIsStamped,
+  controlDirIsProvisioned,
+  SEAT_STORE_CONTROL_DIR_MISSING_TOKEN,
+  isSeatStoreTombstone,
+  seatStoreStampState,
+  seatStoreFileProblem,
+  decideSeatStoreLocation,
+  legacyIsTombstone,
+  controlStateDir,
+  legacySeatStoreLockPath,
+  seatStoreTombstonePayload,
+  warnSeatStoreClosed,
+  warnSeatStoreUnstamped,
+  type SeatStoreStampState,
+  CLOSED_BY_TOMBSTONE,
+  SEAT_STORE_FINISH_FAILED_TOKEN,
+  type SeatStoreStampPhase,
   seatStorePath,
   seatStoreStampPath,
   sessionDirOfSeatStorePath,
@@ -723,6 +738,8 @@ type ResolvedSeatStore = {
   readonly location: SeatStoreLocation;
   /** The bytes of the file that was read, when one was (for the migration — no second read of the legacy file). */
   readonly payload: string | undefined;
+  /** The stamp's state as read; a write that finds it `migrating` (or absent) owes the migration's closing steps. */
+  readonly stamp: SeatStoreStampState;
 };
 
 /** `readFile`, with the ENOENT / other split every reader needs. */
@@ -747,36 +764,87 @@ async function readStoreFile(
   }
 }
 
+/** Rule 3 of `seat-store-location.ts`: nothing is trusted. The answer is `unreadable`, loudly — never an empty store. */
+function failClosed(
+  sessionDir: string,
+  reason: string,
+  stamp: SeatStoreStampState,
+): ResolvedSeatStore {
+  warnSeatStoreClosed(sessionDir, reason);
+  const file = seatStorePath(sessionDir);
+  return {
+    store: emptyStore("unreadable", file),
+    location: { kind: "closed", file },
+    payload: undefined,
+    stamp,
+  };
+}
+
+/** Read the legacy file for the pre-init world / the refused-file degraded mode; a tombstone there is closed. */
+async function readViaLegacy(
+  sessionDir: string,
+  kind: "legacy-fallback" | "legacy-refused",
+  stamp: SeatStoreStampState,
+): Promise<ResolvedSeatStore> {
+  const legacy = legacySeatStorePath(sessionDir);
+  const read = await readStoreFile(
+    legacy,
+    kind === "legacy-fallback" ? seatStorePath(sessionDir) : legacy,
+  );
+  if (read.payload !== undefined && isSeatStoreTombstone(read.payload)) {
+    return failClosed(sessionDir, CLOSED_BY_TOMBSTONE, stamp);
+  }
+  return { store: read.store!, location: { kind, file: legacy }, payload: read.payload, stamp };
+}
+
 /**
- * Read the store by the transition rules of `seat-store-location.ts`, READ FIRST: the store file's own read tells
- * whether it exists, so the common case is ONE read of the store file (AP11's bound) and no probe. ENOENT ⇒ the
- * legacy file; any other failure ⇒ the store file's own `unreadable` (never a fallback); a file without acpx's
- * stamp ⇒ refused, the legacy file instead.
+ * Read the store by the rules of `seat-store-location.ts` (`decideSeatStoreLocation`, shared with the locators), READ FIRST: the
+ * store file's own read tells whether it exists, so the common case is ONE read of the store file (AP11's bound) plus the stamp
+ * and a peek at the legacy file's head.
  */
+function storeFileUnreadable(read: { store?: SeatStore; payload?: string }): boolean {
+  return read.payload === undefined && read.store?.fileState !== "absent";
+}
+
+/** Once a stamp says acpx owns the control directory: what is wrong with the directory or the store file themselves. */
+async function problemOnceOwned(
+  sessionDir: string,
+  stamp: SeatStoreStampState,
+): Promise<string | undefined> {
+  const owned = stamp === "migrated" || stamp === "migrating";
+  return owned ? await seatStoreFileProblem(sessionDir) : undefined;
+}
+
 async function readSeatStoreResolved(sessionDir: string): Promise<ResolvedSeatStore> {
   const file = seatStorePath(sessionDir);
-  const legacy = legacySeatStorePath(sessionDir);
   const first = await readStoreFile(file, file);
-  if (first.payload === undefined) {
-    if (first.store?.fileState !== "absent") {
-      return { store: first.store!, location: { kind: "store", file }, payload: undefined };
-    }
-    const fallback = await readStoreFile(legacy, file);
+  const stamp = await seatStoreStampState(sessionDir);
+  if (storeFileUnreadable(first)) {
+    // The store file itself could not be read (not ENOENT): it is the store and it is broken — never a fallback.
+    return { store: first.store!, location: { kind: "store", file }, payload: undefined, stamp };
+  }
+  const decision = decideSeatStoreLocation({
+    storeExists: first.payload !== undefined,
+    stamp,
+    tombstoned: await legacyIsTombstone(sessionDir),
+    strict: controlDirIsProvisioned(),
+    problem: await problemOnceOwned(sessionDir, stamp),
+  });
+  if (decision.kind === "closed") {
+    return failClosed(sessionDir, decision.reason, stamp);
+  }
+  if (decision.kind === "store") {
     return {
-      store: fallback.store!,
-      location: { kind: "legacy-fallback", file: legacy },
-      payload: fallback.payload,
+      store: first.store!,
+      location: { kind: "store", file },
+      payload: first.payload,
+      stamp,
     };
   }
-  if (await seatStoreIsStamped(sessionDir)) {
-    return { store: first.store!, location: { kind: "store", file }, payload: first.payload };
+  if (decision.kind === "legacy-refused") {
+    warnSeatStoreUnstamped(sessionDir);
   }
-  const refused = await readStoreFile(legacy, legacy);
-  return {
-    store: refused.store!,
-    location: { kind: "legacy-refused", file: legacy },
-    payload: refused.payload,
-  };
+  return await readViaLegacy(sessionDir, decision.kind, stamp);
 }
 
 /**
@@ -1002,20 +1070,93 @@ export async function withSeatStoreWrite<T>(
 ): Promise<T> {
   // A-8: before ANY byte — the lock file below is a write too.
   assertBoxWideWriteAllowed("seat-store", seatStorePath(sessionDir));
-  // OUTSIDE the hold, deliberately: directory creation is I/O, and the hold's body
-  // is operations on one file and nothing else.
-  // The store lives in its own directory (brick 201a9307), and the lock file is created inside it.
-  await fs.mkdir(path.dirname(seatStorePath(sessionDir)), { recursive: true });
   if (isSessionIndexLockHeld()) {
     throw new LockOrderError();
   }
-  // brick ae547131 §6.3 — the seat store has its OWN lock now. It used to ride `index.json.lock`
-  // "by convention", whose ~2 s proceed-unlocked fallback let a concurrent activation's CAS run
-  // unlocked. TRANSITIONAL INNER HOLD: the index lock is still taken inside, because pre-0a seat
-  // writers (CLIs, and long-lived pre-0a owners via mintSeatRowBestEffort) know only the index
-  // lock, and `reprojectChangedSeatNames` rewrites index.json. Kept until every writer is ≥0a (Q3).
-  return await withIdentityFileLock(
+  return await underSeatLock(sessionDir, async () => await writeSeatStoreHold(sessionDir, mutate));
+}
+
+/** The lock follows the INIT STATE (brick 201a9307). Pod placement before `acpx seats control-init`: the legacy lock beside
+ * the legacy file, and `control/` is not touched at all. Once a stamp exists, or off pod placement: `control/seats.json.lock`.
+ * The state is re-read after the lock is won (init may have run while we waited) and the hold retried under the right lock. */
+async function underSeatLock<R>(
+  sessionDir: string,
+  body: (lockPath: string) => Promise<R>,
+): Promise<R> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const lockPath = await seatLockPathNow(sessionDir);
+    const outcome = await withSeatLock(sessionDir, lockPath, async () => {
+      if ((await seatLockPathNow(sessionDir)) !== lockPath) {
+        return RETRY_HOLD;
+      }
+      return { value: await body(lockPath) };
+    });
+    if (outcome !== RETRY_HOLD) {
+      return outcome.value;
+    }
+  }
+  throw new SeatLockTimeoutError(
     seatStoreLockPath(sessionDir),
+    "the seat store init state kept changing",
+  );
+}
+
+/** Thrown by a write when pod placement has no provisioned `control/` (infra step 1 not done on this box). */
+class SeatStoreControlDirMissingError extends AcpxOperationalError {
+  constructor(dir: string) {
+    super(
+      `${SEAT_STORE_CONTROL_DIR_MISSING_TOKEN}: ${dir} is not a directory here. In pod placement infra provisions it ` +
+        `(created empty on the control pod, a read-only bind in agent pods) and acpx never creates it, so it cannot silently ` +
+        `become a directory a pod can write. Refusing to write the seat store.`,
+      { outputCode: "RUNTIME", detailCode: "SEAT_STORE_CONTROL_DIR_MISSING", origin: "runtime" },
+    );
+  }
+}
+
+/** Before a write's first byte: pod placement requires the provisioned directory; elsewhere it is created. */
+async function ensureControlStateDir(sessionDir: string): Promise<void> {
+  const dir = controlStateDir(sessionDir);
+  if (!controlDirIsProvisioned()) {
+    await fs.mkdir(dir, { recursive: true });
+    return;
+  }
+  let isDirectory = false;
+  try {
+    isDirectory = (await fs.stat(dir)).isDirectory();
+  } catch {
+    isDirectory = false;
+  }
+  if (!isDirectory) {
+    throw new SeatStoreControlDirMissingError(dir);
+  }
+}
+
+const RETRY_HOLD = Symbol("retry-hold");
+
+/** Which lock a seat write takes right now (see `withSeatStoreWrite`). Creates the directory the lock lives in, when allowed. */
+async function seatLockPathNow(sessionDir: string): Promise<string> {
+  const stamp = await seatStoreStampState(sessionDir);
+  const stamped = stamp === "migrating" || stamp === "migrated" || stamp === "error";
+  // OUTSIDE the hold, deliberately: directory creation is I/O, and the hold's body is operations on one file and nothing else.
+  // The sessions dir always (the index lock lives there); `control/` only where acpx may create it.
+  await fs.mkdir(sessionDir, { recursive: true });
+  if (!controlDirIsProvisioned() || stamped) {
+    await ensureControlStateDir(sessionDir);
+    return seatStoreLockPath(sessionDir);
+  }
+  return legacySeatStoreLockPath(sessionDir);
+}
+
+/** brick ae547131 §6.3 — the seat store has its OWN lock. TRANSITIONAL INNER HOLD: the index lock is still taken inside, because
+ * pre-0a seat writers (CLIs, and long-lived pre-0a owners via mintSeatRowBestEffort) know only the index lock, and
+ * `reprojectChangedSeatNames` rewrites index.json. Kept until every writer is ≥0a (Q3). */
+async function withSeatLock<R>(
+  sessionDir: string,
+  lockPath: string,
+  body: () => Promise<R>,
+): Promise<R> {
+  return await withIdentityFileLock(
+    lockPath,
     {
       label: "seat store lock",
       budgetMs: SEAT_LOCK_BUDGET_MS,
@@ -1024,68 +1165,100 @@ export async function withSeatStoreWrite<T>(
         pid: process.pid,
         acquiredAt: new Date().toISOString(),
       }),
-      makeTimeoutError: (lockPath, holder) => new SeatLockTimeoutError(lockPath, holder),
+      makeTimeoutError: (lock, holder) => new SeatLockTimeoutError(lock, holder),
     },
-    async () =>
-      await withSessionIndexLock(
-        sessionDir,
-        async () => await writeSeatStoreHold(sessionDir, mutate),
-      ),
+    async () => await withSessionIndexLock(sessionDir, body),
   );
 }
 
+/** Pod placement, init under way: the stamp is `migrating` and the store file is not there yet. Writers wait, loudly. */
+export class SeatStoreInitInProgressError extends AcpxOperationalError {
+  constructor(file: string) {
+    super(
+      `SEAT_STORE_INIT_IN_PROGRESS: the control store ${file} is not there yet and the stamp says its init is under way ` +
+        `(or crashed). Re-run \`acpx seats control-init --pods-recycled\` on the control pod; seat writes resume after it.`,
+      {
+        outputCode: "RUNTIME",
+        detailCode: "SEAT_STORE_INIT_IN_PROGRESS",
+        origin: "runtime",
+        retryable: true,
+      },
+    );
+  }
+}
+
 /**
- * Inside the seat lock: read the store and decide which file this write goes to, migrating first when it must
- * (brick 201a9307).
+ * Inside the seat lock: read the store and decide which file this write goes to.
  *
- * - `store`            the stamped store file. Write there.
+ * - `store`            the store file in `control/`. Write there.
+ * - `closed`           the read is `unreadable`, so the write refuses (`SeatStoreUnwritableError`).
  * - `legacy-refused`   an unstamped file sits at the store path: DEGRADED — read and write the legacy file, never the
  *                      planted one (the refusal is already on stderr).
- * - `legacy-fallback`  the store file does not exist. If the legacy file holds a store that PARSES, copy it over
- *                      (the migration, idempotent: once the store file exists this branch is never taken again) and
- *                      continue on the store file. A legacy file that does not parse is NOT migrated: the write fails
- *                      closed on it exactly as before, and the operator repairs it where it is. With no legacy file
- *                      the box is fresh; the store file is created by the write, stamp first.
- *
- * The OLD FILE IS LEFT IN PLACE: a rollback to a pre-move acpx finds its data there (stale from this point on).
+ * - `legacy-fallback`  the box is not initialised. **Pod placement: NO auto-migration** — the write keeps using the LEGACY file,
+ *                      exactly as before the deploy, and `control/` is not touched. Why: pods may have planted `control/`
+ *                      before the read-only bind landed; only the explicit `acpx seats control-init` (which wipes it, refuses a
+ *                      symlinked directory, and runs after the last pod without the bind is gone) may bring `control/` into use.
+ *                      With the stamp `migrating` and no store file the write REFUSES (init under way or crashed).
+ *                      **Elsewhere (a dev box or a test, no pod can plant)** the first write initialises it inline: the legacy
+ *                      bytes are COPIED into `control/seats.json` (temp + fsync + rename, never a hard link), the closing steps
+ *                      follow the write; a legacy file that does not parse is not migrated and the write fails closed on it.
  */
 async function readForWrite(sessionDir: string): Promise<ResolvedSeatStore> {
   const resolved = await readSeatStoreResolved(sessionDir);
-  if (
-    resolved.location.kind !== "legacy-fallback" ||
-    resolved.payload === undefined ||
-    resolved.store.fileState !== "ok"
-  ) {
+  if (resolved.location.kind !== "legacy-fallback") {
     return resolved;
   }
-  await migrateLegacyStore(sessionDir, resolved.payload);
+  if (controlDirIsProvisioned()) {
+    if (resolved.stamp === "migrating") {
+      throw new SeatStoreInitInProgressError(seatStorePath(sessionDir));
+    }
+    return resolved;
+  }
+  if (resolved.payload === undefined || resolved.store.fileState !== "ok") {
+    return resolved;
+  }
+  await copyIntoControl(sessionDir, resolved.payload, "migrating");
   return {
     ...resolved,
     store: { ...resolved.store, storePath: seatStorePath(sessionDir) },
     location: { kind: "store", file: seatStorePath(sessionDir) },
+    stamp: "migrating",
   };
 }
 
-/** Stamp first, then the file by temp + LINK (fails EEXIST rather than replacing a file that appeared since
- * the read saw none). A crash between the two leaves a stamp and no file, which reads as absent and
- * migrates again — idempotent. */
-async function migrateLegacyStore(sessionDir: string, legacyPayload: string): Promise<void> {
+/** Stamp (`migrating`) first, then the legacy bytes COPIED into the control directory: a temp file created INSIDE `control/`
+ * (a new inode, never shared with any other name), fsync'd, renamed into place. NEVER `link()`: a link would import the legacy
+ * inode with every other name an agent can give it. "A file appeared meanwhile" cannot happen: the caller holds the control
+ * lock and the directory is control-owned. A crash in between leaves a `migrating` stamp and no store file: readers still
+ * serve the legacy file, and the next init completes it — idempotent. */
+async function copyIntoControl(
+  sessionDir: string,
+  payload: string,
+  phase: SeatStoreStampPhase,
+): Promise<void> {
   const target = seatStorePath(sessionDir);
   assertBoxWideWriteAllowed("seat-store", target);
-  await writeSeatStoreStamp(sessionDir);
+  await writeSeatStoreStamp(sessionDir, phase);
   const tempFile = `${target}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-  await fs.writeFile(tempFile, legacyPayload, "utf8");
+  const handle = await fs.open(tempFile, "wx");
   try {
-    await fs.link(tempFile, target);
+    await handle.writeFile(payload, "utf8");
+    await handle.sync();
   } finally {
+    await handle.close();
+  }
+  try {
+    await fs.rename(tempFile, target);
+  } catch (error) {
     await fs.rm(tempFile, { force: true });
+    throw error;
   }
 }
 
-async function writeSeatStoreStamp(sessionDir: string): Promise<void> {
+async function writeSeatStoreStamp(sessionDir: string, phase: SeatStoreStampPhase): Promise<void> {
   const stampFile = seatStoreStampPath(sessionDir);
   const tempFile = `${stampFile}.${process.pid}.${randomUUID()}.tmp`;
-  await fs.writeFile(tempFile, seatStoreStampPayload(), "utf8");
+  await fs.writeFile(tempFile, seatStoreStampPayload(phase), "utf8");
   try {
     await fs.rename(tempFile, stampFile);
   } catch (error) {
@@ -1094,15 +1267,79 @@ async function writeSeatStoreStamp(sessionDir: string): Promise<void> {
   }
 }
 
-async function writeSeatStoreHold<T>(
-  sessionDir: string,
-  mutate: (store: SeatStore) => { mutation: SeatStoreMutation; result: T },
-): Promise<T> {
-  const { store, location } = await readForWrite(sessionDir);
-  const { mutation, result } = mutate(store);
-  if (mutation.kind === "no-change") {
-    return result;
+function compactStamp(): string {
+  return new Date().toISOString().replaceAll(/[-:.]/g, "");
+}
+
+/**
+ * Migration step (b): the LEGACY file becomes a refusing TOMBSTONE, so even a missing stamp cannot resurrect it.
+ *  - absent (a fresh box)       ⇒ the tombstone is created, so nothing is ever read there.
+ *  - already a tombstone        ⇒ nothing.
+ *  - anything else (the migrated store; or content an agent planted since)  ⇒ its bytes are kept as
+ *    `sessions/seats.json.pre-control-<ts>-<hex>` — a name no reader reads, the ROLLBACK COPY — and the tombstone
+ *    replaces it (temp + rename; the temp name does not start with `seats.json.`, so no seat-store observer counts it).
+ */
+async function tombstoneLegacyStore(sessionDir: string): Promise<void> {
+  const legacy = legacySeatStorePath(sessionDir);
+  assertBoxWideWriteAllowed("seat-store", legacy);
+  let existing: string | undefined;
+  try {
+    existing = await fs.readFile(legacy, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
   }
+  if (existing !== undefined && isSeatStoreTombstone(existing)) {
+    return;
+  }
+  let rollbackCopy: string | null = null;
+  if (existing !== undefined) {
+    rollbackCopy = `${SEAT_STORE_FILE}.pre-control-${compactStamp()}-${randomUUID().slice(0, 8)}`;
+    await fs.writeFile(path.join(sessionDir, rollbackCopy), existing, {
+      encoding: "utf8",
+      flag: "wx",
+    });
+  }
+  const tempFile = path.join(sessionDir, `.seats-tombstone.${process.pid}.${randomUUID()}.tmp`);
+  await fs.writeFile(tempFile, seatStoreTombstonePayload(rollbackCopy), "utf8");
+  try {
+    await fs.rename(tempFile, legacy);
+  } catch (error) {
+    await fs.rm(tempFile, { force: true });
+    throw error;
+  }
+}
+
+/** The migration's closing steps, after the store file exists: tombstone the legacy file, THEN upgrade the stamp to `migrated`.
+ * The order matters: `migrated` is what makes a missing store file fail closed, and a crash before it leaves `migrating`. */
+async function finishMigrationOrThrow(sessionDir: string): Promise<void> {
+  await tombstoneLegacyStore(sessionDir);
+  await writeSeatStoreStamp(sessionDir, "migrated");
+}
+
+/** A writer's version: a failure here is loud and never undoes or fails the write that already landed (retried by the next write). */
+async function finishMigration(sessionDir: string): Promise<void> {
+  try {
+    await finishMigrationOrThrow(sessionDir);
+  } catch (error) {
+    process.stderr.write(
+      `[acpx] ERROR ${SEAT_STORE_FINISH_FAILED_TOKEN}: the seat store moved to ${seatStorePath(sessionDir)} but its closing steps ` +
+        `(tombstone of the legacy file, stamp upgrade) failed: ${error instanceof Error ? error.message : String(error)}. ` +
+        `They are retried by the next seat write.\n`,
+    );
+  }
+}
+
+/** The writer's own target: the store file, or the legacy file (pod placement before init; the refused-file degraded mode). */
+function writeTargetOf(sessionDir: string, location: SeatStoreLocation): string {
+  const legacyTarget =
+    location.kind === "legacy-refused" ||
+    (location.kind === "legacy-fallback" && controlDirIsProvisioned());
+  return legacyTarget ? legacySeatStorePath(sessionDir) : seatStorePath(sessionDir);
+}
+
+function assertWritable(store: SeatStore): void {
   // 🛑 THE WRITER FAILS CLOSED ON AN UNHEALTHY FILE, and this is the asymmetry's other
   // half: writing over a store whose contents could not be read would DESTROY every
   // seat in it — and unlike `index.json` this file is rebuildable from nothing, since
@@ -1119,17 +1356,245 @@ async function writeSeatStoreHold<T>(
   if (store.fileState === "malformed" || store.fileState === "unreadable") {
     throw new SeatStoreUnwritableError(store.storePath, store.fileState);
   }
-  if (location.kind === "legacy-fallback") {
-    // Fresh box (no legacy file): this write creates the store file, so the stamp goes first.
-    await writeSeatStoreStamp(sessionDir);
+}
+
+async function writeSeatStoreHold<T>(
+  sessionDir: string,
+  mutate: (store: SeatStore) => { mutation: SeatStoreMutation; result: T },
+): Promise<T> {
+  const { store, location, stamp } = await readForWrite(sessionDir);
+  // The closing steps are owed whenever the stamp is not `migrated` and the store is (or is about to be) the control one; a
+  // box that is not initialised and not in pod placement creates the store file with this write (`fresh`: the stamp goes first).
+  const owesFinish = location.kind === "store" && stamp !== "migrated" && store.fileState === "ok";
+  const fresh = location.kind === "legacy-fallback" && !controlDirIsProvisioned();
+  const { mutation, result } = mutate(store);
+  if (mutation.kind === "no-change") {
+    await finishIf(sessionDir, owesFinish);
+    return result;
+  }
+  assertWritable(store);
+  if (fresh) {
+    await writeSeatStoreStamp(sessionDir, "migrating");
   }
   await writeSeatStoreAtomically(
-    location.kind === "legacy-refused" ? location.file : seatStorePath(sessionDir),
+    writeTargetOf(sessionDir, location),
     mutation.seats,
     store.unparsedRows,
   );
+  await finishIf(sessionDir, fresh || owesFinish);
   await reprojectChangedSeatNames(sessionDir, store.seats, mutation.seats);
   return result;
+}
+
+async function finishIf(sessionDir: string, owed: boolean): Promise<void> {
+  if (owed) {
+    await finishMigration(sessionDir);
+  }
+}
+
+// ─── `acpx seats control-init` (brick 201a9307) ─────────────────────────────────────────────────────────────────────
+
+/** `control-init` refused: nothing was changed. */
+export class SeatStoreControlInitRefusedError extends AcpxOperationalError {
+  constructor(message: string) {
+    super(`SEAT_STORE_CONTROL_INIT_REFUSED: ${message}`, {
+      outputCode: "RUNTIME",
+      detailCode: "SEAT_STORE_CONTROL_INIT_REFUSED",
+      origin: "runtime",
+    });
+  }
+}
+
+export type ControlInitResult = {
+  readonly action: "initialized" | "already-initialized" | "completed";
+  readonly controlDir: string;
+  /** Entries removed from `control/` (names only): whatever was there before init is not trusted. */
+  readonly wiped: readonly string[];
+  readonly seats: number;
+};
+
+async function lstatOrUndefinedAsync(file: string): Promise<import("node:fs").Stats | undefined> {
+  try {
+    return await fs.lstat(file);
+  } catch {
+    return undefined;
+  }
+}
+
+async function readOrUndefined(file: string): Promise<string | undefined> {
+  try {
+    return await fs.readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+/** Remove the CONTENTS of `dir` — every name: files, hard links, symlinks, subdirectories — and NEVER the directory itself
+ * (it may be a bind mount that pods pinned at start; replacing it would leave them an old inode). `keep` spares the lock we hold. */
+async function wipeControlContents(dir: string, keep: readonly string[]): Promise<string[]> {
+  const removed: string[] = [];
+  for (const name of await fs.readdir(dir)) {
+    if (!keep.includes(name)) {
+      await fs.rm(path.join(dir, name), { recursive: true, force: true });
+      removed.push(name);
+    }
+  }
+  return removed.toSorted();
+}
+
+/**
+ * THE EXPLICIT CONTROL-SIDE INIT. Control's first use of `control/` trusts nothing that exists there: any pool agent could have
+ * created `~/.acpx/control` (a directory with a forged `seats.json`, or a symlink) before the read-only bind landed.
+ *
+ *  1. `lstat` `control/` must be a REAL directory — a symlink, a file, anything else STOPS (nothing changed). Missing: a STOP in
+ *     pod placement (infra creates it, empty, on the control pod); created elsewhere.
+ *  2. Its CONTENTS are wiped (never the directory itself), including planted hard links. The command cannot know that the last
+ *     pod WITHOUT the bind is gone; the operator says so with `podsRecycled` (ROLL-ORDER makes it a step).
+ *  3. The legacy store is COPIED in (temp + fsync + rename inside `control/`, never a hard link), the stamp written, the legacy
+ *     file tombstoned (its bytes kept as the rollback copy), the stamp upgraded. No legacy file: an empty store is created.
+ *
+ * Idempotent and crash-safe: re-running after a crash completes it; on an initialised box it is a no-op and NEVER wipes the
+ * live store. After init the code never removes, renames or recreates `control/` itself, only the files inside it.
+ */
+export async function controlInitSeatStore(
+  sessionDir: string,
+  options: { podsRecycled: boolean },
+): Promise<ControlInitResult> {
+  if (!options.podsRecycled) {
+    throw new SeatStoreControlInitRefusedError(
+      "pass --pods-recycled to confirm that every pod that could write the acpx volume now carries the read-only bind on " +
+        "control/ (init wipes whatever a pod without it may have planted there; acpx cannot see that from here)",
+    );
+  }
+  return await underSeatLock(
+    sessionDir,
+    async (lockPath) => await controlInitHold(sessionDir, lockPath),
+  );
+}
+
+const refuseInit = (message: string): SeatStoreControlInitRefusedError =>
+  new SeatStoreControlInitRefusedError(message);
+
+/** Step 1: `control/` must be a REAL directory. Missing is a STOP in pod placement and created elsewhere. */
+async function requireRealControlDir(dir: string): Promise<void> {
+  const st = await lstatOrUndefinedAsync(dir);
+  if (st === undefined) {
+    if (controlDirIsProvisioned()) {
+      throw refuseInit(
+        `${dir} does not exist: infra creates it, empty, on the control pod before init`,
+      );
+    }
+    await fs.mkdir(dir, { recursive: true });
+    return;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    const what = st.isSymbolicLink() ? "a symbolic link" : "not a directory";
+    throw refuseInit(`${dir} is ${what}; it must be a real directory`);
+  }
+}
+
+async function initResult(
+  action: ControlInitResult["action"],
+  sessionDir: string,
+  wiped: readonly string[],
+): Promise<ControlInitResult> {
+  const file = seatStorePath(sessionDir);
+  return {
+    action,
+    controlDir: controlStateDir(sessionDir),
+    wiped,
+    seats: seatCount(await readStoreFile(file, file)),
+  };
+}
+
+/** An initialised box: a no-op that NEVER wipes the live store, and refuses (loudly) when the store is missing or refused. */
+async function alreadyInitialized(sessionDir: string): Promise<ControlInitResult> {
+  const problem = await seatStoreFileProblem(sessionDir);
+  const missing = (await lstatOrUndefinedAsync(seatStorePath(sessionDir))) === undefined;
+  if (missing || problem !== undefined) {
+    throw refuseInit(
+      `the stamp says ${controlStateDir(sessionDir)} is initialised but its store ${problem ?? "is missing"}. Init never ` +
+        `rebuilds over an initialised store and does not wipe it; restore it from the rollback copy named by the tombstone ` +
+        `(see the roll order)`,
+    );
+  }
+  return await initResult("already-initialized", sessionDir, []);
+}
+
+/** What init would copy in: the legacy store, or an empty one on a box with none. A tombstone or a store that does not parse STOPS it. */
+function payloadForInit(legacyBytes: string | undefined): string {
+  if (legacyBytes === undefined) {
+    return "{}\n";
+  }
+  if (isSeatStoreTombstone(legacyBytes)) {
+    throw refuseInit(
+      "the legacy seats.json is a tombstone but there is no initialised store: copy the rollback copy it names over it first",
+    );
+  }
+  if (parseSeatStore(legacyBytes, "legacy").fileState !== "ok") {
+    throw refuseInit(
+      "the legacy seats.json does not parse: repair it where it is first (it is not migrated)",
+    );
+  }
+  return legacyBytes;
+}
+
+/** GENUINE init is proven by the TOMBSTONE (control wrote it, in `sessions/`), never by the stamp alone: a pod may have planted a
+ * stamp and a store in `control/` before the bind landed, and that is exactly what init exists to wipe. An initialised box is a
+ * no-op; a crash after the tombstone is finished; anything else (`undefined`) is wiped and initialised. */
+async function settleExistingInit(
+  sessionDir: string,
+  legacyBytes: string | undefined,
+): Promise<ControlInitResult | undefined> {
+  if (legacyBytes === undefined || !isSeatStoreTombstone(legacyBytes)) {
+    return undefined;
+  }
+  const stamp = await seatStoreStampState(sessionDir);
+  if (stamp === "migrated") {
+    return await alreadyInitialized(sessionDir);
+  }
+  const storePresent = (await lstatOrUndefinedAsync(seatStorePath(sessionDir))) !== undefined;
+  if (stamp === "migrating" && storePresent) {
+    await finishMigrationOrThrow(sessionDir);
+    return await initResult("completed", sessionDir, []);
+  }
+  return undefined;
+}
+
+async function controlInitHold(sessionDir: string, lockPath: string): Promise<ControlInitResult> {
+  const dir = controlStateDir(sessionDir);
+  await requireRealControlDir(dir);
+  const legacyBytes = await readOrUndefined(legacySeatStorePath(sessionDir));
+  const settled = await settleExistingInit(sessionDir, legacyBytes);
+  if (settled !== undefined) {
+    return settled;
+  }
+  const payload = payloadForInit(legacyBytes);
+  // Step 2: wipe the CONTENTS (the lock we hold, when it is the control lock, is spared).
+  const holdingControlLock = lockPath === seatStoreLockPath(sessionDir);
+  const wiped = await wipeControlContents(dir, holdingControlLock ? [path.basename(lockPath)] : []);
+  // Step 3: copy in, stamp, tombstone, upgrade — under the control lock.
+  const migrate = async (): Promise<void> => {
+    await copyIntoControl(sessionDir, payload, "migrating");
+    const after = await seatStoreFileProblem(sessionDir);
+    if (after !== undefined) {
+      throw refuseInit(`the new store file is refused after the copy: ${after}`);
+    }
+    await finishMigrationOrThrow(sessionDir);
+  };
+  if (holdingControlLock) {
+    await migrate();
+  } else {
+    await withSeatLock(sessionDir, seatStoreLockPath(sessionDir), migrate);
+  }
+  return await initResult("initialized", sessionDir, wiped);
+}
+
+function seatCount(read: { store?: SeatStore }): number {
+  return read.store?.seats.size ?? 0;
 }
 
 /**
@@ -1685,7 +2150,9 @@ export function seatStoreUnhealthyMessage(
       `${storePath} EXISTS but its top level does not parse, so no seat in it can be ` +
       `read — this is NOT an empty store and NOT a missing seat. Repair: QUARANTINE the ` +
       `file (rename ${storePath} to ${storePath}.corrupt-<timestamp>, keeping ` +
-      `it — it may hold hand-recoverable rows), THEN run \`acpx seats backfill --apply\`, ` +
+      `it — it may hold hand-recoverable rows), THEN put an EMPTY store in its place ` +
+      `(\`echo '{}' > ${storePath}\` — a store that is simply gone after the migration is refused, ` +
+      `never replaced from the legacy file), THEN run \`acpx seats backfill --apply\`, ` +
       `which rebuilds every row from the session records. Do not delete it, and do not ` +
       `expect the backfill alone to fix this: it refuses to run against a malformed store ` +
       `rather than overwrite one.`

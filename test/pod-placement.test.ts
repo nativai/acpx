@@ -29,7 +29,7 @@ import {
 import { runCli } from "./pod-a3-helpers.js";
 import { startRecordedAtrium } from "./pod-kit/recorded-atrium.js";
 import { makeSessionRecord, writeSessionRecordFile } from "./runtime-test-helpers.js";
-import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 // brick b479441f — C1.1 (the switch, "where am I"), its amendment (NV_POD_UID), C1.2's dispatch and
 // C7.2's `unclassified_command`. Every guarantee has a negative case: an input right in every other
 // respect and wrong in exactly what the clause protects.
@@ -919,7 +919,7 @@ test("F2: the own-session check answers OWN only on exact evidence, read-only", 
     }),
   );
   fs.writeFileSync(
-    stampedSeatStoreFileIn(dir),
+    settledSeatStoreFileIn(dir),
     JSON.stringify({ "seat-1": { active_holder_id: rec } }),
   );
   const own = (target: Parameters<typeof ownTargetRecordId>[0]) =>
@@ -964,7 +964,7 @@ test("F2: the own-session check answers OWN only on exact evidence, read-only", 
     ownTargetRecordId({ via: "flag", flag: "--seat", value: "seat-1" }, pod, tmpDir()),
     null,
   );
-  assert.deepEqual(fs.readdirSync(dir).toSorted(), ["control", "index.json"], "read-only");
+  assert.deepEqual(fs.readdirSync(dir).toSorted(), ["index.json", "seats.json"], "read-only");
 });
 
 test("F3 CLI: --format json carries the placement refusal in error.data (C7.2)", () => {

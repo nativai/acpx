@@ -10,7 +10,8 @@ import {
   seatStorePath,
   withSeatStoreWrite,
 } from "../src/session/persistence/seat-store.js";
-import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
+import { controlStateDir } from "../src/session/persistence/session-dir-files.js";
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 
 // AP11 — "THE PHASE-2 HOLD CANNOT ACQUIRE A THIRD OPERATION."
 // (ACTIVATION-PROTOCOL.md §2.6.1 / §10.)
@@ -101,18 +102,23 @@ function pathArgumentOf(arg: unknown): string {
  * "something else I did not think to look for".
  */
 function classify(sessionDir: string, value: string): string {
-  if (!value.startsWith(sessionDir)) {
+  // The control directory is a SIBLING of the sessions dir (brick 201a9307): the store, its lock and its stamp are in scope.
+  if (!value.startsWith(sessionDir) && !value.startsWith(controlStateDir(sessionDir))) {
     return "outside";
   }
-  if (value === sessionDir || value === path.join(sessionDir, "control")) {
+  if (value === sessionDir || value === controlStateDir(sessionDir)) {
     return "session-dir";
   }
   // The PRE-MOVE file (brick 201a9307): read only while the store file does not exist, so it is the transition's
   // own I/O and not the store's — the bound below counts store I/O on the store file.
-  if (value === path.join(sessionDir, "seats.json")) {
+  const base = path.basename(value);
+  if (
+    value === path.join(sessionDir, "seats.json") ||
+    base.startsWith(".seats-tombstone.") ||
+    base.startsWith("seats.json.pre-control-")
+  ) {
     return "legacy-store";
   }
-  const base = path.basename(value);
   // brick ae547131 §6.3 — the seat store now has its own `seats.json.lock` (and every lock is
   // created through a `<lock>.<pid>.<uuid>.tmp` + link). Lock-file I/O is the LOCK's, not the
   // store's or a record's, so it is classified as such — before the `seats.json.` temp test below,
@@ -185,7 +191,7 @@ async function withStoreDir<T>(run: (sessionDir: string) => Promise<T>): Promise
   // through `withSeatStoreWrite`, so the fixture cannot mask a defect in the very
   // writer under test.
   await fsp.writeFile(
-    stampedSeatStoreFileIn(sessionDir),
+    settledSeatStoreFileIn(sessionDir),
     `${JSON.stringify({
       [SEAT_ID]: {
         seat_id: SEAT_ID,

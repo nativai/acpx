@@ -8,7 +8,7 @@ import { ownTargetRecordId } from "../src/pod/own-target.js";
 import { routeFor } from "../src/pod/placement-step.js";
 import { agentPodName } from "../src/pod/placement.js";
 import { makeSessionRecord, withTempHome, writeSessionRecordFile } from "./runtime-test-helpers.js";
-import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 // brick 7686016f — `acpx sessions close --seat <child seat> --after-turn` inside an agent pod was refused
 // `pass_through_refused … class-not-passable … target-unresolved`: "sessions close" named no `--seat` target flag.
 // The conformance row (every verb that registers --seat lists it) lives in test/pod-command-classes.test.ts.
@@ -28,7 +28,7 @@ function seatsDir(): string {
     closed_at: closedAt,
   });
   fs.writeFileSync(
-    stampedSeatStoreFileIn(dir),
+    settledSeatStoreFileIn(dir),
     JSON.stringify({
       [OWN_SEAT]: row(OWN, null),
       [CHILD_SEAT]: row(CHILD, null),
@@ -148,7 +148,7 @@ test("7686 · atrium's door: classifyCall RESOLVES the seat to the holder's reco
     const sessions = path.join(home, ".acpx", "sessions");
     fs.mkdirSync(sessions, { recursive: true });
     fs.writeFileSync(
-      stampedSeatStoreFileIn(sessions),
+      settledSeatStoreFileIn(sessions),
       JSON.stringify({
         [CHILD_SEAT]: {
           seat_id: CHILD_SEAT,

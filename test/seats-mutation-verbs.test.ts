@@ -16,7 +16,11 @@ import {
 } from "../src/cli/seats-command.js";
 import { readSeatStore, withSeatStoreWrite, type SeatRecord } from "../src/session/persistence.js";
 import { withTempHome as withTempHomeFixture } from "./runtime-test-helpers.js";
-import { seatStoreFileIn, stampedSeatStoreFileIn } from "./seat-store-fixture.js";
+import {
+  seatStoreFileIn,
+  settledSeatStoreFileIn,
+  stampedSeatStoreFileIn,
+} from "./seat-store-fixture.js";
 /**
  * B2b — `acpx seats set-brick` / `rename` / `delete`. Brick 03bc080b.
  *
@@ -2434,7 +2438,7 @@ test("H1 · the delete mutator's hold is ONE seats.json read and ONE write — w
     const sessionDir = path.join(homeDir, ".acpx", "sessions");
     await fs.mkdir(sessionDir, { recursive: true });
     await fs.writeFile(
-      stampedSeatStoreFileIn(sessionDir),
+      settledSeatStoreFileIn(sessionDir),
       `${JSON.stringify({ [SEAT_A]: seatRow(SEAT_A), [SEAT_B]: seatRow(SEAT_B) })}\n`,
       "utf8",
     );

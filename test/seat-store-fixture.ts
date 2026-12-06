@@ -5,10 +5,11 @@ import {
   seatStorePath,
   seatStoreStampPath,
   seatStoreStampPayload,
+  seatStoreTombstonePayload,
 } from "../src/session/persistence/seat-store-location.js";
 
 /**
- * The seat store's PATH in a test, in one place (brick 201a9307): `<sessionsDir>/control/seats.json`,
+ * The seat store's PATH in a test, in one place (brick 201a9307): `<acpx home>/control/seats.json`,
  * not the pre-move `<sessionsDir>/seats.json`. A test that hard-codes either spelling breaks the next time the
  * store moves — and 41 files did.
  */
@@ -33,6 +34,20 @@ export function stampedSeatStoreFileIn(sessionsDir: string): string {
   fsSync.mkdirSync(path.dirname(seatStorePath(sessionsDir)), {
     recursive: true,
   });
-  fsSync.writeFileSync(seatStoreStampPath(sessionsDir), seatStoreStampPayload(), "utf8");
+  fsSync.writeFileSync(seatStoreStampPath(sessionsDir), seatStoreStampPayload("migrating"), "utf8");
+  return seatStorePath(sessionsDir);
+}
+
+/**
+ * Like {@link stampedSeatStoreFileIn} but for a store that is a SETTLED, finished migration: the stamp says `migrated`, so
+ * the next seat write owes no closing steps (no tombstone, no stamp rewrite) and a missing file would fail closed. Use it when
+ * the test counts the I/O of a write, or plants the store file itself and wants the post-migration rules.
+ */
+export function settledSeatStoreFileIn(sessionsDir: string): string {
+  fsSync.mkdirSync(path.dirname(seatStorePath(sessionsDir)), { recursive: true });
+  fsSync.writeFileSync(seatStoreStampPath(sessionsDir), seatStoreStampPayload("migrated"), "utf8");
+  // a finished init also left the tombstone where the legacy file was
+  fsSync.mkdirSync(sessionsDir, { recursive: true });
+  fsSync.writeFileSync(legacySeatStorePath(sessionsDir), seatStoreTombstonePayload(null), "utf8");
   return seatStorePath(sessionsDir);
 }

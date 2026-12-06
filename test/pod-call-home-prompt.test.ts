@@ -14,7 +14,7 @@ import {
 } from "./pod-a3-helpers.js";
 import { startRecordedAtrium } from "./pod-kit/recorded-atrium.js";
 import type { AtriumScript, RecordedAtrium } from "./pod-kit/recorded-atrium.js";
-import { stampedSeatStoreFileIn } from "./seat-store-fixture.js";
+import { settledSeatStoreFileIn } from "./seat-store-fixture.js";
 // brick 7eb9686f — A3's message route: a prompt for ANOTHER session from an agent pod reaches atrium's
 // message queue or fails after the call-home budget (C6.1, C7.2); atrium.json routes nothing; the
 // owner-tree and "its agent is running" shortcuts never take a direct path. The real CLI, an agent
@@ -207,7 +207,7 @@ test("--seat addresses the seat route; a person at the pod's shell (no agent ide
   const { home } = await podWithOther();
   const seat = "44444444-4444-4444-8444-444444444444";
   fs.writeFileSync(
-    stampedSeatStoreFileIn(path.join(home, ".acpx", "sessions")),
+    settledSeatStoreFileIn(path.join(home, ".acpx", "sessions")),
     JSON.stringify({
       [seat]: {
         seat_id: seat,

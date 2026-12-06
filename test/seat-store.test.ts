@@ -583,7 +583,8 @@ test("a write leaves no .tmp file behind — the rename is the publish", async (
       ".migrated-by-acpx",
       SEAT_STORE_FILE,
     ]);
-    assert.deepEqual(await fs.readdir(dir), ["control"]);
+    // beside it, the legacy path now holds the TOMBSTONE (and nothing else: no temp file survives)
+    assert.deepEqual((await fs.readdir(dir)).toSorted(), [SEAT_STORE_FILE]);
   });
 });
 

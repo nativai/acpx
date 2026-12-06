@@ -265,6 +265,13 @@ export const COMMAND_TABLE: Readonly<Record<string, CommandEntry>> = {
   "seats rename": { class: "control-store", reason: "the seat store" },
   "seats favorite": { class: "control-store", reason: "the seat store" },
   "seats delete": { class: "control-store", reason: "the seat store" },
+  "seats control-init": {
+    class: "control-store",
+    reason: "brings control/ into use; wipes it and writes the seat store",
+    controlPodOnly: true,
+    judgment:
+      "control-init runs on the control pod only: an agent pod's control/ is a read-only bind",
+  },
   "seats backfill": { class: "control-store", reason: "the seat store and records" },
   "seats close": { class: "control-store", reason: "the seat store" },
   "seats reopen": { class: "control-store", reason: "the seat store" },

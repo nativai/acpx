@@ -2181,6 +2181,7 @@ test(
       // recovery — never just that the message reads well.
       const quarantinePath = `${storePath}.corrupt-test`;
       await fs.rename(storePath, quarantinePath);
+      await fs.writeFile(storePath, "{}\n", "utf8"); // the printed advice's second step: an empty store in its place
       const backfilled = await runCli(
         ["--cwd", cwd, "--format", "json", "seats", "backfill", "--apply"],
         homeDir,

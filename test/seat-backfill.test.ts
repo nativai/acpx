@@ -255,19 +255,13 @@ async function sha256(filePath: string): Promise<string> {
 async function snapshot(homeDir: string): Promise<Map<string, string>> {
   const dir = sessionsDir(homeDir);
   const out = new Map<string, string>();
-  for (const entry of (await fs.readdir(dir, { withFileTypes: true })).toSorted((a, b) =>
-    a.name.localeCompare(b.name),
-  )) {
-    if (entry.isDirectory()) {
-      // The seat store's own directory (brick 201a9307): its files are keyed `control/<name>`.
-      if (entry.name === "control") {
-        for (const inner of (await fs.readdir(path.join(dir, entry.name))).toSorted()) {
-          out.set(`${entry.name}/${inner}`, await sha256(path.join(dir, entry.name, inner)));
-        }
-      }
-      continue;
-    }
-    out.set(entry.name, await sha256(path.join(dir, entry.name)));
+  for (const name of (await fs.readdir(dir)).toSorted()) {
+    out.set(name, await sha256(path.join(dir, name)));
+  }
+  // The seat store lives in the control state directory, OUTSIDE the sessions dir (brick 201a9307): keyed `control/<name>`.
+  const control = path.dirname(seatStoreFileIn(dir));
+  for (const name of (await fs.readdir(control).catch(() => [] as string[])).toSorted()) {
+    out.set(`control/${name}`, await sha256(path.join(control, name)));
   }
   return out;
 }

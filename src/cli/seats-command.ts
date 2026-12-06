@@ -1,4 +1,5 @@
 import { InvalidArgumentError, type Command } from "commander";
+import { isControlPod } from "../config/control-pod.js";
 import { SessionNotFoundError } from "../errors.js";
 import { describeAbandonedRecordSweep } from "../session/abandoned-record-sweep.js";
 import {
@@ -27,6 +28,10 @@ import {
   reconcileSeatArchive,
   seatArchiveReportLines,
 } from "../session/persistence/seat-archive.js";
+import {
+  controlInitSeatStore,
+  SeatStoreControlInitRefusedError,
+} from "../session/persistence/seat-store.js";
 import {
   countStaleSeatIndexEntries,
   explainSeatRowMissing,
@@ -857,6 +862,44 @@ export function buildSeatDeletion(
     outcome.deleted.push(seatId);
   }
   return { seats, outcome };
+}
+
+async function handleSeatsControlInit(
+  command: Command,
+  config: ResolvedAcpxConfig,
+  flags: { podsRecycled?: boolean },
+): Promise<void> {
+  const { format } = resolveGlobalFlags(command, config);
+  // REFUSED unless control-role: in pod placement only the control pod may bring `control/` into use. (Off pod placement there
+  // is no agent pod to distinguish, so a dev box may run it.)
+  if (process.env.ACPX_OWNER_PLACEMENT === "pod" && !isControlPod()) {
+    throw new SeatStoreControlInitRefusedError(
+      "this is not the control pod; run it on the control pod only (an agent pod's `control/` is a read-only bind)",
+    );
+  }
+  const result = await controlInitSeatStore(sessionBaseDir(), {
+    podsRecycled: flags.podsRecycled === true,
+  });
+  if (
+    emitJsonResult(format, {
+      ok: true,
+      ...result,
+      action: `seats_control_init_${result.action}`,
+      result: result.action,
+    })
+  ) {
+    return;
+  }
+  if (format === "quiet") {
+    return;
+  }
+  const wiped =
+    result.wiped.length > 0
+      ? ` Removed from control/ before the copy: ${result.wiped.join(", ")}.`
+      : "";
+  process.stdout.write(
+    `seats control-init: ${result.action} ${result.controlDir} (${result.seats} seats).${wiped}\n`,
+  );
 }
 
 async function handleSeatsDelete(
@@ -2159,6 +2202,36 @@ VARIADIC ON PURPOSE. The sweep is a synchronous batch loop, so one invocation pe
     )
     .action(async function (this: Command, seats: string[]) {
       await handleSeatsDelete(seats, this, config);
+    });
+
+  seatsCommand
+    .command("control-init")
+    .description(
+      "Bring the control state directory (~/.acpx/control) into use: wipe whatever is in it, copy the seat store in, " +
+        "stamp it, and tombstone the legacy seats.json. Control pod only; needs --pods-recycled.",
+    )
+    .option(
+      "--pods-recycled",
+      "Acknowledge that every pod that could write the acpx volume now carries the read-only bind on control/ (acpx cannot verify it).",
+    )
+    .option("--format <fmt>", "Output format: text, json, quiet", parseOutputFormat)
+    .addHelpText(
+      "after",
+      `
+WHAT IT DOES, IN THIS ORDER, UNDER THE SEAT LOCK
+  1. lstat control/: it must be a REAL directory (a symlink or a file STOPS it, nothing changed; missing STOPS it in pod
+     placement: infra creates it, empty).
+  2. wipe its CONTENTS (never the directory itself): a pod may have planted a forged seats.json, a symlink or a hard link there
+     before the read-only bind landed. Needs --pods-recycled, because acpx cannot see that the last unbound pod is gone.
+  3. COPY the legacy seats.json in (temp + fsync + rename inside control/, never a hard link), write the stamp, replace the
+     legacy file with a tombstone (its bytes are kept as seats.json.pre-control-<ts>-<hex>), upgrade the stamp.
+Until this has run, pod placement keeps using the legacy seats.json and does not touch control/. After it, a missing,
+symlinked, hard-linked or unreadable control/seats.json is a loud error and never a fallback; the code never removes, renames or
+recreates control/ itself. Re-running after a crash completes it; on an initialised box it changes nothing.
+`,
+    )
+    .action(async function (this: Command, flags: { podsRecycled?: boolean }) {
+      await handleSeatsControlInit(this, config, flags);
     });
 
   seatsCommand
