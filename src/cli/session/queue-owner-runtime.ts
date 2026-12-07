@@ -469,7 +469,7 @@ function sweepCustodyOnSignal(
 }
 
 /** §7.3: the heartbeat stops IMMEDIATELY before the release — never earlier. */
-async function stopHeartbeatAndRelease(
+export async function stopHeartbeatAndRelease(
   heartbeat: QueueOwnerHeartbeat,
   lease: QueueOwnerLease,
   owner: SessionQueueOwner | undefined,
@@ -796,20 +796,25 @@ export function installQueueOwnerFatalShutdown(params: {
  * and the fence (§7.2): a beat that finds ANOTHER generation in the lease reports `superseded`, and
  * this owner then never touches the lease or the socket path again (§7.4).
  */
-type QueueOwnerHeartbeat = {
+export type QueueOwnerHeartbeat = {
   start: (queueDepth: () => number) => void;
   beat: (queueDepth: number) => Promise<void>;
   stop: () => void;
   isSuperseded: () => boolean;
+  /** Beats started and not yet finished (queued behind the lease guard or in flight). */
+  pendingBeats: () => number;
 };
 
-function createQueueOwnerHeartbeat(params: {
+export function createQueueOwnerHeartbeat(params: {
   lease: QueueOwnerLease;
   onSuperseded: () => void;
+  /** Test seam: the beat interval; production uses `QUEUE_OWNER_HEARTBEAT_INTERVAL_MS`. */
+  intervalMs?: number;
 }): QueueOwnerHeartbeat {
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;
   let superseded = false;
+  let pending = 0;
   const stop = (): void => {
     stopped = true;
     if (timer) {
@@ -823,10 +828,15 @@ function createQueueOwnerHeartbeat(params: {
     }
     // `isCurrent` is re-checked INSIDE the lease guard: a beat in flight when the owner stops must
     // not re-publish a lease the release just removed.
+    pending += 1;
     const outcome = await refreshQueueOwnerLease(params.lease, {
       queueDepth,
       isCurrent: () => !stopped,
-    }).catch(() => "skipped" as const);
+    })
+      .catch(() => "skipped" as const)
+      .finally(() => {
+        pending -= 1;
+      });
     if (outcome === "superseded" && !superseded) {
       superseded = true;
       stop();
@@ -838,13 +848,17 @@ function createQueueOwnerHeartbeat(params: {
       if (timer || stopped) {
         return;
       }
-      timer = setInterval(() => void beat(queueDepth()), QUEUE_OWNER_HEARTBEAT_INTERVAL_MS);
+      timer = setInterval(
+        () => void beat(queueDepth()),
+        params.intervalMs ?? QUEUE_OWNER_HEARTBEAT_INTERVAL_MS,
+      );
       // Never the only thing keeping an owner alive (an early exit before the main loop).
       timer.unref();
     },
     beat,
     stop,
     isSuperseded: () => superseded,
+    pendingBeats: () => pending,
   };
 }
 
