@@ -301,10 +301,15 @@ function parseQueueOwnerRecord(raw: unknown): QueueOwnerRecord | null {
     ...(processIdentity ? { processIdentity } : {}),
     ...(typeof record.host === "string" ? { host: record.host } : {}),
     ...(record.settingsRebind === 1 ? { settingsRebind: 1 as const } : {}),
-    ...(record.closing === true ? { closing: true as const } : {}),
+    ...closingField(record),
     ...protocolFeaturesField(record.protocolFeatures),
     ...podFieldsOf(record),
   };
+}
+
+/** `closing` (brick 1fc4cd36 A2): kept only as the literal `true`. */
+function closingField(record: Record<string, unknown>): { closing?: true } {
+  return record.closing === true ? { closing: true } : {};
 }
 
 /** C3.1's four pod fields as read from a lease file; each is kept only when well formed. */
