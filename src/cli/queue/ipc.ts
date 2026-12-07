@@ -214,6 +214,17 @@ async function maybeRecoverStaleOwnerAfterProtocolMismatch(params: {
  * on one session is the split brain brick ae547131 exists to stop (CONCEPT §5.2 F1–F3, F5).
  */
 function notAcceptingRequestsError(health: QueueOwnerHealth, what: string): QueueConnectionError {
+  if (health.closing) {
+    // brick 1fc4cd36 A2: the owner has begun its shutdown — it is going, not running. Retryable; the lease is gone
+    // within one guarded op once the heartbeat stops, and a cold start follows. ⚠️ The phrase "running but not
+    // accepting queue requests" is KEPT: the deployed atrium classifies a text that holds it `owner-not-accepting`
+    // (re-driven, never held — right, nothing was submitted), and "session is closed" would make it terminal there.
+    return new QueueConnectionError(
+      `Session queue owner is releasing and is running but not accepting ${what} requests until it exits; ` +
+        "retry (a new owner starts cold)",
+      { detailCode: "QUEUE_OWNER_RELEASING", origin: "queue", retryable: true },
+    );
+  }
   if (health.scope === "foreign") {
     return new QueueConnectionError(
       `Session queue owner runs in another pid namespace (${health.host ?? "unknown host"}) and ` +

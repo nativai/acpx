@@ -503,6 +503,8 @@ async function closeQueueOwnerRuntime(params: {
     clearInterval(params.socketContinuityTimer);
   }
   params.turnController.beginClosing();
+  // brick 1fc4cd36 A2: say so in the lease (one coalesced beat; never awaited — the close does not wait for it).
+  params.heartbeat.markClosing();
   // 493729fc F3: absorbed injected deliveries (codex steers folded into the
   // active turn) whose containing turn never settled would otherwise die with
   // this owner as accepted-forever. Sweep them to an outcome-unknown terminal
@@ -801,8 +803,10 @@ export type QueueOwnerHeartbeat = {
   beat: (queueDepth: number) => Promise<void>;
   stop: () => void;
   isSuperseded: () => boolean;
-  /** Beats started and not yet finished (queued behind the lease guard or in flight). */
+  /** Beats started and not yet finished (queued behind the lease guard or in flight): 0 or 1. */
   pendingBeats: () => number;
+  /** Publishes `closing` in the lease with the next beat (A2). */
+  markClosing: () => void;
 };
 
 export function createQueueOwnerHeartbeat(params: {
@@ -815,14 +819,19 @@ export function createQueueOwnerHeartbeat(params: {
   let stopped = false;
   let superseded = false;
   let pending = 0;
+  let lastDepth = 0;
+  /** The ONE beat queued or in flight (brick 1fc4cd36 A1), and the newest depth asked for while it runs. */
+  let inFlight: Promise<void> | undefined;
+  let rerunDepth: number | undefined;
   const stop = (): void => {
     stopped = true;
+    rerunDepth = undefined;
     if (timer) {
       clearInterval(timer);
       timer = undefined;
     }
   };
-  const beat = async (queueDepth: number): Promise<void> => {
+  const writeOnce = async (queueDepth: number): Promise<void> => {
     if (stopped) {
       return;
     }
@@ -843,15 +852,48 @@ export function createQueueOwnerHeartbeat(params: {
       params.onSuperseded();
     }
   };
+  /**
+   * SINGLE-FLIGHT. On a guard slower than the beat interval (an agent pod: one guarded op > 5 s) a fire-and-forget
+   * beat per tick queued without bound — hundreds of beats, and the release behind all of them for 40+ min. Now at
+   * most ONE beat is queued or in flight; a call that arrives meanwhile only records the newest depth and is
+   * answered by a single follow-up beat. `stop()` drops that follow-up, so after it the release waits behind at most
+   * the one beat already in the guard.
+   */
+  const beat = (queueDepth: number): Promise<void> => {
+    lastDepth = queueDepth;
+    if (stopped) {
+      return Promise.resolve();
+    }
+    if (inFlight) {
+      rerunDepth = queueDepth;
+      return inFlight;
+    }
+    inFlight = (async () => {
+      let depth = queueDepth;
+      for (;;) {
+        await writeOnce(depth);
+        if (rerunDepth === undefined || stopped) {
+          return;
+        }
+        depth = rerunDepth;
+        rerunDepth = undefined;
+      }
+    })().finally(() => {
+      inFlight = undefined;
+    });
+    return inFlight;
+  };
   return {
     start: (queueDepth) => {
       if (timer || stopped) {
         return;
       }
-      timer = setInterval(
-        () => void beat(queueDepth()),
-        params.intervalMs ?? QUEUE_OWNER_HEARTBEAT_INTERVAL_MS,
-      );
+      timer = setInterval(() => {
+        // A tick that finds a beat still running adds nothing: that beat's write is newer than this tick.
+        if (!inFlight) {
+          void beat(queueDepth());
+        }
+      }, params.intervalMs ?? QUEUE_OWNER_HEARTBEAT_INTERVAL_MS);
       // Never the only thing keeping an owner alive (an early exit before the main loop).
       timer.unref();
     },
@@ -859,6 +901,10 @@ export function createQueueOwnerHeartbeat(params: {
     stop,
     isSuperseded: () => superseded,
     pendingBeats: () => pending,
+    markClosing: () => {
+      params.lease.closing = true;
+      void beat(lastDepth);
+    },
   };
 }
 
@@ -2275,8 +2321,12 @@ export const defaultSendSessionRuntimeDeps: SendSessionRuntimeDeps = {
 // (brick://addea939 RCA §Q1; the throw used to strand the first prompt of a new
 // session). Held by test/queue-cold-respawn.test.ts T-A1*/T-A2.
 function isQueueNotAcceptingRequests(error: unknown): error is QueueConnectionError {
+  // `QUEUE_OWNER_RELEASING` (brick 1fc4cd36): the previous owner is still releasing — "not yet" for a caller that
+  // waits for a fresh spawn, exactly like "not accepting".
   return (
-    error instanceof QueueConnectionError && error.detailCode === "QUEUE_NOT_ACCEPTING_REQUESTS"
+    error instanceof QueueConnectionError &&
+    (error.detailCode === "QUEUE_NOT_ACCEPTING_REQUESTS" ||
+      error.detailCode === "QUEUE_OWNER_RELEASING")
   );
 }
 

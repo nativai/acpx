@@ -14,6 +14,8 @@ export type QueueOwnerHealth = {
   /** `foreign` ⇒ the owner lives in another pid namespace (brick ae547131). */
   scope?: "local" | "foreign" | "legacy";
   host?: string | null;
+  /** The owner's lease says it is shutting down (brick 1fc4cd36, A2). */
+  closing?: true;
 };
 
 export async function probeQueueOwnerHealth(sessionId: string): Promise<QueueOwnerHealth> {
@@ -65,5 +67,6 @@ export async function probeQueueOwnerHealth(sessionId: string): Promise<QueueOwn
     queueDepth: owner.queueDepth,
     scope: owner.scope,
     host: owner.host,
+    ...(ownerRecord.closing ? { closing: true as const } : {}),
   };
 }

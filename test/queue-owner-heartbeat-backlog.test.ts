@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
+import { trySubmitToRunningOwner } from "../src/cli/queue/ipc.js";
 import { setQueueLeaseGuardHoldMsForTests } from "../src/cli/queue/lease-mutation.js";
 import {
+  queueOwnerHeartbeatFresh,
   readQueueOwnerRecord,
   tryAcquireQueueOwnerLease,
   type QueueOwnerLease,
@@ -12,6 +14,8 @@ import {
   stopHeartbeatAndRelease,
   type QueueOwnerHeartbeat,
 } from "../src/cli/session/queue-owner-runtime.js";
+import { QueueConnectionError } from "../src/errors.js";
+import type { OutputFormatter } from "../src/types.js";
 import { withTempHome } from "./queue-test-helpers.js";
 
 // brick 1fc4cd36 — the owner heartbeat backlog (diagnosis: /wisdom/Bricks/1fc4cd36-…/diagnosis/DIAG.md).
@@ -28,6 +32,14 @@ const OP_MS = 120;
 const INTERVALS = 30;
 /** One in-flight beat (OP) + the release's own op (OP) + slack for the fs: the fixed bound, independent of run length. */
 const RELEASE_BOUND_MS = 3 * OP_MS + 300;
+
+const NOOP_OUTPUT_FORMATTER: OutputFormatter = {
+  setContext() {},
+  onAcpMessage() {},
+  onError() {},
+  onPermissionEscalation() {},
+  flush() {},
+};
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -123,6 +135,76 @@ test("an explicit beat (queue depth changed) during a slow beat is coalesced: st
     assert.ok(heartbeat.pendingBeats() <= 1);
     await Promise.all(beats);
     assert.equal((await readQueueOwnerRecord(sessionId))?.queueDepth, 6);
+    await stopHeartbeatAndRelease(heartbeat, lease, undefined);
+  });
+});
+
+test("A2: a client submitting while the owner is RELEASING gets the retryable QUEUE_OWNER_RELEASING, never QUEUE_NOT_ACCEPTING_REQUESTS; once the lease is gone it falls through (cold start)", async () => {
+  await withSlowGuard(async () => {
+    const sessionId = "hb-backlog-closing";
+    const { lease, heartbeat } = await startOwner(sessionId);
+    heartbeat.markClosing(); // what `closeQueueOwnerRuntime` does at `beginClosing`
+    await heartbeat.beat(0); // …and the published lease says so
+    assert.equal((await readQueueOwnerRecord(sessionId))?.closing, true);
+
+    const submit = () =>
+      trySubmitToRunningOwner({
+        sessionId,
+        message: "hello",
+        permissionMode: "approve-reads",
+        outputFormatter: NOOP_OUTPUT_FORMATTER,
+        waitForCompletion: false,
+      });
+    // The owner has no socket (its IPC server is closed first): a live lease with no listener.
+    await assert.rejects(submit(), (error: unknown) => {
+      assert.ok(error instanceof QueueConnectionError);
+      assert.equal(error.detailCode, "QUEUE_OWNER_RELEASING");
+      assert.equal(error.retryable, true);
+      // The deployed atrium (acpx-ui) classifies a text that holds this phrase as `owner-not-accepting`
+      // (retried, never held): nothing was submitted. It must NOT say "session is closed" (terminal there).
+      assert.match(error.message, /running but not accepting queue requests/);
+      assert.doesNotMatch(error.message, /session is closed/i);
+      return true;
+    });
+
+    await stopHeartbeatAndRelease(heartbeat, lease, undefined);
+    assert.equal(await submit(), undefined, "no lease: the caller falls through to a cold start");
+  });
+});
+
+test("A2 control: a live, NOT closing owner without a listener still answers QUEUE_NOT_ACCEPTING_REQUESTS", async () => {
+  await withSlowGuard(async () => {
+    const sessionId = "hb-backlog-starting";
+    const { lease, heartbeat } = await startOwner(sessionId);
+    await assert.rejects(
+      trySubmitToRunningOwner({
+        sessionId,
+        message: "hello",
+        permissionMode: "approve-reads",
+        outputFormatter: NOOP_OUTPUT_FORMATTER,
+        waitForCompletion: false,
+      }),
+      (error: unknown) =>
+        error instanceof QueueConnectionError &&
+        error.detailCode === "QUEUE_NOT_ACCEPTING_REQUESTS",
+    );
+    await stopHeartbeatAndRelease(heartbeat, lease, undefined);
+  });
+});
+
+test("F1 (22e669c7) × A2: queueOwnerHeartbeatFresh reads a timely owner live, a closing owner NOT live", async () => {
+  await withSlowGuard(async () => {
+    const sessionId = "hb-backlog-f1";
+    const { lease, heartbeat } = await startOwner(sessionId);
+    await runFor(heartbeat, 10);
+    assert.equal(
+      await queueOwnerHeartbeatFresh(sessionId),
+      true,
+      "a beating owner under a slow guard is live",
+    );
+    heartbeat.markClosing();
+    await heartbeat.beat(0);
+    assert.equal(await queueOwnerHeartbeatFresh(sessionId), false, "a releasing owner is not live");
     await stopHeartbeatAndRelease(heartbeat, lease, undefined);
   });
 });
