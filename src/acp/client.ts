@@ -1913,7 +1913,12 @@ export class AcpClient {
     // in-process create, a flow's direct send, `exec` (brick 60ffb95f).
     const pin = readManagedAnthropicBaseUrlPin();
     if (pin) {
-      throw new ClaudeManagedBaseUrlPinError(routeModel, pin);
+      // Quote the model as the caller typed it (`openrouter:` prefix kept), as the create tier
+      // does — `routeModel` has the prefix resolved away.
+      throw new ClaudeManagedBaseUrlPinError(
+        this.options.sessionOptions?.model?.trim() || routeModel,
+        pin,
+      );
     }
     const credential = resolveOpenRouterBoxCredential();
     if (!credential) {

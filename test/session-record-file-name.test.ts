@@ -111,6 +111,9 @@ const JSON_SUFFIX_EXEMPT: Readonly<Record<string, Exemption>> = {
   "session/persistence/session-dir-files.ts::isSessionRecordFileName::filename.endsWith(suffix)": {
     why: "the predicate iterates its OWN list, DELIVERY_SIDECAR_SUFFIXES — the one list a name may be tested against",
   },
+  'acp/claude-managed-policy.ts::claudeManagedSettingsFiles::name.endsWith(".json")': {
+    why: "Claude Code's managed-settings drop-in directory (`/etc/claude-code/managed-settings.d`), not the sessions dir",
+  },
   'flows/json.ts::extractFencedJsonText::text.slice(contentStart, contentStart + 4).toLowerCase() === "json"':
     { why: "a Markdown code-fence language tag, not a file name (an accepted over-fire)" },
 };
@@ -559,6 +562,9 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   "config/transcript-dedup.ts::processHoldsWriter": PROC,
   "config/transcript-dedup.ts::findMatchingExitTailFile": NOT("a transcript directory"),
   "acp/claude-fork-index.ts::readSubagentUuids": NOT("the claude subagents directory"),
+  "acp/claude-managed-policy.ts::claudeManagedSettingsFiles": NOT(
+    "Claude Code's managed-settings drop-in directory",
+  ),
   "acp/harness-config-dir.ts::releaseHarnessConfigDir": NOT("harness holder directories"),
   "acp/harness-config-dir.ts::piConfigDirsUnder": NOT("harness config directories"),
   "acp/harness-config-dir.ts::findFileWithSuffix": NOT("a harness config directory"),

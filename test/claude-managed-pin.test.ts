@@ -1,3 +1,4 @@
+import "./install-owner-reaper.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -38,12 +39,12 @@ function tempDir(prefix: string): string {
 
 /** A scratch managed-settings base dir; `pin` writes env.ANTHROPIC_BASE_URL into `file`. */
 function managedDir(
-  options: { pin?: string; file?: "main" | "dropin"; raw?: string } = {},
+  options: { pin?: string; file?: "main" | "dropin"; raw?: string; dropInName?: string } = {},
 ): string {
   const dir = tempDir("acpx-managed-");
   const target =
     options.file === "dropin"
-      ? path.join(dir, "managed-settings.d", "50-hardening.json")
+      ? path.join(dir, "managed-settings.d", options.dropInName ?? "50-hardening.json")
       : path.join(dir, "managed-settings.json");
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const body =
@@ -97,6 +98,29 @@ test("PIN · env.ANTHROPIC_BASE_URL in managed-settings.json, in a drop-in, or E
     ["empty value", { pin: "" }, true, "managed-settings.json"],
     ["no base url in env", {}, false, undefined],
     ["malformed json", { raw: "{not json" }, false, undefined],
+    // Claude Code applies a BOM-prefixed managed file, so acpx must see its pin (TE N1).
+    [
+      "UTF-8 BOM",
+      {
+        raw: `\uFEFF${JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } })}`,
+      },
+      true,
+      "managed-settings.json",
+    ],
+    // Claude Code skips hidden drop-ins (`!name.startsWith(".")`), so acpx must not refuse on one (TE N2).
+    [
+      "hidden drop-in",
+      { pin: "https://api.anthropic.com", file: "dropin" as const, dropInName: ".99-pin.json" },
+      false,
+      undefined,
+    ],
+    // Control for the row above: the same pin in a visible drop-in IS seen.
+    [
+      "visible drop-in, same pin",
+      { pin: "https://api.anthropic.com", file: "dropin" as const, dropInName: "99-pin.json" },
+      true,
+      "99-pin.json",
+    ],
   ] as const) {
     const dir = managedDir(options);
     try {
@@ -282,7 +306,8 @@ test("SPAWN · NEGATIVE: with the pin the picker route is refused before ANY shi
             (error: unknown) =>
               error instanceof ClaudeManagedBaseUrlPinError &&
               error.detailCode === "CLAUDE_MANAGED_BASE_URL_PIN" &&
-              error.message.includes('"z-ai/glm-5.3-flash"') &&
+              // The model as typed, prefix kept, like the create tier (TE N5).
+              error.message.includes('"openrouter:z-ai/glm-5.3-flash"') &&
               error.message.includes("Use Pi for OpenRouter models"),
           );
         } finally {

@@ -24,9 +24,15 @@ import { AcpxOperationalError } from "../errors.js";
 // WHERE CLAUDE CODE READS MANAGED SETTINGS (Claude Code 2.1.334, the binary the deployed
 // `claude-agent-acp` 160c002 bundles — read from that binary, 2026-12-06):
 //   - base directory: `/etc/claude-code` (Linux), `/Library/Application Support/ClaudeCode`
-//     (macOS), `C:\Program Files\ClaudeCode` (Windows) — no env override in this build;
+//     (macOS), `C:\Program Files\ClaudeCode` (Windows);
 //   - `<base>/managed-settings.json`;
-//   - `<base>/managed-settings.d/*.json` drop-ins.
+//   - `<base>/managed-settings.d/*.json` drop-ins, skipping dot-files (the binary's filter is
+//     `name.endsWith(".json") && !name.startsWith(".")`).
+// ⚠️ The binary DOES contain `CLAUDE_CODE_MANAGED_SETTINGS_PATH` ("the one
+// CLAUDE_CODE_MANAGED_SETTINGS_PATH names"), but the TE measured it NOT honoured in this build,
+// neither by the native CLI nor by the SDK `resolveSettings` the adapter calls (brick 60ffb95f
+// VERIFICATION.md §3). acpx therefore ignores it. If a later Claude Code honours it, a policy
+// relocated that way is missed here, and the old 401 returns.
 // NOT READ HERE, and stated rather than implied: macOS MDM plists, the Windows HKLM/HKCU
 // registry policy, `--managed-settings` / `--managed-settings-in-initialize` (acpx passes
 // neither), and server-delivered settings. The fleet runs Linux; on another platform a pin
@@ -69,7 +75,8 @@ export function claudeManagedSettingsFiles(baseDir: string): string[] {
   try {
     const dropInDir = path.join(baseDir, "managed-settings.d");
     for (const name of readdirSync(dropInDir).toSorted()) {
-      if (name.endsWith(".json")) {
+      // Claude Code ignores hidden drop-ins; counting one would refuse where Claude does not pin.
+      if (name.endsWith(".json") && !name.startsWith(".")) {
         files.push(path.join(dropInDir, name));
       }
     }
@@ -108,7 +115,9 @@ export function readManagedAnthropicBaseUrlPin(
 function definesBaseUrl(file: string): boolean {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(file, "utf8"));
+    // Claude Code applies a managed file that starts with a UTF-8 BOM; `JSON.parse` throws on
+    // one, so strip it, or such a pin is missed and the old 401 returns.
+    parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/u, ""));
   } catch {
     return false;
   }
