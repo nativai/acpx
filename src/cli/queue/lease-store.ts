@@ -124,6 +124,12 @@ export type QueueOwnerRecord = {
   host?: string;
   /** Rollback guard, written never read: see {@link SETTINGS_REBIND_MARKER}. */
   settingsRebind?: 1;
+  /**
+   * The owner has begun its shutdown (idle release, close, fatal signal): its socket is going or gone, its lease
+   * stays until the release. A reader that finds a lease with no listener answers `QUEUE_OWNER_RELEASING` instead
+   * of "not accepting" (brick 1fc4cd36, A2). Absent on every lease an older acpx wrote or reads past.
+   */
+  closing?: true;
   /** See {@link ownerSupportsBatchSubmit}. */
   protocolFeatures?: readonly string[];
   /** C3.1: the agent pod that wrote this lease. Never absent in an agent pod (A-25). */
@@ -150,6 +156,8 @@ export type QueueOwnerLease = {
   processIdentity?: QueueOwnerProcessIdentity;
   host?: string;
   settingsRebind?: 1;
+  /** Set by the owner's heartbeat at the start of its shutdown (see {@link QueueOwnerRecord.closing}). */
+  closing?: true;
   protocolFeatures?: readonly string[];
   pod?: LeasePodFields["pod"];
   placement?: LeasePodFields["placement"];
@@ -293,9 +301,15 @@ function parseQueueOwnerRecord(raw: unknown): QueueOwnerRecord | null {
     ...(processIdentity ? { processIdentity } : {}),
     ...(typeof record.host === "string" ? { host: record.host } : {}),
     ...(record.settingsRebind === 1 ? { settingsRebind: 1 as const } : {}),
+    ...closingField(record),
     ...protocolFeaturesField(record.protocolFeatures),
     ...podFieldsOf(record),
   };
+}
+
+/** `closing` (brick 1fc4cd36 A2): kept only as the literal `true`. */
+function closingField(record: Record<string, unknown>): { closing?: true } {
+  return record.closing === true ? { closing: true } : {};
 }
 
 /** C3.1's four pod fields as read from a lease file; each is kept only when well formed. */
@@ -486,13 +500,13 @@ export async function readQueueOwnerRecord(
 
 /**
  * Does the session have a LIVE queue owner — a lease whose heartbeat is no older than three missed beats
- * (`QUEUE_OWNER_STALE_HEARTBEAT_MS`)? One file read: it judges, signals and unlinks nothing and asks no API server,
+ * (`QUEUE_OWNER_STALE_HEARTBEAT_MS`) and that is not closing (a releasing owner is not live)? One file read: it judges, signals and unlinks nothing and asks no API server,
  * so a routed call may use it to size its deadline (`ownerLive`, routed-call.ts). A released owner removes its
  * lease, so "no lease" is "no live owner"; a lease that cannot be read is "not live" too.
  */
 export async function queueOwnerHeartbeatFresh(sessionId: string): Promise<boolean> {
   const owner = await readQueueOwnerRecord(sessionId);
-  return owner !== undefined && !isQueueOwnerHeartbeatStale(owner);
+  return owner !== undefined && owner.closing !== true && !isQueueOwnerHeartbeatStale(owner);
 }
 
 /** `matchesQueueOwner` (port of openclaw/acpx 92cd5f8d): one tenure of one owner process. */
@@ -1167,6 +1181,7 @@ function leasePayload(lease: QueueOwnerLease, heartbeatAt: string, queueDepth: n
       ...(lease.processIdentity ? { processIdentity: lease.processIdentity } : {}),
       ...(lease.host ? { host: lease.host } : {}),
       ...(lease.settingsRebind ? { settingsRebind: lease.settingsRebind } : {}),
+      ...(lease.closing ? { closing: lease.closing } : {}),
       ...(lease.protocolFeatures ? { protocolFeatures: lease.protocolFeatures } : {}),
       ...podPayloadFields(lease),
     },
@@ -1375,12 +1390,16 @@ async function renameLeasePayload(lease: QueueOwnerLease, payload: string): Prom
 
 async function refreshUnderGuard(
   lease: QueueOwnerLease,
-  payload: string,
+  makePayload: () => string,
   isCurrent: () => boolean,
 ): Promise<QueueOwnerLeaseRefresh> {
   if (!isCurrent()) {
     return "skipped";
   }
+  // brick 1fc4cd36 A1: the heartbeat time is read HERE, under the guard, when the write is about to happen — never
+  // when the beat was queued. On a guard slower than the beat interval the old order stamped a time that grew
+  // staler with every queued beat (live: 0.5–2 h).
+  const payload = makePayload();
   let current = await readLeaseFile(lease.lockPath);
   if (current.kind === "missing") {
     // Re-publish the SAME generation with the atomic create; EEXIST falls through to the fence.
@@ -1414,12 +1433,12 @@ export async function refreshQueueOwnerLease(
   },
   nowIsoFactory: () => string = nowIso,
 ): Promise<QueueOwnerLeaseRefresh> {
-  const payload = leasePayload(lease, nowIsoFactory(), options.queueDepth);
   const isCurrent = options.isCurrent ?? (() => true);
+  const makePayload = () => leasePayload(lease, nowIsoFactory(), options.queueDepth);
   try {
     return await withQueueLeaseMutation(
       lease.sessionId,
-      async () => await refreshUnderGuard(lease, payload, isCurrent),
+      async () => await refreshUnderGuard(lease, makePayload, isCurrent),
     );
   } catch (error) {
     if (isQueueLeaseGuardTimeout(error)) {

@@ -44,6 +44,16 @@ export function queueLeaseGuardPathForKey(key: string): string {
   return path.join(queueBaseDir(), `${key}.lock.guard`);
 }
 
+/**
+ * TEST SEAM, honoured ONLY under `node --test` (`NODE_TEST_CONTEXT`): hold the file guard this long INSIDE every
+ * mutation, before it runs — the shape of an agent pod, where one guarded op on the NFS-backed `~/.acpx/queues`
+ * takes longer than the owner's 5 s heartbeat (brick 1fc4cd36). In production nothing moves it.
+ */
+let testGuardHoldMs: number | undefined;
+export function setQueueLeaseGuardHoldMsForTests(ms: number | undefined): void {
+  testGuardHoldMs = process.env.NODE_TEST_CONTEXT ? ms : undefined;
+}
+
 // In-process serialization per guard path, so two mutations of one owner never contend on the file.
 const localTails = new Map<string, Promise<void>>();
 
@@ -84,7 +94,12 @@ export async function withQueueLeaseMutationAtKey<T>(
         legacyBody: () => ({ pid: process.pid, acquiredAt: new Date().toISOString() }),
         makeTimeoutError: (lockPath, holder) => new QueueLeaseGuardTimeoutError(lockPath, holder),
       },
-      mutate,
+      testGuardHoldMs === undefined
+        ? mutate
+        : async () => {
+            await new Promise<void>((resolve) => setTimeout(resolve, testGuardHoldMs));
+            return await mutate();
+          },
     );
   } finally {
     releaseLocal();
