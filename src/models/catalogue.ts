@@ -7,6 +7,11 @@
  * 22:58:57Z: "ACPX needs to be the basis for all of this."
  */
 
+import {
+  CLAUDE_MANAGED_BASE_URL_PIN_REASON,
+  CLAUDE_MANAGED_BASE_URL_PIN_WHY,
+  readManagedAnthropicBaseUrlPin,
+} from "../acp/claude-managed-policy.js";
 import type { ArbitraryModelSupport } from "../acp/harness-capabilities.js";
 import { readHarnessCapabilities } from "./capability-source.js";
 import type { AvailabilityCapability } from "./capability-source.js";
@@ -255,13 +260,34 @@ function computeAvailability(
   nativeAgentTypes: string[] | undefined,
   capabilities: AvailabilityCapability[],
   entitlement: OpenRouterEntitlement,
+  managedClaudeBaseUrlPin = false,
 ): Record<string, AgentAvailability> {
   const availability: Record<string, AgentAvailability> = {};
   for (const capability of capabilities) {
-    availability[capability.id] = availabilityFor(model, nativeAgentTypes, capability, entitlement);
+    availability[capability.id] =
+      managedClaudeBaseUrlPin && nativeAgentTypes === undefined && pinBlocksShim(capability)
+        ? MANAGED_PIN_UNAVAILABLE
+        : availabilityFor(model, nativeAgentTypes, capability, entitlement);
   }
   return availability;
 }
+
+/**
+ * A managed Claude policy that pins ANTHROPIC_BASE_URL makes the OpenRouter band unreachable
+ * for a via-shim harness (claude): the pin overrides the shim URL (M1-D2, brick 60ffb95f).
+ * The row STAYS in the list, greyed with this reason — the same shape as every other
+ * availability reason; `startPickerShim` and `validateModelSelection` are what refuse.
+ * Only OpenRouter rows get it: a harness-native row (`nativeAgentTypes`) is unaffected.
+ */
+function pinBlocksShim(capability: AvailabilityCapability): boolean {
+  return capability.arbitraryModelSupport === "via-shim";
+}
+
+const MANAGED_PIN_UNAVAILABLE: AgentAvailability = {
+  ok: false,
+  reason: CLAUDE_MANAGED_BASE_URL_PIN_REASON,
+  message: `${CLAUDE_MANAGED_BASE_URL_PIN_WHY}; use Pi for OpenRouter models`,
+};
 
 /**
  * ⚠️ `entitlement` IS PASSED IN, NOT READ HERE. Establishing it touches
@@ -513,6 +539,11 @@ export type BuildCatalogueOptions = {
    * rows built with no advertisement.
    */
   claudeAdvertisement?: ClaudeAdvertisementStatus;
+  /**
+   * The box's managed Claude policy pins ANTHROPIC_BASE_URL (brick 60ffb95f). Like
+   * `entitlement`, NOT read here: `loadCatalogue` reads it. Absent ⇒ false.
+   */
+  managedClaudeBaseUrlPin?: boolean;
 };
 
 function claudeAdvertisementOf(options: BuildCatalogueOptions): ClaudeAdvertisementStatus {
@@ -546,7 +577,13 @@ export function buildCatalogue(
     const model = toCatalogueModel(raw, equivalence, now);
     models.push({
       ...model,
-      availability: computeAvailability(model, undefined, capabilities, entitlement),
+      availability: computeAvailability(
+        model,
+        undefined,
+        capabilities,
+        entitlement,
+        options.managedClaudeBaseUrlPin === true,
+      ),
     });
   }
 
@@ -597,6 +634,7 @@ export async function loadCatalogue(
     entitlement,
     claudeProbe,
     claudeAdvert,
+    managedClaudeBaseUrlPin,
     ...loadOptions
   } = options;
   const [result, allowed, claude] = await Promise.all([
@@ -626,8 +664,15 @@ export async function loadCatalogue(
       nativeModels: nativeModels ?? harnessNativeModels(claude.snapshot),
       entitlement: allowed,
       claudeAdvertisement: claude.status,
+      // Read once here, like the entitlement (brick 60ffb95f): one small file read per load.
+      managedClaudeBaseUrlPin: managedPinOrRead(managedClaudeBaseUrlPin),
     },
   );
+}
+
+/** The injected answer, else this box's managed policy. Split out for the complexity budget. */
+function managedPinOrRead(injected: boolean | undefined): boolean {
+  return injected ?? readManagedAnthropicBaseUrlPin() !== undefined;
 }
 
 function loadClaudeAdvertisement(
