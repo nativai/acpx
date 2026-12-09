@@ -1972,7 +1972,7 @@ async function pinForkCut(
   options: SessionCreateOptions,
   context: ForkSourceContext,
 ): Promise<{ cut: SleepingForkCut; contextEndLogIndex?: number }> {
-  const { logIndex, lastEntry } = await absoluteCut(context);
+  const { logIndex, lastEntry } = await absoluteCut(options, context);
   const expectEntry = options.forkExpectEntry ?? lastEntry;
   const anchor =
     acpAdapterKind(options.agentCommand) === "claude"
@@ -1996,22 +1996,50 @@ async function pinForkCut(
 
 /**
  * The cut's ABSOLUTE position over the source's full history, and the fingerprint of the entry before
- * it. `--at-log-index` already is absolute; legacy `--at-index k` counts in the hydrated window, which
- * is the tail of the full history.
+ * it. `--at-log-index` already is absolute; a window-less index is placed by {@link windowlessIndexSpace}.
  */
 async function absoluteCut(
+  options: SessionCreateOptions,
   context: ForkSourceContext,
 ): Promise<{ logIndex: number; lastEntry: string | undefined }> {
   const { sourceRecord, logWindow, forkAtMessageIndex } = context;
   const full = await readFullSourceHistory(sourceRecord);
   const logIndex =
     logWindow?.logIndex ??
-    full.baseIndex + full.messages.length - sourceRecord.messages.length + forkAtMessageIndex;
+    windowlessIndexSpace(options, sourceRecord, full).start + forkAtMessageIndex;
   const at = logIndex - 1 - full.baseIndex;
   const inRange = at >= 0 && at < full.messages.length;
   return {
     logIndex,
     lastEntry: inRange ? forkEntryFingerprint(full.messages[at], full.rawLines[at]) : undefined,
+  };
+}
+
+/**
+ * The list a WINDOW-LESS cut's `forkAtMessageIndex` counts in, and that list's start in the full history.
+ * Legacy `--at-index k` counts in the hydrated window (`sourceRecord.messages`, the last ≤200 entries); a cut
+ * with NO index — a by-the-way at the latest message (atrium's `copy-all/at-latest`, a file-preview
+ * by-the-way) — carries `resolveForkSourceContext`'s copy-all count, the length of the FULL history.
+ *
+ * ⚠️ DO NOT READ THE NO-INDEX COUNT IN THE WINDOW (brick c8b2237a, Daniel 2026-12-09). On a source longer than
+ * the window the Claude anchor looked up `window[total-1]` and failed (`Cannot copy Claude session at
+ * --at-index 495`), and `log_index` came out `base + full − window + full`, out of range at the wake.
+ * ⚠️ AND DO NOT "FIX" IT BY RE-RESOLVING THROUGH `--at-log-index <total>`: that snaps a Codex record to its turn
+ * boundary, dropping an idle odd-total source's final answer while `byway_at` keeps the full count (round 1,
+ * TE C8). For a source within the window the two lists are the same, so production's pin is unchanged.
+ * Test: `test/pod-byway-at-latest.test.ts`.
+ */
+function windowlessIndexSpace(
+  options: SessionCreateOptions,
+  sourceRecord: SessionRecord,
+  full: { baseIndex: number; messages: SessionMessage[] },
+): { messages: readonly SessionMessage[]; start: number } {
+  if (options.forkAtMessageIndex === undefined) {
+    return { messages: full.messages, start: full.baseIndex };
+  }
+  return {
+    messages: sourceRecord.messages,
+    start: full.baseIndex + full.messages.length - sourceRecord.messages.length,
   };
 }
 
@@ -2036,7 +2064,11 @@ async function claudeCutAnchor(
     cwd: sourceRecord.cwd,
     acpSessionId: sourceRecord.acpSessionId,
     atIndex: forkAtMessageIndex,
-    sourceMessages: sourceRecord.messages,
+    sourceMessages: windowlessIndexSpace(
+      options,
+      sourceRecord,
+      await readFullSourceHistory(sourceRecord),
+    ).messages,
     subscriptionId,
   });
   if (!uuid) {
