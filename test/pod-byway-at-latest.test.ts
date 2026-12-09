@@ -258,7 +258,38 @@ test("c8b2237a RED (unanchored harness, 250 entries): a by-the-way at the latest
   assertWholeHistoryByway(f, 250, undefined);
 });
 
+/**
+ * An IDLE source of `total` (odd) entries ending in its final Agent answer: odd because one earlier turn holds a
+ * User-User run (a batch, or a re-delivery) — the shape of the TE's real Codex record 01a12266 (37 entries).
+ */
+function oddTotalIdle(total: number): Array<Record<string, unknown>> {
+  // 0 U, 1 A, 2 U, 3 U (the run), 4 A, … total-1 A.
+  const rest = Array.from({ length: total - 3 }, (_, i) =>
+    i % 2 === 0 ? user(3 + i) : agent(3 + i),
+  );
+  return [user(0), agent(1), user(2), ...rest];
+}
+
+const codexCommand = (f: Fixture) => `${f.agent} --codex-acp`;
+
+test("c8b2237a round 2 (Codex, 251 entries, odd total, idle): a by-the-way at the latest message pins log_index 251 — no turn snap at create, nothing dropped", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  writeSource(f, { agentCommand: codexCommand(f), logged: oddTotalIdle(251) });
+  const run = await copy(f, codexCommand(f));
+  assert.equal(run.code, 0, run.out);
+  assertWholeHistoryByway(f, 251, undefined);
+});
+
 // ─── the controls: pass on dev, must keep passing after the fix ────────────────────────────────────
+
+test("c8b2237a round 2 control (Codex, 37 entries ≤ the window, odd total, idle — TE C8): a by-the-way at the latest message is the record production fc3a8521 writes — 37 entries, ends on the final answer, byway_at 37", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  writeSource(f, { agentCommand: codexCommand(f), logged: oddTotalIdle(37) });
+  const run = await copy(f, codexCommand(f));
+  assert.equal(run.code, 0, run.out);
+  assertWholeHistoryByway(f, 37, undefined);
+  assert.match(sidecarLines(f, RECORD_ID).at(-1) ?? "", /"Agent"/u, "the final answer is kept");
+});
 
 test("c8b2237a control (Claude, 150 entries ≤ the 200 window): a by-the-way at the latest message is unchanged — whole history, anchor at the last entry", async () => {
   const f = makeBox({ requestMib: 4000 });
