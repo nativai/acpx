@@ -1872,10 +1872,31 @@ async function cutContextFor(
   options: SessionCreateOptions,
   copyAll: boolean,
 ): Promise<ForkSourceContext> {
-  const requested = await resolveForkSourceContext(options);
-  return copyAll
-    ? await endedAtLastCompleteTurn(options, requested)
-    : await movedOffInProgressEntry(options, requested);
+  if (copyAll) {
+    return await endedAtLastCompleteTurn(options, await resolveForkSourceContext(options));
+  }
+  const requested = await resolveForkSourceContext(await atLatestWhenUncut(options));
+  return await movedOffInProgressEntry(options, requested);
+}
+
+/**
+ * Brick c8b2237a — a by-the-way with NO index (atrium's `copy-all/at-latest`, a file-preview by-the-way) is a
+ * cut at the source's LATEST entry, so it is resolved as the absolute `--at-log-index <total>`, the same
+ * resolution a by-the-way at an earlier message gets. Only the cut is fixed here; A-18 still decides after it.
+ *
+ * ⚠️ DO NOT LET THE NO-INDEX CONTEXT REACH `pinForkCut` AS IT IS. `resolveForkSourceContext`'s copy-all branch
+ * carries the FULL history length and no log window, and the pinning reads a window-less index as a legacy
+ * WINDOW-relative `--at-index`: on a source longer than the ≤200-entry hydrated window the Claude anchor walks
+ * `messages[total-1]` of a 200-entry list and fails (`Cannot copy Claude session at --at-index 495`, Daniel
+ * 2026-12-09), and `absoluteCut` pins `base + full − window + full`, out of range at the wake on every harness.
+ * Test: `test/pod-byway-at-latest.test.ts`.
+ */
+async function atLatestWhenUncut(options: SessionCreateOptions): Promise<SessionCreateOptions> {
+  if (options.forkAtLogIndex !== undefined || options.forkAtMessageIndex !== undefined) {
+    return options;
+  }
+  const full = await readFullSourceHistory(await loadForkSourceRecord(options));
+  return { ...options, forkAtLogIndex: full.baseIndex + full.messages.length };
 }
 
 /**
