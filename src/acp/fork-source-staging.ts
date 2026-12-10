@@ -39,6 +39,17 @@ export type StageLockHandle = {
   tookOverStale: boolean;
 };
 
+/**
+ * ⚠️ COUPLING — a stage lock must sit under the SESSION ROOT's key dir, never anywhere else.
+ * The lock lives beside its staged file, so wherever a caller stages, the lock goes. The agent pods'
+ * idle loop (`workbench-idle` `ag_stage_dirs`, brick e17f0de0 DESIGN.md §3) scans ONLY
+ * `~/.acpx/subscriptions/<each>/projects/<transcriptCwdHash(root)>` and
+ * `$ACPX_PI_BOX_AGENT_DIR/sessions/<jsonlSessionDirectoryName(root)>` for a dead holder's
+ * `.acpx-stage.lock`; a lock staged elsewhere is never seen there, silently. So a new caller of
+ * `withStageLock`, or a staged path keyed by anything but the destination (session-root) cwd, needs
+ * a matching change to that scan FIRST. Pinned by `test/stage-lock-root-key.test.ts` (brick
+ * e96a9fd5): it goes red on a new creator or call site, and on a lock that leaves the root key.
+ */
 export function stageLockPath(stagedPath: string): string {
   return `${stagedPath}.acpx-stage.lock`;
 }
