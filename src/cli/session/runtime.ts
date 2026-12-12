@@ -177,6 +177,7 @@ import {
 import {
   armRecordPersistNotice,
   isRecordPersistError,
+  markRecordPersistAuthority,
 } from "../../session/persistence/persist-health.js";
 import { refreshSeatNameTurnFlag } from "../../session/seat-display-name.js";
 import { withoutSettingsFlags } from "../../session/settings-binding.js";
@@ -2744,6 +2745,8 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
   const record = await measurePerf("session.resolve_prompt_record", async () => {
     return await resolveSessionRecord(options.sessionRecordId);
   });
+  // HoD call B: this turn's record is the one whose successful write clears `persist_failure`.
+  markRecordPersistAuthority(record);
   await applyTestPersistPoison(record);
   // Brick dce67687 D5 b — a record that still carries the `persist_failure` mark (an earlier owner's
   // episode) arms the agent's one-off ⟦RECORD-NOT-SAVED⟧ line. HERE, before this turn's first write

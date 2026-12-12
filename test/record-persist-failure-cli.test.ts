@@ -183,8 +183,9 @@ test("dce67687 H2: after an owner recycle, atrium's CLI delivery keeps the mark 
     assert.equal(done.phase, "done", JSON.stringify(done));
     // On 617be1d the CLI's pre-submit write dropped the mark first, so this line was never armed.
     assert.match(lastTurnContext(rig), /⟦RECORD-NOT-SAVED⟧ Between 2026-12-12T10:00:00\.000Z/);
-    assert.equal(raw(rig, id).persist_failure, undefined, "the owner's write cleared it");
-    assert.equal(indexMark(rig, id), undefined);
+    assert.equal(raw(rig, id).persist_failure, undefined, "the turn's write cleared it");
+    // The index entry follows within the coalesced flush interval (a turn's writes are not immediate).
+    await until("the index entry clears", () => indexMark(rig, id) === undefined, 15_000);
 
     await deliver(rig, id, "dce67687-0000-4000-8000-0000000000b2", "echo two");
     assert.doesNotMatch(lastTurnContext(rig), /RECORD-NOT-SAVED/, "delivered once");
@@ -198,28 +199,28 @@ test("dce67687 H3: while the owner keeps failing, atrium's CLI delivery does NOT
 
     const first = await deliver(rig, id, "dce67687-0000-4000-8000-0000000000c1", "echo one");
     assert.equal(first.error?.detailCode, "QUEUE_TURN_START_FAILED", JSON.stringify(first));
-    const mark = await until(
-      "the mark",
-      () => raw(rig, id).persist_failure as { failures?: number },
-    );
+    type Mark = { since?: string; failures?: number };
+    const mark = await until("the mark", () => raw(rig, id).persist_failure as Mark | undefined);
     assert.equal(mark.failures, 1);
 
-    // Same 5-s window: the owner schedules no new mark write, so only a carry keeps it on disk.
+    // Between the two failing turns run the CLI's healthy pre-submit write and the owner's idle-drain
+    // write-back. Before call B either one dropped the mark and closed the episode, so the row read healthy
+    // and the next failure opened a NEW episode (measured on 61f5aa35: `since` moved 38.210 -> 41.078).
     const second = await deliver(rig, id, "dce67687-0000-4000-8000-0000000000c2", "echo two");
     assert.equal(second.error?.detailCode, "QUEUE_TURN_START_FAILED");
-    // On 617be1d the CLI's healthy pre-submit write dropped it here: the row read healthy.
-    assert.deepEqual(raw(rig, id).persist_failure, mark, "the CLI write carried the mark");
-    assert.deepEqual(indexMark(rig, id), mark, "and so does the index entry");
+    const after = raw(rig, id).persist_failure as Mark | undefined;
+    assert.equal(after?.since, mark.since, "the mark was carried: same episode, never cleared");
+    await until(
+      "the index entry shows the same episode",
+      () => ((indexMark(rig, id) as Mark | undefined)?.since === mark.since ? true : undefined),
+      15_000,
+    );
 
     fs.writeFileSync(rig.poison, ""); // disarm: the next turn loads clean
     const healed = await deliver(rig, id, "dce67687-0000-4000-8000-0000000000c3", "echo three");
     assert.equal(healed.phase, "done");
-    assert.equal(
-      raw(rig, id).persist_failure,
-      undefined,
-      "the owner's first good write cleared it",
-    );
-    assert.equal(indexMark(rig, id), undefined);
+    assert.equal(raw(rig, id).persist_failure, undefined, "the turn's first good write cleared it");
+    await until("the index entry clears", () => indexMark(rig, id) === undefined, 15_000);
     assert.match(lastTurnContext(rig), /⟦RECORD-NOT-SAVED⟧/, "the agent is told once");
   });
 });

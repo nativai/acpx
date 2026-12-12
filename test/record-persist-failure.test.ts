@@ -33,7 +33,7 @@ import { parseSessionRecord } from "../src/session/persistence/parse.js";
 import {
   awaitPersistFailureMarkersForTesting,
   isRecordPersistError,
-  markRecordPersistOwnerProcess,
+  markRecordPersistAuthority,
   recordPersistEpisodeForTesting,
   RECORD_PERSIST_FAILURE_WINDOW_MS,
   setRecordPersistClockForTesting,
@@ -45,14 +45,10 @@ import { makeSessionRecord, sessionFilePath, withTempHome } from "./runtime-test
 
 const KEY_PATH = /acpx\.cost_units\S*cacheRead/;
 
-/** HoD call B: only the session's QUEUE OWNER clears the mark. Rows that model the owner's writes run as one. */
-async function asOwner<T>(run: () => Promise<T>): Promise<T> {
-  markRecordPersistOwnerProcess(true);
-  try {
-    return await run();
-  } finally {
-    markRecordPersistOwnerProcess(false);
-  }
+/** HoD call B: only a TURN's record clears the mark (`runSessionPrompt` marks it); rows that model one mark theirs. */
+function asTurn(record: SessionRecord): SessionRecord {
+  markRecordPersistAuthority(record);
+  return record;
 }
 
 function sessionsDir(home: string): string {
@@ -218,55 +214,47 @@ test("G1 spawn-owned: the mark reaches a ledger-owned record too (written throug
 });
 
 test("G2: the first successful write clears the mark from the record and the index", async () => {
-  await asOwner(async () => {
-    await withTempHome("acpx-dce67687-g2-", async (home) => {
-      const id = "dce67687-g2";
-      await writeSessionRecord(cleanRecord(home, id));
-      const record = plant(parseSessionRecord(readDisk(home, id))!);
-      await failedWrite(record);
-      await awaitPersistFailureMarkersForTesting();
-      assert.ok(readDisk(home, id).persist_failure, "precondition: the mark is on disk");
-      assert.ok((await indexEntry(home, id))?.persistFailure, "precondition: and on the entry");
+  await withTempHome("acpx-dce67687-g2-", async (home) => {
+    const id = "dce67687-g2";
+    await writeSessionRecord(cleanRecord(home, id));
+    const record = asTurn(plant(parseSessionRecord(readDisk(home, id))!));
+    await failedWrite(record);
+    await awaitPersistFailureMarkersForTesting();
+    assert.ok(readDisk(home, id).persist_failure, "precondition: the mark is on disk");
+    assert.ok((await indexEntry(home, id))?.persistFailure, "precondition: and on the entry");
 
-      await writeSessionRecord(unplant(record));
-      await awaitPersistFailureMarkersForTesting();
-      assert.equal(readDisk(home, id).persist_failure, undefined, "the write dropped it");
-      assert.equal((await indexEntry(home, id))?.persistFailure, undefined);
-    });
+    await writeSessionRecord(unplant(record));
+    await awaitPersistFailureMarkersForTesting();
+    assert.equal(readDisk(home, id).persist_failure, undefined, "the write dropped it");
+    assert.equal((await indexEntry(home, id))?.persistFailure, undefined);
   });
 });
 
 test("G2 loaded: a record LOADED with the mark writes it away from the record AND from the index entry", async () => {
-  await asOwner(async () => {
-    await withTempHome("acpx-dce67687-g2l-", async (home) => {
-      const id = "dce67687-g2l";
-      await writeSessionRecord(cleanRecord(home, id));
-      const mark: RecordPersistFailure = {
-        since: "2026-12-12T10:00:00.000Z",
-        last_failure_at: "2026-12-12T10:00:06.000Z",
-        failures: 2,
-        cause: "key_policy",
-        detail: "acpx.cost_units.0.cacheRead",
-      };
-      // An earlier owner's episode: the mark on disk and on the entry, written by the real marker writer.
-      await writePersistFailureOnFreshRecord(id, mark, () => false);
-      assert.deepEqual(readDisk(home, id).persist_failure, mark);
-      assert.deepEqual((await indexEntry(home, id))?.persistFailure, mark);
+  await withTempHome("acpx-dce67687-g2l-", async (home) => {
+    const id = "dce67687-g2l";
+    await writeSessionRecord(cleanRecord(home, id));
+    const mark: RecordPersistFailure = {
+      since: "2026-12-12T10:00:00.000Z",
+      last_failure_at: "2026-12-12T10:00:06.000Z",
+      failures: 2,
+      cause: "key_policy",
+      detail: "acpx.cost_units.0.cacheRead",
+    };
+    // An earlier owner's episode: the mark on disk and on the entry, written by the real marker writer.
+    await writePersistFailureOnFreshRecord(id, mark, () => false);
+    assert.deepEqual(readDisk(home, id).persist_failure, mark);
+    assert.deepEqual((await indexEntry(home, id))?.persistFailure, mark);
 
-      const loaded = parseSessionRecord(readDisk(home, id))!;
-      assert.deepEqual(loaded.persistFailure, mark, "the parse leg carries it into memory");
-      await writeSessionRecord(loaded);
-      assert.equal(
-        readDisk(home, id).persist_failure,
-        undefined,
-        "record half: not carried (KNOWN)",
-      );
-      assert.equal(
-        (await indexEntry(home, id))?.persistFailure,
-        undefined,
-        "index half: needs the in-memory clear before the projection",
-      );
-    });
+    const loaded = asTurn(parseSessionRecord(readDisk(home, id))!);
+    assert.deepEqual(loaded.persistFailure, mark, "the parse leg carries it into memory");
+    await writeSessionRecord(loaded);
+    assert.equal(readDisk(home, id).persist_failure, undefined, "record half: not carried (KNOWN)");
+    assert.equal(
+      (await indexEntry(home, id))?.persistFailure,
+      undefined,
+      "index half: needs the in-memory clear before the projection",
+    );
   });
 });
 
@@ -282,7 +270,7 @@ test("call B: a NON-owner write carries the mark over from disk, in the record a
       detail: "acpx.cost_units.0.cacheRead",
     };
     await writePersistFailureOnFreshRecord(id, mark, () => false);
-    // A CLI verb's healthy write (atrium's pre-submit write is one): the owner is still failing.
+    // A non-turn write (atrium's CLI pre-submit write, the owner's idle drain): the turn is still failing.
     const record = parseSessionRecord(readDisk(home, id))!;
     record.title = "a CLI write";
     await writeSessionRecord(record);
@@ -411,7 +399,7 @@ test("G5 a: failure then success in-process ⇒ the provider resolves ⟦RECORD-
     const id = "dce67687-g5a";
     const resolve = recordPersistProvider();
     await writeSessionRecord(cleanRecord(home, id));
-    const record = plant(parseSessionRecord(readDisk(home, id))!);
+    const record = asTurn(plant(parseSessionRecord(readDisk(home, id))!));
     await failedWrite(record);
     await awaitPersistFailureMarkersForTesting();
     assert.equal(resolve(id), undefined, "nothing while the failure lasts");

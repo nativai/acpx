@@ -69,18 +69,19 @@ const pendingNotices = new Map<string, RecordPersistFailure>();
 const escapedErrors = new WeakSet<object>();
 let sequence = 0;
 let now: () => number = () => Date.now();
-let ownerProcess = false;
-
 /**
- * HoD call B — this process is a session's QUEUE OWNER, the one writer whose successful write clears the
- * `persist_failure` mark. Set once by `runSessionQueueOwner`; every other process carries the mark.
+ * HoD call B — the record objects whose successful write CLEARS `persist_failure` and closes the episode: the
+ * one a turn loaded (`runSessionPrompt`). Everything else (another process, the owner's idle drain) carries
+ * the mark. A WeakSet, so a record object is the authority and nothing outlives it.
  */
-export function markRecordPersistOwnerProcess(isOwner = true): void {
-  ownerProcess = isOwner;
+const authoritativeRecords = new WeakSet<object>();
+
+export function markRecordPersistAuthority(record: object): void {
+  authoritativeRecords.add(record);
 }
 
-export function isRecordPersistOwnerProcess(): boolean {
-  return ownerProcess;
+export function hasRecordPersistAuthority(record: object): boolean {
+  return authoritativeRecords.has(record);
 }
 
 function errorMessageOf(error: unknown): string {
