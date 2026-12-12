@@ -152,6 +152,14 @@ function fullRecordSentinel(): SessionRecord {
     holderOrdinal: 1,
     holderActive: true,
     parentSeatId: "sentinel-parent-seat-id",
+    // persisted: false (brick dce67687) — set here so guard 3 proves the serializer still DROPS it.
+    persistFailure: {
+      since: "2026-01-01T00:00:13.000Z",
+      last_failure_at: "2026-01-01T00:00:14.000Z",
+      failures: 2,
+      cause: "key_policy",
+      detail: "acpx.cost_units.cacheRead",
+    },
     // messagesLog deliberately absent — persisted: false, see full-record-contract.ts.
   };
 }
@@ -237,14 +245,14 @@ test("full-record guard 4 · the plan is non-trivial and covers every SessionRec
   const total = PERSISTED_TRUE_KEYS.length + PERSISTED_FALSE_KEYS.length;
   assert.equal(
     total,
-    51,
-    `RECORD_FIELD_PLAN has ${total} classified keys, this test expected 51. If you added a field ` +
+    52,
+    `RECORD_FIELD_PLAN has ${total} classified keys, this test expected 52. If you added a field ` +
       `to SessionRecord: classify it in full-record-contract.ts, then run guards 1-3 above. If you ` +
       `removed one: update this count deliberately.`,
   );
   assert.equal(
     PERSISTED_FALSE_KEYS.length,
-    1,
-    `expected exactly 1 exempt field (messagesLog), found ${PERSISTED_FALSE_KEYS.length}: ${PERSISTED_FALSE_KEYS.join(", ")}`,
+    2,
+    `expected exactly 2 exempt fields (messagesLog, persistFailure), found ${PERSISTED_FALSE_KEYS.length}: ${PERSISTED_FALSE_KEYS.join(", ")}`,
   );
 });

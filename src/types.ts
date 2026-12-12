@@ -1307,6 +1307,29 @@ export type SessionTemplateState = {
 /** An actor-contract object (brick 47e89f5c §2.2) as stored: snake_case keys, at most 4,096 bytes of JSON. */
 export type PersistedActor = Record<string, unknown>;
 
+/** What failed when a session record could not be written (brick dce67687 D2). */
+export type RecordPersistFailureCause = "key_policy" | "spawn_ledger" | "record_lock" | "other";
+
+/**
+ * Brick dce67687 D2 — THE MARK A SESSION RECORD CARRIES WHILE IT CANNOT BE WRITTEN (`persist_failure` on
+ * disk, the same snake_case object in memory and on the index entry). Written by a raw patch of the disk
+ * record (`writePersistFailureOnFreshRecord`), never by `serializeSessionRecordForDisk`, which does not
+ * emit it — so the next successful ordinary write drops it by construction.
+ *
+ * - `since` / `last_failure_at`: ISO timestamps of the episode's first and latest failed write.
+ * - `failures`: how many distinct 5-second WINDOWS saw a failed write — not a raw count: one failed
+ *   turn attempt fails three or more writes within milliseconds, so `failures >= 2` means the record
+ *   still could not be written seconds later.
+ * - `detail`: the error's first line (≤ 500 chars); for `key_policy`, the violating key paths.
+ */
+export type RecordPersistFailure = {
+  since: string;
+  last_failure_at: string;
+  failures: number;
+  cause: RecordPersistFailureCause;
+  detail: string;
+};
+
 export type SessionRecord = {
   schema: typeof SESSION_RECORD_SCHEMA;
   acpxRecordId: string;
@@ -1540,6 +1563,13 @@ export type SessionRecord = {
    * rather than in the holder half whose writer is the activation flip.
    */
   parentSeatId?: string;
+  /**
+   * Brick dce67687 D2 — present while the record on disk carries `persist_failure` (see
+   * {@link RecordPersistFailure}). Read from disk only; `writeSessionRecordInternal` clears it on the
+   * in-memory record before every write, so a written record — and the index entry projected from it —
+   * never carries a stale one.
+   */
+  persistFailure?: RecordPersistFailure;
   /**
    * A-65 / C3.5 (iv): THE TOP-LEVEL KEYS OF THE RECORD ON DISK THAT THIS RELEASE DOES NOT KNOW, as
    * `parseSessionRecord` read them, so a writer through `serializeSessionRecordForDisk` puts them back

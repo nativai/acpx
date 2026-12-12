@@ -25,6 +25,7 @@ import {
 } from "../../spawn-ledger.js";
 import type {
   PersistedActor,
+  RecordPersistFailure,
   SessionAcpxState,
   SessionListing,
   SessionMessage,
@@ -81,6 +82,8 @@ import {
 } from "./metadata-merge.js";
 import { mergeRecordPinnedModelForPersist, rememberSessionModelBaseline } from "./model-merge.js";
 import { parseSessionRecord } from "./parse.js";
+import { mergeRecordPersistFailure, parseRecordPersistFailure } from "./persist-failure.js";
+import { noteRecordPersistFailure, noteRecordPersistSuccess } from "./persist-health.js";
 import {
   RECORD_LOCK_LOST_ATTEMPTS,
   RecordLockLostError,
@@ -1310,7 +1313,11 @@ async function writeSessionRecordInternal(
       logThrough: options.logThrough,
       mode: options.messageWrite ?? "own",
     };
-    await retryOnLostRecordLock(file, () =>
+    // 🛑 BRICK dce67687 D1 — this write's outcome is NOTED by `noteLockedWriteOutcome` below, the one
+    // place every record write passes: a throw from this locked region schedules the session's
+    // `persist_failure` mark (D2) and marks the error for the delivery mapper (D4), then the SAME error
+    // object is rethrown. Do not wrap it, and do not move the noting into a caller.
+    const lockedWrite = retryOnLostRecordLock(file, () =>
       withRecordFileLock(file, async (lock) => {
         // 🛑 THE DISK READ THAT EVERY MERGE BELOW USES IS TAKEN HERE — AFTER THE MESSAGES-LOG FLUSH,
         // IMMEDIATELY BEFORE THE TEMP-WRITE + RENAME — AND THAT PLACEMENT IS THE FIX (brick eb4c8d06).
@@ -1413,6 +1420,11 @@ async function writeSessionRecordInternal(
         // Only a spawn-owned record (metadata.spawn_key) opens the spawn ledger; every other
         // record write stays off SQLite entirely.
         const ledger = openSpawnLedgerForRecord(record.metadata, sessionDir);
+        // Brick dce67687 D2 ⚠️ — the index entry below is projected from THIS in-memory record, not from
+        // disk: a record LOADED with a `persist_failure` mark would write itself clean and still re-project
+        // the stale mark into the index, so the chip would never clear. Harmless when this write fails: the
+        // mark's writer reads the disk, never this object.
+        record.persistFailure = undefined;
         try {
           // The snake_case key policy is asserted INSIDE serializeSessionRecordForDisk
           // (brick://48aca560) so test fixtures cannot bypass it; do not re-walk here.
@@ -1441,6 +1453,8 @@ async function writeSessionRecordInternal(
         }
       }),
     );
+    // Before the index half: an index failure is not a record failure.
+    await noteLockedWriteOutcome(record.acpxRecordId, lockedWrite);
 
     await updateIndexForWrittenRecord(sessionDir, record, path.basename(file), options);
     rememberSessionMetadataBaseline(record);
@@ -1527,6 +1541,85 @@ export async function writeCloseScalarsOnFreshRecord(
     preserveLifecycle: false,
   });
   return hydrated;
+}
+
+/**
+ * Brick dce67687 D1 — THE ONE PLACE A RECORD WRITE'S OUTCOME IS NOTED (`writeSessionRecordInternal`'s locked
+ * region, which every exported write entry point funnels through). A throw schedules the `persist_failure`
+ * mark and marks the error for the delivery mapper, then rethrows the SAME object — `instanceof
+ * SpawnLedgerError`, `code` and message checks downstream keep matching; a success closes any open episode.
+ * Every silent miss so far was a call site that forgot to report (`live-checkpoint.ts`): none is asked to.
+ */
+async function noteLockedWriteOutcome(recordId: string, lockedWrite: Promise<void>): Promise<void> {
+  try {
+    await lockedWrite;
+  } catch (error) {
+    noteRecordPersistFailure(recordId, error, writePersistFailureOnFreshRecord);
+    throw error;
+  }
+  noteRecordPersistSuccess(recordId);
+}
+
+/**
+ * Brick dce67687 D2 — PUT THE `persist_failure` MARK ON THE RECORD AS IT STANDS ON DISK, by a raw patch:
+ * read the raw JSON under the record's lock, set (merge) the one key, write it back. Every other field
+ * goes back exactly as it is on disk — the last good state.
+ *
+ * ⚠️ NEVER ROUTE THIS THROUGH `serializeSessionRecordForDisk` / `writeSessionRecordInternal`. Re-serializing
+ * the in-memory record is precisely what is failing (a key-policy poison throws there every time); the raw
+ * patch skips the policy walk, and the ledger does not re-check it, so the mark lands for that class.
+ *
+ * Skips, and writes nothing, when: this process recorded a successful write after the failure the mark
+ * was scheduled for (`isSuperseded`, asked under the lock — a slow mark must not land on a healthy
+ * record); there is no hot record file (archived or deleted — never re-create one); or the file is not a
+ * record acpx parses. Called fire-and-forget by `persist-health.ts`, at most one in flight per session.
+ */
+export async function writePersistFailureOnFreshRecord(
+  acpxRecordId: string,
+  failure: RecordPersistFailure,
+  isSuperseded: () => boolean,
+): Promise<void> {
+  const sessionDir = sessionBaseDir();
+  const file = sessionFilePath(acpxRecordId);
+  let written: SessionRecord | undefined;
+  await retryOnLostRecordLock(file, () =>
+    withRecordFileLock(file, async (lock) => {
+      written = undefined;
+      if (isSuperseded()) {
+        return;
+      }
+      let text: string;
+      try {
+        text = await fs.readFile(file, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          return;
+        }
+        throw error;
+      }
+      const raw = JSON.parse(text) as DiskRecord & { persist_failure?: unknown };
+      raw.persist_failure = mergeRecordPersistFailure(
+        parseRecordPersistFailure(raw.persist_failure),
+        failure,
+      );
+      const parsed = parseSessionRecord(raw);
+      if (!parsed) {
+        return;
+      }
+      const ledger = openSpawnLedgerForRecord(parsed.metadata, sessionDir);
+      try {
+        await persistRecordFile(file, raw, ledger, lock);
+      } finally {
+        ledger?.close();
+      }
+      written = parsed;
+    }),
+  );
+  if (written !== undefined) {
+    await updateIndexForWrittenRecord(sessionDir, written, path.basename(file), {
+      preserveLifecycle: false,
+    });
+  }
 }
 
 async function persistRecordFile(

@@ -129,10 +129,37 @@ test("every top-level key the serializer emits is in KNOWN_TOP_LEVEL_KEYS, and n
     "an emitted key is unlisted",
   );
   assert.deepEqual(
-    [...KNOWN_TOP_LEVEL_KEYS].filter((key) => !emitted.has(key)),
+    [...KNOWN_TOP_LEVEL_KEYS].filter(
+      (key) => !emitted.has(key) && !DROPPED_ON_WRITE_BY_DESIGN.has(key),
+    ),
     [],
     "a listed key the serializer never writes is dropped on a rewrite",
   );
+});
+
+// Brick dce67687 D2 — the ONE listed key a rewrite is MEANT to drop: the `persist_failure` mark is written
+// only by the raw-patch marker writer, and the next successful ordinary write clearing it is the design.
+// Listed (so A-65 never carries it back) and never emitted, by construction. A name added here says
+// "this key is erased by every write" — never add one to quiet the row above.
+const DROPPED_ON_WRITE_BY_DESIGN: ReadonlySet<string> = new Set(["persist_failure"]);
+
+test("dce67687: persist_failure is listed AND never emitted, even by a record that carries it", () => {
+  const record = newRecord("/tmp", "dropped-by-design");
+  record.persistFailure = {
+    since: "2026-01-01T00:00:00.000Z",
+    last_failure_at: "2026-01-01T00:00:06.000Z",
+    failures: 2,
+    cause: "key_policy",
+    detail: "acpx.cost_units.0.cacheRead",
+  };
+  record[UNKNOWN_TOP_LEVEL_FIELDS] = { persist_failure: { stale: true } };
+  for (const key of DROPPED_ON_WRITE_BY_DESIGN) {
+    assert.ok(KNOWN_TOP_LEVEL_KEYS.has(key), `${key} is listed, so it is never carried`);
+    assert.ok(
+      !Object.hasOwn(serializeSessionRecordForDisk(record), key),
+      `${key} is never written by the serializer`,
+    );
+  }
 });
 
 test("every top-level key parseSessionRecord READS is in KNOWN_TOP_LEVEL_KEYS, and every listed key is read", () => {

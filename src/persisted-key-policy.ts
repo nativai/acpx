@@ -139,6 +139,9 @@ export function findPersistedKeyPolicyViolations(value: unknown): string[] {
   return violations;
 }
 
+/** How a key-policy refusal's message starts — the classifiers of a failed record write key on it. */
+export const PERSISTED_KEY_POLICY_VIOLATION_PREFIX = "Persisted key policy violation";
+
 export function assertPersistedKeyPolicy(value: unknown): void {
   const violations = findPersistedKeyPolicyViolations(value);
   if (violations.length === 0) {
@@ -146,7 +149,7 @@ export function assertPersistedKeyPolicy(value: unknown): void {
   }
 
   throw new Error(
-    `Persisted key policy violation (expected snake_case keys): ${violations.join(", ")}`,
+    `${PERSISTED_KEY_POLICY_VIOLATION_PREFIX} (expected snake_case keys): ${violations.join(", ")}`,
   );
 }
 
