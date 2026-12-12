@@ -9,9 +9,7 @@ import fs from "node:fs";
  * `/workspace/.runtime` fallback (brick 6d9f1a55): that tree is agent-creatable,
  * so a planted `info.json` there could feed a reader forged shas.
  */
-export const BOX_RUNTIME_INFO_PATHS = [
-  "/data/runtime/info.json",
-] as const;
+export const BOX_RUNTIME_INFO_PATHS = ["/data/runtime/info.json"] as const;
 
 /**
  * The first candidate that exists; the newest location when none does (off-box, or
