@@ -58,6 +58,7 @@ import { listSessionEvents } from "../src/session/events.js";
 import { writeSessionRecord } from "../src/session/persistence.js";
 import {
   awaitPersistFailureMarkersForTesting,
+  markRecordPersistOwnerProcess,
   takeRecordPersistNotice,
 } from "../src/session/persistence/persist-health.js";
 import { connectSocket, nextJsonLine } from "./queue-test-helpers.js";
@@ -538,13 +539,19 @@ test("dce67687 G5 b: a turn on a record LOADED with persist_failure clears the m
     assert.equal(takeRecordPersistNotice(sessionId), undefined, "nothing armed before the turn");
 
     const mock = makeMockClient(async () => ({ stopReason: "end_turn" }));
-    await captureStderr(
-      async () =>
-        await runQueuedTask(sessionId, [task], {
-          sharedClient: mock.client,
-          suppressSdkConsoleErrors: true,
-        }),
-    );
+    // This process plays the session's queue owner — the one writer that clears the mark (HoD call B).
+    markRecordPersistOwnerProcess(true);
+    try {
+      await captureStderr(
+        async () =>
+          await runQueuedTask(sessionId, [task], {
+            sharedClient: mock.client,
+            suppressSdkConsoleErrors: true,
+          }),
+      );
+    } finally {
+      markRecordPersistOwnerProcess(false);
+    }
     assert.deepEqual(
       (await deliveryEvents(sessionId)).map((event) => event.phase),
       ["accepted", "done"],

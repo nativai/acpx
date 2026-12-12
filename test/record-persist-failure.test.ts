@@ -22,7 +22,7 @@ import path from "node:path";
 import test from "node:test";
 import { turnContextProviders, type TurnContextRequest } from "../src/acp/turn-context.js";
 import { QUEUE_TURN_START_FAILED_DETAIL_CODE } from "../src/cli/queue/delivery-terminals.js";
-import { deliveryErrorFrom } from "../src/cli/session/runtime.js";
+import { applyTestPersistPoison, deliveryErrorFrom } from "../src/cli/session/runtime.js";
 import { SessionMaterialisationError } from "../src/errors.js";
 import { projectRecordText } from "../src/index-projection.js";
 import { assertPersistedKeyPolicy } from "../src/persisted-key-policy.js";
@@ -33,6 +33,7 @@ import { parseSessionRecord } from "../src/session/persistence/parse.js";
 import {
   awaitPersistFailureMarkersForTesting,
   isRecordPersistError,
+  markRecordPersistOwnerProcess,
   recordPersistEpisodeForTesting,
   RECORD_PERSIST_FAILURE_WINDOW_MS,
   setRecordPersistClockForTesting,
@@ -43,6 +44,16 @@ import type { RecordPersistFailure, SessionAcpxState, SessionRecord } from "../s
 import { makeSessionRecord, sessionFilePath, withTempHome } from "./runtime-test-helpers.js";
 
 const KEY_PATH = /acpx\.cost_units\S*cacheRead/;
+
+/** HoD call B: only the session's QUEUE OWNER clears the mark. Rows that model the owner's writes run as one. */
+async function asOwner<T>(run: () => Promise<T>): Promise<T> {
+  markRecordPersistOwnerProcess(true);
+  try {
+    return await run();
+  } finally {
+    markRecordPersistOwnerProcess(false);
+  }
+}
 
 function sessionsDir(home: string): string {
   return path.join(home, ".acpx", "sessions");
@@ -207,25 +218,61 @@ test("G1 spawn-owned: the mark reaches a ledger-owned record too (written throug
 });
 
 test("G2: the first successful write clears the mark from the record and the index", async () => {
-  await withTempHome("acpx-dce67687-g2-", async (home) => {
-    const id = "dce67687-g2";
-    await writeSessionRecord(cleanRecord(home, id));
-    const record = plant(parseSessionRecord(readDisk(home, id))!);
-    await failedWrite(record);
-    await awaitPersistFailureMarkersForTesting();
-    assert.ok(readDisk(home, id).persist_failure, "precondition: the mark is on disk");
-    assert.ok((await indexEntry(home, id))?.persistFailure, "precondition: and on the entry");
+  await asOwner(async () => {
+    await withTempHome("acpx-dce67687-g2-", async (home) => {
+      const id = "dce67687-g2";
+      await writeSessionRecord(cleanRecord(home, id));
+      const record = plant(parseSessionRecord(readDisk(home, id))!);
+      await failedWrite(record);
+      await awaitPersistFailureMarkersForTesting();
+      assert.ok(readDisk(home, id).persist_failure, "precondition: the mark is on disk");
+      assert.ok((await indexEntry(home, id))?.persistFailure, "precondition: and on the entry");
 
-    await writeSessionRecord(unplant(record));
-    await awaitPersistFailureMarkersForTesting();
-    assert.equal(readDisk(home, id).persist_failure, undefined, "the write dropped it");
-    assert.equal((await indexEntry(home, id))?.persistFailure, undefined);
+      await writeSessionRecord(unplant(record));
+      await awaitPersistFailureMarkersForTesting();
+      assert.equal(readDisk(home, id).persist_failure, undefined, "the write dropped it");
+      assert.equal((await indexEntry(home, id))?.persistFailure, undefined);
+    });
   });
 });
 
 test("G2 loaded: a record LOADED with the mark writes it away from the record AND from the index entry", async () => {
-  await withTempHome("acpx-dce67687-g2l-", async (home) => {
-    const id = "dce67687-g2l";
+  await asOwner(async () => {
+    await withTempHome("acpx-dce67687-g2l-", async (home) => {
+      const id = "dce67687-g2l";
+      await writeSessionRecord(cleanRecord(home, id));
+      const mark: RecordPersistFailure = {
+        since: "2026-12-12T10:00:00.000Z",
+        last_failure_at: "2026-12-12T10:00:06.000Z",
+        failures: 2,
+        cause: "key_policy",
+        detail: "acpx.cost_units.0.cacheRead",
+      };
+      // An earlier owner's episode: the mark on disk and on the entry, written by the real marker writer.
+      await writePersistFailureOnFreshRecord(id, mark, () => false);
+      assert.deepEqual(readDisk(home, id).persist_failure, mark);
+      assert.deepEqual((await indexEntry(home, id))?.persistFailure, mark);
+
+      const loaded = parseSessionRecord(readDisk(home, id))!;
+      assert.deepEqual(loaded.persistFailure, mark, "the parse leg carries it into memory");
+      await writeSessionRecord(loaded);
+      assert.equal(
+        readDisk(home, id).persist_failure,
+        undefined,
+        "record half: not carried (KNOWN)",
+      );
+      assert.equal(
+        (await indexEntry(home, id))?.persistFailure,
+        undefined,
+        "index half: needs the in-memory clear before the projection",
+      );
+    });
+  });
+});
+
+test("call B: a NON-owner write carries the mark over from disk, in the record and the index", async () => {
+  await withTempHome("acpx-dce67687-carry-", async (home) => {
+    const id = "dce67687-carry";
     await writeSessionRecord(cleanRecord(home, id));
     const mark: RecordPersistFailure = {
       since: "2026-12-12T10:00:00.000Z",
@@ -234,20 +281,14 @@ test("G2 loaded: a record LOADED with the mark writes it away from the record AN
       cause: "key_policy",
       detail: "acpx.cost_units.0.cacheRead",
     };
-    // An earlier owner's episode: the mark on disk and on the entry, written by the real marker writer.
     await writePersistFailureOnFreshRecord(id, mark, () => false);
-    assert.deepEqual(readDisk(home, id).persist_failure, mark);
+    // A CLI verb's healthy write (atrium's pre-submit write is one): the owner is still failing.
+    const record = parseSessionRecord(readDisk(home, id))!;
+    record.title = "a CLI write";
+    await writeSessionRecord(record);
+    assert.equal(readDisk(home, id).title, "a CLI write", "the write landed");
+    assert.deepEqual(readDisk(home, id).persist_failure, mark, "the mark is carried, not cleared");
     assert.deepEqual((await indexEntry(home, id))?.persistFailure, mark);
-
-    const loaded = parseSessionRecord(readDisk(home, id))!;
-    assert.deepEqual(loaded.persistFailure, mark, "the parse leg carries it into memory");
-    await writeSessionRecord(loaded);
-    assert.equal(readDisk(home, id).persist_failure, undefined, "record half: not carried (KNOWN)");
-    assert.equal(
-      (await indexEntry(home, id))?.persistFailure,
-      undefined,
-      "index half: needs the in-memory clear before the projection",
-    );
   });
 });
 
@@ -431,5 +472,36 @@ test("G6 (acpx registry): three failed writes within 50 ms are ONE window; a fai
       restore();
       await awaitPersistFailureMarkersForTesting();
     }
+  });
+});
+
+test("call A lever: unset, unreadable, or naming another id ⇒ the loaded record is untouched; naming it ⇒ the key IN MEMORY", async () => {
+  await withTempHome("acpx-dce67687-lever-", async (home) => {
+    const id = "dce67687-lever";
+    const list = path.join(home, "poison.txt");
+    const record = () => cleanRecord(home, id);
+    for (const env of [
+      {},
+      { ACPX_TEST_PERSIST_POISON_FILE: "" },
+      { ACPX_TEST_PERSIST_POISON_FILE: path.join(home, "missing.txt") },
+    ]) {
+      const loaded = record();
+      await applyTestPersistPoison(loaded, env);
+      assert.deepEqual(loaded, record(), `no poison with ${JSON.stringify(env)}`);
+    }
+    fs.writeFileSync(list, "dce67687-other\nnot-this-one\n");
+    const other = record();
+    await applyTestPersistPoison(other, { ACPX_TEST_PERSIST_POISON_FILE: list });
+    assert.deepEqual(other, record(), "another id listed ⇒ no poison");
+
+    fs.writeFileSync(list, `dce67687-other\n${id}\n`);
+    const poisoned = record();
+    await applyTestPersistPoison(poisoned, { ACPX_TEST_PERSIST_POISON_FILE: list });
+    assert.deepEqual(poisoned.acpx?.cost_units, [{ cacheRead: 1 }]);
+    assert.equal(
+      await failedWrite(poisoned).then((e) => (e as Error).message),
+      policyErrorMessage(),
+    );
+    await awaitPersistFailureMarkersForTesting();
   });
 });

@@ -70,6 +70,7 @@ import {
   unregisterAbsorbedDeliveries,
 } from "./absorbed-delivery-registry.js";
 export { InterruptedError, TimeoutError } from "../../async-control.js";
+import { readFile } from "node:fs/promises";
 import { isFableModel } from "../../config/subscription-usage.js";
 import { formatPerfMetric, measurePerf, startPerfTimer } from "../../perf-metrics.js";
 import { refuseFlowDirectSendOutsideItsPod } from "../../pod/direct-send-guard.js";
@@ -196,6 +197,7 @@ import {
   type PermissionPolicy,
   type PromptInput,
   type RunPromptResult,
+  type SessionAcpxState,
   SessionRecord,
   type SessionNotification,
   SessionSendResult,
@@ -700,6 +702,33 @@ export function deliveryErrorFrom(error: unknown): DeliveryEventError {
       ? { effectiveAccount: normalized.effectiveAccount.effectiveAccount }
       : {}),
   };
+}
+
+/**
+ * Brick dce67687 (HoD call A) — THE END-TO-END LEVER, TEST-ONLY: `ACPX_TEST_PERSIST_POISON_FILE` names a file of
+ * record ids (whitespace-separated), re-read at EVERY turn load. A listed session's record is loaded with the
+ * 2026-09-08 camelCase key IN MEMORY — the only form the real failure takes (the serializer can never write it to
+ * disk), so every write of that turn throws. Unset, unreadable, or not listing this id: a no-op. Delist ⇒ the next
+ * turn loads clean and heals. Never set it on a box. Rows: `test/record-persist-failure-cli.test.ts`.
+ */
+export async function applyTestPersistPoison(
+  record: SessionRecord,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  const file = env.ACPX_TEST_PERSIST_POISON_FILE;
+  if (!file) {
+    return;
+  }
+  const ids = await readFile(file, "utf8").then(
+    (text) => text.split(/\s+/),
+    (): string[] => [],
+  );
+  if (ids.includes(record.acpxRecordId)) {
+    const poison = { cacheRead: 1 } as unknown as NonNullable<
+      SessionAcpxState["cost_units"]
+    >[number];
+    record.acpx = { ...record.acpx, cost_units: [...(record.acpx?.cost_units ?? []), poison] };
+  }
 }
 
 /**
@@ -2715,6 +2744,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
   const record = await measurePerf("session.resolve_prompt_record", async () => {
     return await resolveSessionRecord(options.sessionRecordId);
   });
+  await applyTestPersistPoison(record);
   // Brick dce67687 D5 b — a record that still carries the `persist_failure` mark (an earlier owner's
   // episode) arms the agent's one-off ⟦RECORD-NOT-SAVED⟧ line. HERE, before this turn's first write
   // clears the mark; if the writes still fail, no prompt goes out and the line waits for the one that does.

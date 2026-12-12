@@ -69,6 +69,19 @@ const pendingNotices = new Map<string, RecordPersistFailure>();
 const escapedErrors = new WeakSet<object>();
 let sequence = 0;
 let now: () => number = () => Date.now();
+let ownerProcess = false;
+
+/**
+ * HoD call B — this process is a session's QUEUE OWNER, the one writer whose successful write clears the
+ * `persist_failure` mark. Set once by `runSessionQueueOwner`; every other process carries the mark.
+ */
+export function markRecordPersistOwnerProcess(isOwner = true): void {
+  ownerProcess = isOwner;
+}
+
+export function isRecordPersistOwnerProcess(): boolean {
+  return ownerProcess;
+}
 
 function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
