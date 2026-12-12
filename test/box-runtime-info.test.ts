@@ -1,5 +1,5 @@
 // brick 04063316 — the dev-box runtime record moved off NFS to /data/runtime; boxes
-// not yet migrated keep /workspace/.runtime. Both readers (deploy-staleness and the
+// has no /workspace/.runtime fallback (brick 6d9f1a55). Both readers (deploy-staleness and the
 // Claude advertisement key) resolve it here, newest location first.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -13,8 +13,8 @@ const only =
   (candidate: string) =>
     present.includes(candidate);
 
-test("candidates are the migrated location first, then the legacy one", () => {
-  assert.deepEqual([...BOX_RUNTIME_INFO_PATHS], [NEW, OLD]);
+test("the only candidate is /data/runtime", () => {
+  assert.deepEqual([...BOX_RUNTIME_INFO_PATHS], [NEW]);
 });
 
 test("a migrated box reads /data/runtime even while a legacy copy still exists", () => {
@@ -22,8 +22,8 @@ test("a migrated box reads /data/runtime even while a legacy copy still exists",
   assert.equal(defaultBoxRuntimeInfoPath(only(NEW)), NEW);
 });
 
-test("a box not yet migrated reads /workspace/.runtime", () => {
-  assert.equal(defaultBoxRuntimeInfoPath(only(OLD)), OLD);
+test("a planted /workspace/.runtime/info.json is never read", () => {
+  assert.equal(defaultBoxRuntimeInfoPath(only(OLD)), NEW);
 });
 
 test("with neither present the current location is reported, never the legacy one", () => {

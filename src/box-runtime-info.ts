@@ -5,13 +5,12 @@ import fs from "node:fs";
  * sha of every bootstrapped tool), newest location first.
  *
  * Since brick 04063316 the runtime lives on the control pod's home disk at
- * `/data/runtime`, off the NFS `/workspace`. Boxes not yet migrated keep it at
- * `/workspace/.runtime`; that entry stays until every box has moved, so a build
- * promoted to `main` reads the right record on both layouts.
+ * `/data/runtime`, off the NFS `/workspace`. There is deliberately NO
+ * `/workspace/.runtime` fallback (brick 6d9f1a55): that tree is agent-creatable,
+ * so a planted `info.json` there could feed a reader forged shas.
  */
 export const BOX_RUNTIME_INFO_PATHS = [
   "/data/runtime/info.json",
-  "/workspace/.runtime/info.json",
 ] as const;
 
 /**
