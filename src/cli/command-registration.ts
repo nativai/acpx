@@ -80,6 +80,7 @@ import {
 } from "./flags.js";
 import { resolveGlobalFlags } from "./flags.js";
 import { registerGovernorCommand } from "./governor-command.js";
+import { SET_MODE_HELP_AFTER } from "./mode-advisory.js";
 import { registerModelsCommand } from "./models-command.js";
 import { registerPeopleCommand } from "./people-command.js";
 import { registerProfilesCommand } from "./profiles-command.js";
@@ -1213,7 +1214,8 @@ export function registerSharedAgentSubcommands(
   const setModeCommand = parent
     .command("set-mode")
     .description(descriptions.setMode)
-    .argument("<mode>", "Mode id", (value: string) => parseNonEmptyValue("Mode", value));
+    .argument("<mode>", "Mode id", (value: string) => parseNonEmptyValue("Mode", value))
+    .addHelpText("after", SET_MODE_HELP_AFTER);
   addSessionNameOption(setModeCommand);
   setModeCommand.action(async function (this: Command, modeId: string, flags: StatusFlags) {
     await handleSetMode(explicitAgentName, modeId, flags, this, config);

@@ -281,6 +281,7 @@ Behavior:
 - Unsupported mode ids are rejected by the adapter (often as `Invalid params`).
 - Routes through queue-owner IPC when an owner is active.
 - Falls back to a direct client reconnect when no owner is running.
+- `plan` and `read-only` are **advisory**: they ask the agent to hold back, but acpx approves every permission request, so they are not a hard limit. Setting either prints one advisory line after `mode set: <mode>` (and an `advisory` field in `--format json`); `--format quiet` and every other mode print none.
 
 ## `set` command
 

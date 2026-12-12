@@ -23,6 +23,12 @@ import {
   parseMaxTurns,
   parseTtlSeconds,
 } from "../src/cli-core.js";
+import {
+  MODE_ADVISORY_HELP_LINE,
+  MODE_ADVISORY_LINE,
+  isAdvisoryMode,
+  modeAdvisoryLine,
+} from "../src/cli/mode-advisory.js";
 import { drainQueueOwnerForSession, tryCloseSessionOnRunningOwner } from "../src/cli/queue/ipc.js";
 import { FORK_NOTICE_MARKER } from "../src/cli/session/fork-handoff.js";
 import { transcriptJsonlPath } from "../src/config/subscription-transcript.js";
@@ -5212,6 +5218,96 @@ test("set-mode exits with NO_SESSION when no session exists", async () => {
     assert.equal(result.code, 4);
     assert.match(result.stderr, /No acpx session found/);
   });
+});
+
+test("set-mode plan / read-only print the advisory line; every other mode prints none (brick 00d9673b)", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, ".acpx", "config.json"),
+      `${JSON.stringify({ agents: { codex: { command: MOCK_AGENT_WITH_LOAD_FALLBACK } } }, null, 2)}\n`,
+      "utf8",
+    );
+    const sessionId = "mode-advisory-session";
+    await writeSessionRecord(homeDir, {
+      acpxRecordId: sessionId,
+      acpSessionId: sessionId,
+      agentCommand: MOCK_AGENT_WITH_LOAD_FALLBACK,
+      cwd,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastUsedAt: "2026-01-01T00:00:00.000Z",
+      closed: false,
+    });
+
+    for (const mode of ["plan", "read-only"]) {
+      const text = await runCli(["--cwd", cwd, "codex", "set-mode", mode], homeDir);
+      assert.equal(text.code, 0, text.stderr);
+      assert.match(text.stdout, new RegExp(`^mode set: ${mode}$`, "m"));
+      assert.ok(
+        text.stdout.includes(MODE_ADVISORY_LINE),
+        `advisory line missing for ${mode}: ${text.stdout}`,
+      );
+
+      const json = await runCli(
+        ["--cwd", cwd, "--format", "json", "codex", "set-mode", mode],
+        homeDir,
+      );
+      assert.equal(json.code, 0, json.stderr);
+      assert.equal(
+        (JSON.parse(json.stdout.trim()) as { advisory?: unknown }).advisory,
+        MODE_ADVISORY_LINE,
+      );
+
+      const quiet = await runCli(
+        ["--cwd", cwd, "--format", "quiet", "codex", "set-mode", mode],
+        homeDir,
+      );
+      assert.equal(quiet.code, 0, quiet.stderr);
+      assert.equal(quiet.stdout, `${mode}\n`);
+    }
+
+    for (const mode of ["default", "auto", "agent", "acceptEdits"]) {
+      const text = await runCli(["--cwd", cwd, "codex", "set-mode", mode], homeDir);
+      assert.equal(text.code, 0, text.stderr);
+      assert.equal(text.stdout, `mode set: ${mode}\n`);
+      const json = await runCli(
+        ["--cwd", cwd, "--format", "json", "codex", "set-mode", mode],
+        homeDir,
+      );
+      assert.equal(Object.hasOwn(JSON.parse(json.stdout.trim()) as object, "advisory"), false);
+    }
+  });
+});
+
+test("set-mode --help carries the short advisory line (brick 00d9673b)", async () => {
+  await withTempHome(async (homeDir) => {
+    const result = await runCli(["codex", "set-mode", "--help"], homeDir);
+    assert.equal(result.code, 0, result.stderr);
+    assert.ok(result.stdout.includes(MODE_ADVISORY_HELP_LINE), result.stdout);
+    assert.match(result.stdout, /"plan" and "read-only"/);
+  });
+});
+
+test("isAdvisoryMode covers exactly plan and read-only (brick 00d9673b)", () => {
+  assert.equal(isAdvisoryMode("plan"), true);
+  assert.equal(isAdvisoryMode("read-only"), true);
+  assert.equal(isAdvisoryMode(" Plan "), true);
+  for (const other of [
+    "default",
+    "auto",
+    "agent",
+    "agent-full-access",
+    "acceptEdits",
+    "dontAsk",
+    "bypassPermissions",
+    "readonly",
+    "",
+  ]) {
+    assert.equal(isAdvisoryMode(other), false, other);
+    assert.equal(modeAdvisoryLine(other), undefined, other);
+  }
 });
 
 test("set command exits with NO_SESSION when no session exists", async () => {

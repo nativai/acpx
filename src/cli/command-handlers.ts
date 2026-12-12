@@ -208,6 +208,7 @@ import {
   resolveLedgerCaller,
   withMessageLedger,
 } from "./message-ledger.js";
+import { modeAdvisoryLine } from "./mode-advisory.js";
 import { emitJsonResult } from "./output/json-output.js";
 // Type-only, so the render module stays lazily imported at runtime.
 import type { FirstTurnOutcome, PruneRefusal, PruneScope } from "./output/render.js";
@@ -2721,11 +2722,13 @@ function printSetModeResultByFormat(
   },
   format: OutputFormat,
 ): void {
+  const advisory = modeAdvisoryLine(modeId);
   if (
     emitJsonResult(format, {
       action: "mode_set",
       modeId,
       resumed: result.resumed,
+      ...(advisory ? { advisory } : {}),
       ...validatedAgainstField(result.validatedAgainst),
       acpxRecordId: result.record.acpxRecordId,
       acpxSessionId: result.record.acpSessionId,
@@ -2735,6 +2738,9 @@ function printSetModeResultByFormat(
     return;
   }
   process.stdout.write(format === "quiet" ? `${modeId}\n` : `mode set: ${modeId}\n`);
+  if (advisory && format !== "quiet") {
+    process.stdout.write(`${advisory}\n`);
+  }
 }
 
 type OwnerRecycleFields = {
