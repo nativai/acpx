@@ -20,6 +20,7 @@ import {
 import { evaluateLiveness, type LivenessGateOptions } from "./liveness.js";
 import {
   effectiveEndedAt,
+  holdsStarredSeat,
   projectArchiveRecord,
   type ArchiveRecordView,
   type ManifestEndOfLifeAnchor,
@@ -647,9 +648,11 @@ function favoriteBlockerFor(
   const seat = record.seatId === undefined ? undefined : seatFromStore(seatStore, record.seatId);
   if (seat?.favorite !== undefined) {
     // MIGRATED: the seat is authoritative and OVERRIDES any stale legacy value on
-    // the record — an active holder of a starred seat is protected; a retired
-    // holder, or any holder of an explicitly un-starred seat, is not.
-    return seat.favorite && record.holderActive ? "favorite" : undefined;
+    // the record. A starred seat protects its holder — the one its own
+    // `activeHolderId` names, OR one whose `holder_active` mirror says active
+    // (either source suffices; `holdsStarredSeat`, brick `42ee6cb4`). A retired
+    // holder, or any holder of an explicitly un-starred seat, is not protected.
+    return holdsStarredSeat(seat, record) ? "favorite" : undefined;
   }
   // LEGACY FALLBACK — see `recordBlockerFor`'s doc comment for why this is
   // required, not dead code. No seat yet, or a seat row that predates the

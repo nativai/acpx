@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { parseRecordPidIdentity, type RecordPidIdentity } from "../../process-identity.js";
 import { isBywaySessionRecord } from "../byway.js";
+import type { SeatRecord } from "../persistence/seat-store.js";
 
 /**
  * A read-only projection of an on-disk session record, for the archiver only.
@@ -44,7 +45,9 @@ export type ArchiveRecordView = {
    * starred seat" (D-STAR), and what the archiver resolves the archive-time
    * display NAME from (D3): the record carries no name, the seat does. */
   seatId: string | undefined;
-  /** `$.holder_active === true` — see `seatId` above. */
+  /** `$.holder_active === true` — see `seatId` above. A MIRROR of the seat's
+   * `active_holder_id`, and it goes stale (bricks `73c568cf`, `6cb4f4dc`): the
+   * archive guard never reads it alone — see {@link holdsStarredSeat}. */
   holderActive: boolean;
   /**
    * `$.favorite === true` — the LEGACY per-record star. D-STAR moves the star's
@@ -122,6 +125,26 @@ function isBywayRecord(
   metadata: Record<string, unknown> | undefined,
 ): boolean {
   return record.kind === "byway" || isBywaySessionRecord({ metadata });
+}
+
+/**
+ * The archive guard's MIGRATED-seat rule (brick `42ee6cb4`), shared by the plan-time
+ * (`retention.ts`) and apply-time (`move.ts`) guards so the two cannot drift apart.
+ * A starred seat protects the record if EITHER source says it is the active holder:
+ * the seat row is authoritative for who holds the seat (`activeHolderId`, written
+ * from the acpx record id, i.e. `view.id`), and the record's `holderActive` mirror
+ * still protects on its own. Wrongly keeping a session hot is recoverable; wrongly
+ * archiving a starred one is not.
+ *
+ * ⚠️ DO NOT DROP EITHER LEG. Dropping `activeHolderId === view.id` re-opens the
+ * stale-mirror hole (S1/S2, P1/P2 in the archive tests); dropping `holderActive`
+ * unprotects a record whose seat names a different holder (S6/P6).
+ */
+export function holdsStarredSeat(seat: SeatRecord, view: ArchiveRecordView): boolean {
+  if (seat.favorite !== true) {
+    return false;
+  }
+  return view.holderActive || (view.id !== undefined && seat.activeHolderId === view.id);
 }
 
 export function projectArchiveRecord(parsed: unknown): ArchiveRecordView | undefined {

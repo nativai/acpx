@@ -5,7 +5,7 @@ import { reconcileSessionIndex, writeSessionIndex } from "../persistence/index.j
 import { readSeatStore, seatFromStore } from "../persistence/seat-store.js";
 import { ACTIVE_SIDECAR_SUFFIXES, recordFileNameFor } from "./identity.js";
 import type { ArchiveManifestRow, ArchiveManifestWriter } from "./manifest.js";
-import { readArchiveRecord, type ArchiveRecordView } from "./record-view.js";
+import { holdsStarredSeat, readArchiveRecord, type ArchiveRecordView } from "./record-view.js";
 
 /**
  * The move primitives. Nothing here deletes, ever — `rename(2)` in both
@@ -314,7 +314,9 @@ async function favoriteBlocksArchival(hotDir: string, view: ArchiveRecordView): 
   const seat =
     view.seatId === undefined ? undefined : seatFromStore(await readSeatStore(hotDir), view.seatId);
   if (seat?.favorite !== undefined) {
-    return seat.favorite && view.holderActive;
+    // Same rule as plan time: either the seat's `activeHolderId` or the record's
+    // mirror naming this record protects it (`holdsStarredSeat`, brick `42ee6cb4`).
+    return holdsStarredSeat(seat, view);
   }
   return view.favorite;
 }
