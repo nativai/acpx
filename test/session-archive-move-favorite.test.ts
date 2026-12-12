@@ -337,3 +337,102 @@ test("revalidateBeforeApply A2b: an UNHEALTHY seat store (file does not parse) F
     );
   });
 });
+
+// ── 42ee6cb4 — the SEAT names the holder; a stale record mirror must not unprotect it ──
+//
+// Brick `42ee6cb4`. The apply-time guard read only the record's `holder_active` mirror,
+// never the seat's own `active_holder_id`, so a record the starred seat NAMES as its
+// holder was archivable whenever its mirror was absent or stale-false (the mirror is
+// known to go stale: bricks `73c568cf`, `6cb4f4dc`). Rows S1 and S2 are RED on
+// `origin/dev` 24fcded7 and GREEN after the fix; S3–S6 pin today's behaviour.
+
+const SEAT_42EE = "42ee6cb4-1111-4111-8111-111111111111";
+const HOLDER_R = "seat-named-holder-r";
+const RETIRED_Q = "retired-holder-q";
+
+async function plantSeat42ee(hotDir: string, favorite: boolean): Promise<void> {
+  await withSeatStoreWrite(hotDir, (store) => {
+    const seats = new Map(store.seats);
+    seats.set(SEAT_42EE, {
+      seatId: SEAT_42EE,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      activeHolderId: HOLDER_R,
+      nextOrdinal: 3,
+      closedAt: null,
+      name: undefined,
+      brickId: undefined,
+      favorite,
+    });
+    return { mutation: { kind: "write", seats } as const, result: undefined };
+  });
+}
+
+async function writeHolder42ee(
+  hotDir: string,
+  id: string,
+  mirror: Record<string, unknown>,
+): Promise<void> {
+  await writeAgedRecord(hotDir, id, {
+    closed: true,
+    closed_at: new Date(Date.now() - OLD_MS).toISOString(),
+    seat_id: SEAT_42EE,
+    ...mirror,
+  });
+}
+
+function assertRefusedAsFavorite(result: Awaited<ReturnType<typeof applyTimeVerdict>>): void {
+  assert.equal(result.ok, false, "the seat's named holder of a starred seat must be refused");
+  if (!result.ok) {
+    assert.equal(result.reason, "favorite");
+  }
+}
+
+test("revalidateBeforeApply 42ee S1: the starred seat NAMES R, R's holder_active ABSENT — refused 'favorite'", async () => {
+  await withTempDir("acpx-archive-move-fav-", async (hotDir) => {
+    await writeHolder42ee(hotDir, HOLDER_R, {});
+    await plantSeat42ee(hotDir, true);
+    assertRefusedAsFavorite(await applyTimeVerdict(hotDir, HOLDER_R));
+  });
+});
+
+test("revalidateBeforeApply 42ee S2: the starred seat NAMES R, R's holder_active STALE false — refused 'favorite'", async () => {
+  await withTempDir("acpx-archive-move-fav-", async (hotDir) => {
+    await writeHolder42ee(hotDir, HOLDER_R, { holder_active: false });
+    await plantSeat42ee(hotDir, true);
+    assertRefusedAsFavorite(await applyTimeVerdict(hotDir, HOLDER_R));
+  });
+});
+
+test("revalidateBeforeApply 42ee S3: the starred seat NAMES R, R's mirror consistent (true) — refused, as before", async () => {
+  await withTempDir("acpx-archive-move-fav-", async (hotDir) => {
+    await writeHolder42ee(hotDir, HOLDER_R, { holder_active: true });
+    await plantSeat42ee(hotDir, true);
+    assertRefusedAsFavorite(await applyTimeVerdict(hotDir, HOLDER_R));
+  });
+});
+
+test("revalidateBeforeApply 42ee S4: a RETIRED holder Q of the same starred seat (seat names R) IS archivable", async () => {
+  await withTempDir("acpx-archive-move-fav-", async (hotDir) => {
+    await writeHolder42ee(hotDir, RETIRED_Q, { holder_active: false });
+    await plantSeat42ee(hotDir, true);
+    const result = await applyTimeVerdict(hotDir, RETIRED_Q);
+    assert.equal(result.ok, true, "a retired holder the seat does not name must stay archivable");
+  });
+});
+
+test("revalidateBeforeApply 42ee S5: an UN-starred migrated seat (favorite:false) naming R, mirror false — archivable", async () => {
+  await withTempDir("acpx-archive-move-fav-", async (hotDir) => {
+    await writeHolder42ee(hotDir, HOLDER_R, { holder_active: false });
+    await plantSeat42ee(hotDir, false);
+    const result = await applyTimeVerdict(hotDir, HOLDER_R);
+    assert.equal(result.ok, true, "the seat naming R protects nothing when the seat is unstarred");
+  });
+});
+
+test("revalidateBeforeApply 42ee S6: mirror says ACTIVE while the starred seat names a DIFFERENT holder — still refused", async () => {
+  await withTempDir("acpx-archive-move-fav-", async (hotDir) => {
+    await writeHolder42ee(hotDir, RETIRED_Q, { holder_active: true });
+    await plantSeat42ee(hotDir, true);
+    assertRefusedAsFavorite(await applyTimeVerdict(hotDir, RETIRED_Q));
+  });
+});

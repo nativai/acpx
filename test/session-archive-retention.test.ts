@@ -558,3 +558,57 @@ test("16732ad6 control: a SUBAGENT that cannot move still drops its anchor (the 
   assert.equal(p.droppedAnchors.length, 1);
   assert.equal(p.droppedAnchors[0].companionId, SUBAGENT);
 });
+
+// ── 42ee6cb4 — the SEAT names the holder; a stale record mirror must not unprotect it ──
+//
+// Brick `42ee6cb4`. The plan-time guard read only the record's `holder_active` mirror,
+// never the seat's own `active_holder_id`, so a record the starred seat NAMES as its
+// holder was archivable whenever its mirror was absent or stale-false (bricks
+// `73c568cf`, `6cb4f4dc`). P1 and P2 are RED on `origin/dev` 24fcded7 and GREEN after
+// the fix; P3–P6 pin today's behaviour. The apply-time twins are S1–S6 in
+// `session-archive-move-favorite.test.ts`.
+
+const HOLDER_R_42EE = "42ee0000-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const RETIRED_Q_42EE = "42ee0000-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+function seatBlocker42ee(
+  id: string,
+  mirror: Record<string, unknown>,
+  favorite: boolean,
+): string | undefined {
+  const seat = seatRowFixture({ favorite, activeHolderId: HOLDER_R_42EE });
+  return staticBlockerFor(
+    candidate({
+      id,
+      record: { closed: true, closed_at: iso(60 * DAY), seat_id: SEAT_STARRED, ...mirror },
+      files: { ".json": 60 * DAY },
+    }),
+    BOUNDARIES,
+    EMPTY_MANIFEST_VIEW,
+    seatStoreOf(seat),
+  )?.blocker;
+}
+
+test("favorite 42ee P1: the starred seat NAMES R, R's holder_active ABSENT — blocked 'favorite'", () => {
+  assert.equal(seatBlocker42ee(HOLDER_R_42EE, {}, true), "favorite");
+});
+
+test("favorite 42ee P2: the starred seat NAMES R, R's holder_active STALE false — blocked 'favorite'", () => {
+  assert.equal(seatBlocker42ee(HOLDER_R_42EE, { holder_active: false }, true), "favorite");
+});
+
+test("favorite 42ee P3: the starred seat NAMES R, R's mirror consistent (true) — blocked, as before", () => {
+  assert.equal(seatBlocker42ee(HOLDER_R_42EE, { holder_active: true }, true), "favorite");
+});
+
+test("favorite 42ee P4: a RETIRED holder Q of the same starred seat (seat names R) is archivable", () => {
+  assert.equal(seatBlocker42ee(RETIRED_Q_42EE, { holder_active: false }, true), undefined);
+});
+
+test("favorite 42ee P5: an UN-starred migrated seat (favorite:false) naming R, mirror false — archivable", () => {
+  assert.equal(seatBlocker42ee(HOLDER_R_42EE, { holder_active: false }, false), undefined);
+});
+
+test("favorite 42ee P6: mirror says ACTIVE while the starred seat names a DIFFERENT holder — still blocked", () => {
+  assert.equal(seatBlocker42ee(RETIRED_Q_42EE, { holder_active: true }, true), "favorite");
+});
