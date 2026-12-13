@@ -650,7 +650,7 @@ test("N3/T5: a consent given mid-turn binds at turn end; a task started after th
 
       assert.equal((await turn).code, 0);
       await waitFor("the turn-end deferral", async () =>
-        /deferred rebinding session/.test(await ownerLog(rig, id)),
+        (await ownerLog(rig, id)).includes("deferred rebinding session"),
       );
       assert.match(await ownerLog(rig, id), /not covered by a consent \(n3b\)/);
       assert.doesNotMatch(
