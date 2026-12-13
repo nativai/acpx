@@ -2,7 +2,6 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deleteBricksCredentialEnv } from "../bricks-credential.js";
 import {
   hasKnownDeadAccounts,
   hasKnownDeadSubs,
@@ -24,7 +23,7 @@ import {
   type ProfileRegistry,
   type SubscriptionProfileEntry,
 } from "../config/profiles.js";
-import { deleteCallerScopedEnv, resolveOpenRouterBaseUrl } from "../config/providers.js";
+import { resolveOpenRouterBaseUrl } from "../config/providers.js";
 import type { SubscriptionLookupOptions } from "../config/subscriptions.js";
 import {
   chooseSubscriptionConfigDir,
@@ -44,7 +43,7 @@ import { isPersonId } from "../session/persistence/person.js";
 import type { AcpClientOptions } from "../types.js";
 import { commandCarriesAdapterToken } from "./adapter-token.js";
 import { isClaudeFamilyAgent } from "./agent-command.js";
-import { deleteAgentStrippedCredentialEnv } from "./agent-credential-env.js";
+import { stripAgentInheritedEnv } from "./agent-credential-env.js";
 import { type AtriumOsOutcome, applyAtriumOsEnvironment } from "./atrium-os.js";
 import { splitCommandLine } from "./client-process.js";
 import { isCodexAcpCommand } from "./codex-compat.js";
@@ -879,8 +878,8 @@ function buildAgentEnvironment(
   // NOT guarantee no agent can obtain it — every agent runs as the same uid and the credential is a
   // mounted file, so a same-uid process can read it. That is an accidental-cross-realm tripwire, not
   // adversarial isolation, and claiming the stronger property would be false.
-  deleteBricksCredentialEnv(env);
-  delete env.ACPX_OWNER_LOG;
+  // The bricks prefix strip and `ACPX_OWNER_LOG` run in `stripAgentInheritedEnv`, the LAST write
+  // below — the one strip shared with the terminal and flow-shell spawn paths (brick f705e77a).
   delete env.ACPX_AGENT_TYPE;
   // brick d7324406 — `PORT` is acpx-ui's OWN listener port (it is launched with PORT=3456)
   // and reached every agent through the queue owner. A `$PORT`-honouring dev server an agent
@@ -1215,10 +1214,14 @@ function buildAgentEnvironment(
   // `authCredentials` entry would put the name straight back. No box config sets one today
   // (checked 2026-10-24, key names only); the strip applies to them by decision anyway — agent
   // API access goes through Cardea, never an ambient variable.
-  deleteAgentStrippedCredentialEnv(env);
-  // F-A1: a caller-scoped variable never reaches an agent — the adapter, pi, and every process the
-  // agent runs (CALLER_SCOPED_ENV in config/providers.ts).
-  deleteCallerScopedEnv(env);
+  //
+  // `stripAgentInheritedEnv` is the shared agent-env strip (agent-credential-env.ts): the box
+  // credentials above, plus — F-A1 — the caller-scoped names (CALLER_SCOPED_ENV in
+  // config/providers.ts), the bricks-realm credential prefix (see the block at ACPX_AGENT_FOLDER
+  // above), `ACPX_OWNER_LOG`, and brick 21f9228d's `ACPX_QUEUE_OWNER_PAYLOAD`: the queue owner's
+  // spawn payload, its full options JSON INCLUDING `authCredentials`. The owner is its only reader;
+  // inherited from the owner's env it reached every adapter, and through it every agent shell.
+  stripAgentInheritedEnv(env);
   // P3a §3.3 — the session's OS root: `ATRIUM_OS` always written, PATH stripped of every other OS bin
   // and `<root>/bin` prepended. ⚠️ STAYS THE LAST STEP, after the credential strip (which only deletes
   // names, so the order between the two is free; PATH and ATRIUM_OS are never credentials).

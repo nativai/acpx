@@ -1,3 +1,6 @@
+import { deleteBricksCredentialEnv } from "../bricks-credential.js";
+import { deleteCallerScopedEnv } from "../config/providers.js";
+
 // Box API credentials that never reach an agent (brick 1dc24c1c, Daniel 2026-10-24).
 //
 // WHY: an agent's environment is inherited by everything it runs — its shell, every
@@ -47,4 +50,37 @@ export function deleteAgentStrippedCredentialEnv(env: NodeJS.ProcessEnv): void {
     delete env[name];
     delete env[`${AUTH_ENV_PREFIX}${name}`];
   }
+}
+
+/**
+ * The queue owner's spawn payload (`buildQueueOwnerSpawnOptions`): the owner's FULL runtime
+ * options as JSON, `authCredentials` included. Its only reader is the owner itself
+ * (`runQueueOwnerFromEnv`, which also deletes it from its own `process.env` once parsed); no
+ * adapter reads it (brick 21f9228d: claude-agent-acp, codex-acp, pi-acp, claude-pty-acp — 0 hits).
+ */
+export const QUEUE_OWNER_PAYLOAD_ENV = "ACPX_QUEUE_OWNER_PAYLOAD";
+
+/**
+ * THE ONE STRIP for an environment INHERITED by anything an agent can reach — the adapter
+ * (`buildAgentEnvironment`), an ACP terminal command (`terminal-manager.ts`) and a flow shell action
+ * (`flows/executors/shell.ts`). Brick f705e77a: the flow shell spawned with a bare `{...process.env}`
+ * and skipped every list below, so each spawn path now calls THIS instead of its own copy of the list.
+ * In place; removes:
+ *  - the box API credentials, plain and `ACPX_AUTH_` form (brick 1dc24c1c);
+ *  - the bricks-realm credential family, by prefix (`deleteBricksCredentialEnv`);
+ *  - the caller-scoped names (F-A1, `deleteCallerScopedEnv`);
+ *  - `ACPX_QUEUE_OWNER_PAYLOAD` (brick 21f9228d — carries `authCredentials`);
+ *  - `ACPX_OWNER_LOG` ("your stderr IS the owner log" — true only for the owner, brick 7c06a855).
+ *
+ * Apply it to the INHERITED base, then let a caller's explicitly requested names win where that
+ * call site's rule says so. `PORT` is NOT here: each call site decides it (see the call sites).
+ * Hygiene, not isolation — every agent runs as the same uid.
+ * Tests: `test/agent-env-strip.test.ts` (one real-spawn case per call site).
+ */
+export function stripAgentInheritedEnv(env: NodeJS.ProcessEnv): void {
+  deleteAgentStrippedCredentialEnv(env);
+  deleteBricksCredentialEnv(env);
+  deleteCallerScopedEnv(env);
+  delete env[QUEUE_OWNER_PAYLOAD_ENV];
+  delete env.ACPX_OWNER_LOG;
 }
