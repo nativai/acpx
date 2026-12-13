@@ -120,6 +120,7 @@ import {
   DeletionManifestWriteError,
   describeManifestFailure,
   manifestFailureRemedy,
+  writeMetadataKeyOnFreshRecord,
   writeSessionRecord,
   writeSessionRecordWithLifecycle,
   normalizeName,
@@ -260,7 +261,7 @@ import {
 } from "./session/inherited-metadata.js";
 import { refuseCloseOverOpenPersonRequests } from "./session/open-person-requests-guard.js";
 import { refuseWakeWhilePodNotGone } from "./session/pod-wake-guard.js";
-import { mergeSessionMetadata, validateSessionMetadataValue } from "./session/session-metadata.js";
+import { validateSessionMetadataValue } from "./session/session-metadata.js";
 import type {
   SetParentRefusalCode,
   SetParentResult,
@@ -3704,7 +3705,9 @@ export async function handleSessionsSetMetadata(
       throw error;
     }
   } else {
-    await writeSessionRecord(mergeSessionMetadata(record, key, trimmedValue));
+    // Brick 24023bc1: the ONE key, on the record as it stands on disk under its lock — never `record` (read
+    // before the lock) written back.
+    await writeMetadataKeyOnFreshRecord(record, key, trimmedValue);
   }
   printSetMetadataResultByFormat(key, trimmedValue, record, globalFlags.format);
 }

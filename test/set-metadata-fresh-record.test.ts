@@ -275,3 +275,32 @@ test(
     });
   },
 );
+
+test(
+  "24023bc1 row 6 (negative): set-metadata of an ARCHIVED session is refused and re-creates no hot record",
+  { timeout: ROW_TIMEOUT_MS },
+  async () => {
+    await withTempHome("acpx-setmeta-archived-", async (homeDir) => {
+      const id = await newSessionWith(homeDir, { te_k: "k-before" });
+      const closed = await start(homeDir, ["sessions", "close", "--session-id", id]);
+      assert.equal(closed.code, 0, `${closed.stdout}${closed.stderr}`);
+      const hot = path.join(homeDir, ".acpx", "sessions");
+      const archive = path.join(homeDir, ".acpx", "sessions-archive");
+      fs.mkdirSync(archive, { recursive: true });
+      for (const name of fs.readdirSync(hot).filter((entry) => entry.startsWith(id))) {
+        fs.renameSync(path.join(hot, name), path.join(archive, name));
+      }
+      const archivedBytes = fs.readFileSync(path.join(archive, `${id}.json`), "utf8");
+
+      const refused = await setMetadata(homeDir, id, "te_j", "j-set");
+      assert.notEqual(refused.code, 0, "set-metadata of an archived session must fail");
+      assert.match(`${refused.stdout}${refused.stderr}`, /archived/);
+      assert.equal(fs.existsSync(recordFile(homeDir, id)), false, "no hot record re-created");
+      assert.equal(
+        fs.readFileSync(path.join(archive, `${id}.json`), "utf8"),
+        archivedBytes,
+        "the archived record is byte-unchanged",
+      );
+    });
+  },
+);
