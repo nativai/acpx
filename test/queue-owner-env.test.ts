@@ -104,4 +104,13 @@ describe("runQueueOwnerFromEnv", () => {
       message: "missing ACPX_QUEUE_OWNER_PAYLOAD",
     });
   });
+
+  it("removes the payload from the env it was read from (brick 21f9228d)", async () => {
+    // A payload that cannot parse makes the run reject before any owner work; the read already
+    // happened, so the variable must be gone — and the unrelated control must still be there.
+    const env: NodeJS.ProcessEnv = { ACPX_QUEUE_OWNER_PAYLOAD: "not-json", KEEP_ME: "yes" };
+    await assert.rejects(async () => await runQueueOwnerFromEnv(env));
+    assert.equal("ACPX_QUEUE_OWNER_PAYLOAD" in env, false);
+    assert.equal(env.KEEP_ME, "yes");
+  });
 });

@@ -216,6 +216,12 @@ export async function runQueueOwnerFromEnv(env: NodeJS.ProcessEnv): Promise<void
   if (!payload) {
     throw new Error("missing ACPX_QUEUE_OWNER_PAYLOAD");
   }
+  // brick 21f9228d — the payload carries the owner's full options, `authCredentials` included, and
+  // this function is its ONLY reader. Removed from the owner's own env as soon as it is read (before
+  // the parse, so even a payload that fails to parse is gone), so no child the owner spawns from
+  // `{...process.env}` can inherit it — the belt to `stripAgentInheritedEnv`'s braces.
+  // Test: test/queue-owner-env.test.ts "removes the payload from the env it was read from".
+  delete env.ACPX_QUEUE_OWNER_PAYLOAD;
   const options = parseQueueOwnerPayload(payload);
   await runSessionQueueOwner(options);
 }
