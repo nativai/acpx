@@ -5,6 +5,12 @@
  */
 import type { RecordPersistFailure, RecordPersistFailureCause } from "../../types.js";
 
+/**
+ * One window of failed writes (brick dce67687 D2). Lives here, not in `persist-health.ts`, so this module keeps
+ * no runtime import: both index legs parse through it and `index.ts` is in atrium's projection graph.
+ */
+export const RECORD_PERSIST_FAILURE_WINDOW_MS = 5_000;
+
 const RECORD_PERSIST_FAILURE_CAUSES: ReadonlySet<string> = new Set<RecordPersistFailureCause>([
   "key_policy",
   "spawn_ledger",
@@ -73,10 +79,17 @@ export function mergeRecordPersistFailure(
     return ours;
   }
   const newest = isEarlier(ours.last_failure_at, onDisk.last_failure_at) ? onDisk : ours;
+  // F1 (TE M9/M12): the window count must survive a NEW owner, whose episode restarts at 1 — so a failure at
+  // least one window after the disk mark's last failure is a new window on top of the disk's count. It cannot
+  // double-count within one process: that process writes the mark only when a window opens (or on a refresh
+  // failure, which opens one), so its own count is already >= disk + 1 then. G6 pins the in-process side.
+  const newWindow =
+    Date.parse(ours.last_failure_at) - Date.parse(onDisk.last_failure_at) >=
+    RECORD_PERSIST_FAILURE_WINDOW_MS;
   return {
     since: isEarlier(onDisk.since, ours.since) ? onDisk.since : ours.since,
     last_failure_at: newest.last_failure_at,
-    failures: Math.max(onDisk.failures, ours.failures),
+    failures: Math.max(ours.failures, onDisk.failures + (newWindow ? 1 : 0)),
     cause: newest.cause,
     detail: newest.detail,
   };

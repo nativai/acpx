@@ -493,3 +493,52 @@ test("call A lever: unset, unreadable, or naming another id ⇒ the loaded recor
     await awaitPersistFailureMarkersForTesting();
   });
 });
+
+// F1 (TE VERIFICATION.md M9/M12) — the window count must survive a NEW OWNER. Each owner's episode starts at
+// `failures 1`; a child whose messages arrive minutes apart lands each failure in a fresh owner. The disk mark
+// carries the count across them: a failure at least one window after the disk mark's `last_failure_at` is a
+// new window. These rows drive the real marker writer twice, as two owners' episodes would.
+const firstOwner: RecordPersistFailure = {
+  since: "2026-12-12T12:00:00.000Z",
+  last_failure_at: "2026-12-12T12:00:00.000Z",
+  failures: 1,
+  cause: "key_policy",
+  detail: "acpx.cost_units.0.cacheRead",
+};
+const secondOwnerAt = (at: string): RecordPersistFailure => ({
+  ...firstOwner,
+  since: at,
+  last_failure_at: at,
+});
+
+test("F1: a second owner's failure > 5 s after the disk mark is a NEW window ⇒ failures 2, the first since kept", async () => {
+  await withTempHome("acpx-dce67687-f1-", async (home) => {
+    const id = "dce67687-f1";
+    await writeSessionRecord(cleanRecord(home, id));
+    await writePersistFailureOnFreshRecord(id, firstOwner, () => false);
+    await writePersistFailureOnFreshRecord(
+      id,
+      secondOwnerAt("2026-12-12T12:06:00.000Z"),
+      () => false,
+    );
+    const mark = markSchema(readDisk(home, id).persist_failure);
+    // On 93905a7f: max(1, 1) = 1 forever — neither parent nor human is ever told.
+    assert.equal(mark.failures, 2, JSON.stringify(mark));
+    assert.equal(mark.since, firstOwner.since);
+    assert.equal(mark.last_failure_at, "2026-12-12T12:06:00.000Z");
+  });
+});
+
+test("F1 negative: a second owner failing WITHIN 5 s of the disk mark is the same window ⇒ failures 1", async () => {
+  await withTempHome("acpx-dce67687-f1n-", async (home) => {
+    const id = "dce67687-f1n";
+    await writeSessionRecord(cleanRecord(home, id));
+    await writePersistFailureOnFreshRecord(id, firstOwner, () => false);
+    await writePersistFailureOnFreshRecord(
+      id,
+      secondOwnerAt("2026-12-12T12:00:04.000Z"),
+      () => false,
+    );
+    assert.equal(markSchema(readDisk(home, id).persist_failure).failures, 1);
+  });
+});

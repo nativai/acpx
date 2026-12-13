@@ -20,6 +20,7 @@
 import { PERSISTED_KEY_POLICY_VIOLATION_PREFIX } from "../../persisted-key-policy.js";
 import { SpawnLedgerError } from "../../spawn-ledger.js";
 import type { RecordPersistFailure, RecordPersistFailureCause } from "../../types.js";
+import { RECORD_PERSIST_FAILURE_WINDOW_MS } from "./persist-failure.js";
 import {
   RECORD_LOCK_LOST_CODE,
   RECORD_LOCK_TIMEOUT_CODE,
@@ -32,7 +33,7 @@ import {
  * window means the record still could not be written seconds later. atrium pages a parent only at
  * `failures >= 2` — count raw writes here and it pages on the first failed turn.
  */
-export const RECORD_PERSIST_FAILURE_WINDOW_MS = 5_000;
+export { RECORD_PERSIST_FAILURE_WINDOW_MS };
 /** After the episode-start and confirmation writes, the mark is refreshed at most this often. */
 export const RECORD_PERSIST_MARKER_REFRESH_MS = 60_000;
 const DETAIL_MAX_CHARS = 500;
