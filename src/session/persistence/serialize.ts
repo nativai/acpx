@@ -81,6 +81,8 @@ export function serializeSessionRecordForDisk(
   };
   const { messages, messagesLog } = persistedMessages(canonical, options);
 
+  // `persist_failure` (brick dce67687 D2) is deliberately NOT emitted: only the raw-patch marker writer puts
+  // it on disk, so every successful write through here clears it — that is the design, not an omission.
   const persisted: Record<string, unknown> = {
     schema: canonical.schema,
     acpx_record_id: canonical.acpxRecordId,

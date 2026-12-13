@@ -12,6 +12,7 @@ import {
   setPodLockDepsForTests,
 } from "../src/session/persistence/identity-file-lock.js";
 import { parseSessionRecord } from "../src/session/persistence/parse.js";
+import { awaitPersistFailureMarkersForTesting } from "../src/session/persistence/persist-health.js";
 import {
   isRecordLockLost,
   isRecordLockTimeout,
@@ -354,6 +355,10 @@ test("T1: acpx's writer on a SPAWN-OWNED record — a lock stolen before the led
       const lost = await write(3, Number.POSITIVE_INFINITY);
       assert.equal(isRecordLockLost(lost), true, String(lost));
       assert.equal(steals, RECORD_LOCK_LOST_ATTEMPTS);
+      // Brick dce67687: the failed write schedules its `persist_failure` mark, fire-and-forget. Let it
+      // settle before reading the directory, or its own lock-acquire temp file is listed mid-flight. Its
+      // lock is stolen too (the steal is still armed), so it publishes nothing either (CONCEPTION R2).
+      await awaitPersistFailureMarkersForTesting();
       assert.equal(onDiskSeq(), 2, "nothing published");
       assert.deepEqual(
         fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith(".tmp")),

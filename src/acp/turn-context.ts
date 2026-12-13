@@ -60,6 +60,7 @@
  * `requires-mitigation` because it cannot honestly claim neutrality for text it never inspects.
  */
 import { contextAlarmLineForTurnStart } from "../session/context-alarm-detector.js";
+import { takeRecordPersistNotice } from "../session/persistence/persist-health.js";
 import { seatUnnamedLineForTurnStart } from "../session/seat-name-turn-line.js";
 import { takeAtriumOsNotice } from "./atrium-os.js";
 import { harnessIdForAgentCommand, type HarnessId } from "./harness-capabilities.js";
@@ -255,10 +256,27 @@ const seatNameProvider: TurnContextProvider = {
   resolve: (request) => seatUnnamedLineForTurnStart(request.sessionEnv),
 };
 
+/**
+ * Brick dce67687 D5 — THE RECORD-NOT-SAVED LINE: after an episode in which this session's record could
+ * not be written, the first prompt that reaches the agent opens with one `⟦RECORD-NOT-SAVED⟧` line
+ * naming the window and the cause. Armed in-process when a write lands after failures, or at turn load
+ * from the record's `persist_failure` mark (an earlier owner's episode); consumed on read, so delivered
+ * once. Never DURING the failure: every prompt is gated by a record write, so none reaches the agent then.
+ *
+ * `requires-mitigation` like its siblings: it tells the agent to ask for lost replies again, so read as
+ * the user's own words it WOULD change what the agent does. One synchronous map lookup, no I/O.
+ */
+const recordPersistProvider: TurnContextProvider = {
+  id: "record-persist",
+  attribution: { kind: "requires-mitigation", evidence: `M1e/${TURN_CONTEXT_ENVELOPE_ID}` },
+  resolve: (request) => takeRecordPersistNotice(request.sessionEnv.ACPX_SESSION_RECORD_ID),
+};
+
 const SHIPPED_PROVIDERS: readonly TurnContextProvider[] = [
   contextAlarmProvider,
   atriumOsNoticeProvider,
   seatNameProvider,
+  recordPersistProvider,
 ];
 
 let registeredProviders: readonly TurnContextProvider[] = SHIPPED_PROVIDERS;

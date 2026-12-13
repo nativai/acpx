@@ -14,10 +14,11 @@ import {
   isBoxWideFileInAgentPod,
 } from "../../pod/foreign-write-guard.js";
 import { rebuildNoteAllowed } from "../../pod/target-verdict.js";
-import type { SessionRecord } from "../../types.js";
+import type { RecordPersistFailure, SessionRecord } from "../../types.js";
 import { modelSetMethodKnownUnsupported } from "../mode-preference.js";
 import { isIndexLockTimeoutError, withSessionIndexLock } from "./index-lock.js";
 import { parseSessionRecord } from "./parse.js";
+import { parseRecordPersistFailure } from "./persist-failure.js";
 import { atriumOsFrom, PRINCIPAL_METADATA_PREFIX, stringEntriesWithPrefix } from "./principal.js";
 import {
   brickFieldsToIndexEntry,
@@ -346,6 +347,16 @@ export type SessionIndexEntry = {
    * invisible to that same torn-write hazard class.
    */
   parentSeatId?: string;
+  /**
+   * Brick dce67687 D2 — the record's `persist_failure` mark, VERBATIM: present while the record on disk
+   * says its writes are failing. atrium's row chip and parent notice read it here, because the hot path
+   * never opens `<id>.json`.
+   *
+   * ⚠️ BOTH index legs carry it (`toSessionIndexEntry` + `parseIndexEntry`): missing from the parse leg,
+   * the mark is stripped from the entry on the next rewrite caused by ANY other session, with typecheck
+   * and build green. `test/record-persist-failure.test.ts` G3 is the guard.
+   */
+  persistFailure?: RecordPersistFailure;
 };
 
 export type SessionIndex = {
@@ -661,6 +672,8 @@ function parseIndexEntry(raw: unknown): SessionIndexEntry | undefined {
     templateSlug: optionalString(record.templateSlug),
     templateVersion: optionalFiniteNumber(record.templateVersion),
     ...parseSeatFieldsFromIndexEntry(record),
+    // BOTH index legs (brick dce67687): the projection leg is `toSessionIndexEntry`'s `persistFailure`.
+    persistFailure: parseRecordPersistFailure(record.persistFailure),
   };
 }
 
@@ -853,6 +866,8 @@ export function toSessionIndexEntry(record: SessionRecord, fileName: string): Se
     templateSlug: record.template?.slug,
     templateVersion: record.template?.version,
     ...seatFieldsToIndexEntry(record),
+    // BOTH index legs (brick dce67687): the parse leg is `parseIndexEntry`'s `persistFailure`.
+    persistFailure: record.persistFailure,
   };
 }
 

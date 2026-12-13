@@ -116,6 +116,13 @@ export const RECORD_FIELD_PLAN = {
   holderOrdinal: { persisted: true },
   holderActive: { persisted: true },
   parentSeatId: { persisted: true },
+  persistFailure: {
+    persisted: false,
+    reason:
+      "brick dce67687 D2: the `persist_failure` mark is written ONLY by the raw-patch marker writer " +
+      "(`writePersistFailureOnFreshRecord`); serializeSessionRecordForDisk never emits it, so every " +
+      "successful ordinary write clears it. Not surviving this round trip IS the design.",
+  },
   // A-65: a SYMBOL key, so `Object.keys(RECORD_FIELD_PLAN)` (what the round-trip guard walks) never lists it.
   // Its own guarantee is `test/unknown-top-level-fields.test.ts`: the keys it holds are written back unchanged.
   [UNKNOWN_TOP_LEVEL_FIELDS]: {

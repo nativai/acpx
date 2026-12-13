@@ -1,3 +1,4 @@
+import { PERSISTED_KEY_POLICY_VIOLATION_PREFIX } from "../persisted-key-policy.js";
 import { SpawnLedgerError } from "../spawn-ledger.js";
 
 const DEFAULT_LIVE_CHECKPOINT_INTERVAL_MS = 500;
@@ -42,8 +43,6 @@ function reportCheckpointFailure(error: unknown): void {
   );
 }
 
-const KEY_POLICY_VIOLATION_PREFIX = "Persisted key policy violation";
-
 /**
  * Name the failure for what it IS (brick://b8e251eb). This line used to blame "a
  * non-snake_case persisted key" for every failure, and on 2026-10-05 it said so
@@ -60,7 +59,7 @@ export function checkpointFailureCause(error: unknown): string {
   if (error instanceof SpawnLedgerError) {
     return `Cause: SpawnLedgerError ${error.code}.`;
   }
-  if (error instanceof Error && error.message.startsWith(KEY_POLICY_VIOLATION_PREFIX)) {
+  if (error instanceof Error && error.message.startsWith(PERSISTED_KEY_POLICY_VIOLATION_PREFIX)) {
     return "Cause: a non-snake_case persisted key (see src/persisted-key-policy.ts).";
   }
   const name = error instanceof Error ? error.name : typeof error;

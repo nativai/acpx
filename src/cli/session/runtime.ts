@@ -70,6 +70,7 @@ import {
   unregisterAbsorbedDeliveries,
 } from "./absorbed-delivery-registry.js";
 export { InterruptedError, TimeoutError } from "../../async-control.js";
+import { readFile } from "node:fs/promises";
 import { isFableModel } from "../../config/subscription-usage.js";
 import { formatPerfMetric, measurePerf, startPerfTimer } from "../../perf-metrics.js";
 import { refuseFlowDirectSendOutsideItsPod } from "../../pod/direct-send-guard.js";
@@ -173,6 +174,11 @@ import {
   writeSessionRecordAtBoundary,
   type PersistedSessionLifecycle,
 } from "../../session/persistence.js";
+import {
+  armRecordPersistNotice,
+  isRecordPersistError,
+  markRecordPersistAuthority,
+} from "../../session/persistence/persist-health.js";
 import { refreshSeatNameTurnFlag } from "../../session/seat-display-name.js";
 import { withoutSettingsFlags } from "../../session/settings-binding.js";
 import {
@@ -192,6 +198,7 @@ import {
   type PermissionPolicy,
   type PromptInput,
   type RunPromptResult,
+  type SessionAcpxState,
   SessionRecord,
   type SessionNotification,
   SessionSendResult,
@@ -655,7 +662,7 @@ function readSteerBoundaryUuid(
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-function deliveryErrorFrom(error: unknown): DeliveryEventError {
+export function deliveryErrorFrom(error: unknown): DeliveryEventError {
   // P1 (brick e9f71106, ruling row (a), sub-HoD decision A 2026-11-28; O-7): the Pi owner refused to start
   // because the box's Pi session store cannot be written. pi was never spawned, so the prompt never reached the
   // model: that is the CONTRACTED turn-start terminal (`turnStartTerminals`, not delivered, resend-safe,
@@ -674,6 +681,19 @@ function deliveryErrorFrom(error: unknown): DeliveryEventError {
       detailCode: QUEUE_TURN_START_FAILED_DETAIL_CODE,
     };
   }
+  // Brick dce67687 D4: the recipient could not WRITE ITS RECORD — the in-turn start write, or an injected
+  // prompt's User row — so the prompt never reached the model. Same contracted terminal as the refusal
+  // above: atrium tells the sender ("could not be delivered … NOT received"), where the plain `failed`
+  // with `detailCode: ""` this used to be told nobody. ⚠️ It is the chokepoint's MARK that decides
+  // (`persist-health.ts`), never the wording: a plain Error carrying the same text is not a failed write.
+  const persistError = recordPersistErrorOf(error);
+  if (persistError !== undefined) {
+    return {
+      code: 0,
+      message: `${QUEUE_TURN_START_FAILED_MESSAGE}: ${describeTurnStartError(persistError)}`,
+      detailCode: QUEUE_TURN_START_FAILED_DETAIL_CODE,
+    };
+  }
   const normalized = normalizeOutputError(error, { origin: "runtime" });
   return {
     code: normalized.acp?.code ?? 0,
@@ -683,6 +703,48 @@ function deliveryErrorFrom(error: unknown): DeliveryEventError {
       ? { effectiveAccount: normalized.effectiveAccount.effectiveAccount }
       : {}),
   };
+}
+
+/**
+ * Brick dce67687 (HoD call A) — THE END-TO-END LEVER, TEST-ONLY: `ACPX_TEST_PERSIST_POISON_FILE` names a file of
+ * record ids (whitespace-separated), re-read at EVERY turn load. A listed session's record is loaded with the
+ * 2026-09-08 camelCase key IN MEMORY — the only form the real failure takes (the serializer can never write it to
+ * disk), so every write of that turn throws. Unset, unreadable, or not listing this id: a no-op. Delist ⇒ the next
+ * turn loads clean and heals. Never set it on a box. Rows: `test/record-persist-failure-cli.test.ts`.
+ */
+export async function applyTestPersistPoison(
+  record: SessionRecord,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  const file = env.ACPX_TEST_PERSIST_POISON_FILE;
+  if (!file) {
+    return;
+  }
+  const ids = await readFile(file, "utf8").then(
+    (text) => text.split(/\s+/),
+    (): string[] => [],
+  );
+  if (ids.includes(record.acpxRecordId)) {
+    const poison = { cacheRead: 1 } as unknown as NonNullable<
+      SessionAcpxState["cost_units"]
+    >[number];
+    record.acpx = { ...record.acpx, cost_units: [...(record.acpx?.cost_units ?? []), poison] };
+  }
+}
+
+/**
+ * The error that escaped a locked record write: the error itself, or its `.cause` one level down.
+ * ⚠️ Never looked through `SessionMaterialisationError`: a failed wake keeps its own contracted code.
+ */
+function recordPersistErrorOf(error: unknown): unknown {
+  if (isRecordPersistError(error)) {
+    return error;
+  }
+  if (error instanceof SessionMaterialisationError || error === null || typeof error !== "object") {
+    return undefined;
+  }
+  const cause = (error as { cause?: unknown }).cause;
+  return isRecordPersistError(cause) ? cause : undefined;
 }
 
 /** `PiSessionStoreUnwritableError` itself, or as the one error a first wake's materialisation wrapped. */
@@ -2683,6 +2745,15 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
   const record = await measurePerf("session.resolve_prompt_record", async () => {
     return await resolveSessionRecord(options.sessionRecordId);
   });
+  // HoD call B: this turn's record is the one whose successful write clears `persist_failure`.
+  markRecordPersistAuthority(record);
+  await applyTestPersistPoison(record);
+  // Brick dce67687 D5 b — a record that still carries the `persist_failure` mark (an earlier owner's
+  // episode) arms the agent's one-off ⟦RECORD-NOT-SAVED⟧ line. HERE, before this turn's first write
+  // clears the mark; if the writes still fail, no prompt goes out and the line waits for the one that does.
+  if (record.persistFailure !== undefined) {
+    armRecordPersistNotice(record.acpxRecordId, record.persistFailure);
+  }
 
   // Fail-loud on send-to-closed. `closed` is user intent (UI-authored); once
   // set, prompts are rejected until the user explicitly reopens the session

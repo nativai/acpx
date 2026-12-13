@@ -15,6 +15,7 @@ import { normalizeRuntimeSessionId } from "../runtime-session-id.js";
 import { rememberSessionDurableOptionsBaseline } from "./durable-options-merge.js";
 import { rememberSessionMetadataBaseline } from "./metadata-merge.js";
 import { rememberSessionModelBaseline } from "./model-merge.js";
+import { parseRecordPersistFailure } from "./persist-failure.js";
 import { parseSeatFieldsFromPersistedRecord } from "./seat-fields.js";
 import { parsePersistedActor } from "./template-actor.js";
 
@@ -1520,6 +1521,10 @@ export const KNOWN_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
   "holder_active",
   "parent_seat_id",
   "imported_from",
+  // Brick dce67687 D2: KNOWN, so the A-65 carrier never puts it back — `serializeSessionRecordForDisk` does
+  // not emit it, so the first successful ordinary write drops the mark by construction. ⚠️ Remove it from
+  // here and a healed record keeps showing "not saving" forever (`test/record-persist-failure.test.ts` G2).
+  "persist_failure",
 ]);
 
 /**
@@ -1701,6 +1706,8 @@ export function parseSessionRecord(raw: unknown): SessionRecord | null {
   }
 
   const unknownFields = unknownTopLevelFieldsOf(record);
+  // Brick dce67687 D2 — lenient: a malformed mark reads as none and never rejects the record.
+  const persistFailure = parseRecordPersistFailure(record.persist_failure);
 
   const parsedRecord = rememberSessionModelBaseline(
     rememberSessionMetadataBaseline({
@@ -1753,6 +1760,7 @@ export function parseSessionRecord(raw: unknown): SessionRecord | null {
       importedFrom: recordMetadata.importedFrom,
       template: parseTemplateState(record.template),
       ...seatFields,
+      ...(persistFailure === undefined ? {} : { persistFailure }),
       ...(unknownFields === undefined ? {} : { [UNKNOWN_TOP_LEVEL_FIELDS]: unknownFields }),
     }),
   );

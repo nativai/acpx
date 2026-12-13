@@ -56,6 +56,10 @@ import type { DepthProjection } from "../src/session/depth-projection.js";
 import { sessionEventActivePath } from "../src/session/event-log.js";
 import { listSessionEvents } from "../src/session/events.js";
 import { writeSessionRecord } from "../src/session/persistence.js";
+import {
+  awaitPersistFailureMarkersForTesting,
+  takeRecordPersistNotice,
+} from "../src/session/persistence/persist-health.js";
 import { connectSocket, nextJsonLine } from "./queue-test-helpers.js";
 import { makeSessionRecord, sessionFilePath, withTempHome } from "./runtime-test-helpers.js";
 
@@ -401,5 +405,158 @@ test("b8e251eb F2: a re-drive of a message whose first attempt never reached the
     assert.equal(mock.promptCalls(), 1, "the re-drive delivered it");
     // On the unrepaired base: 2.
     assert.equal(await userRowsFor(home, sessionId), 1, "one message id, one User row");
+  });
+});
+
+// ─── brick dce67687 G4a — A RECIPIENT WHOSE RECORD CANNOT BE PERSISTED TELLS THE SENDER ──────────────
+// The 2026-09-22 shape: the recipient's record carries a camelCase key (here the 2026-09-08 one,
+// `acpx.cost_units[].cacheRead`), so EVERY record write throws `Persisted key policy violation`. The
+// first unconditional write of a turn is the live checkpoint INSIDE the turn-owning try, so the
+// turn-start fallback above (pre-try window) does not fire; the catch wrote `failed` with
+// `detailCode: ""`, which atrium does not treat as a definitive give-up — the sender was never told.
+// The fix maps an error that escaped the locked record write to the contracted
+// QUEUE_TURN_START_FAILED terminal. ⚠️ THE FIXTURE MUST BE BOUND TO ITS ACCOUNT: an unbound record
+// writes BEFORE the try (`bindRecordToDefaultAccount`), which the b8e251eb rows already cover, and a
+// row that fails there proves nothing about this window — the precondition below pins it.
+const PLANTED_KEY_PATH = /acpx\.cost_units\S*cacheRead/;
+
+async function plantCamelCaseCostUnit(home: string, sessionId: string): Promise<void> {
+  const file = sessionFilePath(home, sessionId);
+  const raw = JSON.parse(await fs.readFile(file, "utf8")) as { acpx?: Record<string, unknown> };
+  raw.acpx = { ...raw.acpx, cost_units: [{ cacheRead: 1 }] };
+  await fs.writeFile(`${file}.plant.tmp`, `${JSON.stringify(raw)}\n`, "utf8");
+  await fs.rename(`${file}.plant.tmp`, file);
+}
+
+async function runAcceptedTaskOnRecord(
+  prefix: string,
+  options: { plant: boolean },
+): Promise<{ events: DeliveryParams[]; stderr: string; promptCalls: number; thrown: unknown }> {
+  let result: { events: DeliveryParams[]; stderr: string; promptCalls: number; thrown: unknown };
+  await withAcceptedNoWaitTask(prefix, async ({ home, sessionId, task }) => {
+    if (options.plant) {
+      await plantCamelCaseCostUnit(home, sessionId);
+    }
+    const mock = makeMockClient(async () => ({ stopReason: "end_turn" }));
+    let thrown: unknown;
+    const { stderr } = await captureStderr(async () => {
+      try {
+        await runQueuedTask(sessionId, [task], {
+          sharedClient: mock.client,
+          suppressSdkConsoleErrors: true,
+        });
+      } catch (error) {
+        thrown = error;
+      }
+    });
+    // The persist_failure mark is written fire-and-forget: let it land inside this temp home.
+    await awaitPersistFailureMarkersForTesting();
+    result = {
+      events: await deliveryEvents(sessionId),
+      stderr,
+      promptCalls: mock.promptCalls(),
+      thrown,
+    };
+  });
+  return result!;
+}
+
+test("dce67687 G4a: a recipient whose record write fails INSIDE the turn, before the prompt is sent, gives the sender ONE QUEUE_TURN_START_FAILED terminal with the policy text and no accepted", async () => {
+  const { events, stderr, promptCalls } = await runAcceptedTaskOnRecord("acpx-dce67687-g4a-", {
+    plant: true,
+  });
+  // The window precondition: the pre-try fallback names itself in owner.log; this row must NOT be
+  // in that window (an unbound fixture would be, and would go green on the unrepaired base).
+  assert.doesNotMatch(stderr, /could not start the turn/, "the failure is in the IN-TRY window");
+  assert.equal(promptCalls, 0, "nothing reached the model");
+  assert.equal(
+    events.length,
+    1,
+    `exactly one delivery event, and no \`accepted\`; got ${JSON.stringify(events)}`,
+  );
+  assert.equal(events[0].phase, "failed");
+  // On the unrepaired base (e89a815f) this is "" — failed, not definitive, sender never told.
+  assert.equal(events[0].error.detailCode, QUEUE_TURN_START_FAILED_DETAIL_CODE);
+  assert.ok(
+    events[0].error.message.startsWith(`${QUEUE_TURN_START_FAILED_MESSAGE}: `),
+    events[0].error.message,
+  );
+  assert.match(events[0].error.message, /Persisted key policy violation/);
+  assert.match(events[0].error.message, PLANTED_KEY_PATH);
+});
+
+test("dce67687 G4a control: the same record without the planted key is accepted, then done", async () => {
+  const { events, promptCalls } = await runAcceptedTaskOnRecord("acpx-dce67687-g4a-ctl-", {
+    plant: false,
+  });
+  assert.equal(promptCalls, 1);
+  assert.deepEqual(
+    events.map((event) => event.phase),
+    ["accepted", "done"],
+    JSON.stringify(events),
+  );
+});
+
+// brick dce67687 G4a, the mark half: the same in-try failure leaves the `persist_failure` mark on the
+// recipient's record — what atrium's row chip and parent notice read.
+test("dce67687 G4a: the failing recipient's record carries persist_failure{key_policy} after the refused turn", async () => {
+  await withAcceptedNoWaitTask("acpx-dce67687-g4a-mark-", async ({ home, sessionId, task }) => {
+    await plantCamelCaseCostUnit(home, sessionId);
+    const mock = makeMockClient(async () => ({ stopReason: "end_turn" }));
+    await captureStderr(async () => {
+      await runQueuedTask(sessionId, [task], {
+        sharedClient: mock.client,
+        suppressSdkConsoleErrors: true,
+      }).catch(() => {});
+    });
+    await awaitPersistFailureMarkersForTesting();
+    const raw = JSON.parse(await fs.readFile(sessionFilePath(home, sessionId), "utf8")) as {
+      persist_failure?: { cause?: string; failures?: number; detail?: string };
+    };
+    assert.equal(raw.persist_failure?.cause, "key_policy", JSON.stringify(raw.persist_failure));
+    assert.equal(raw.persist_failure?.failures, 1, "one refused turn is ONE window");
+    assert.match(raw.persist_failure?.detail ?? "", PLANTED_KEY_PATH);
+  });
+});
+
+// brick dce67687 G5 b — the production shape of D5 b: a record that still carries the mark from an
+// earlier owner's episode (the poison already removed) is served by a real queue owner. The turn's
+// writes succeed and drop the mark, and the agent's next prompt is armed with ⟦RECORD-NOT-SAVED⟧.
+test("dce67687 G5 b: a turn on a record LOADED with persist_failure clears the mark and arms ⟦RECORD-NOT-SAVED⟧ once", async () => {
+  await withAcceptedNoWaitTask("acpx-dce67687-g5b-", async ({ home, sessionId, task }) => {
+    const file = sessionFilePath(home, sessionId);
+    const raw = JSON.parse(await fs.readFile(file, "utf8")) as Record<string, unknown>;
+    raw.persist_failure = {
+      since: "2026-12-12T10:00:00.000Z",
+      last_failure_at: "2026-12-12T10:00:06.000Z",
+      failures: 2,
+      cause: "key_policy",
+      detail: "acpx.cost_units.0.cacheRead",
+    };
+    await fs.writeFile(`${file}.plant.tmp`, `${JSON.stringify(raw)}\n`, "utf8");
+    await fs.rename(`${file}.plant.tmp`, file);
+    assert.equal(takeRecordPersistNotice(sessionId), undefined, "nothing armed before the turn");
+
+    const mock = makeMockClient(async () => ({ stopReason: "end_turn" }));
+    await captureStderr(
+      async () =>
+        await runQueuedTask(sessionId, [task], {
+          sharedClient: mock.client,
+          suppressSdkConsoleErrors: true,
+        }),
+    );
+    assert.deepEqual(
+      (await deliveryEvents(sessionId)).map((event) => event.phase),
+      ["accepted", "done"],
+      "the turn ran",
+    );
+    const after = JSON.parse(await fs.readFile(file, "utf8")) as Record<string, unknown>;
+    assert.equal(after.persist_failure, undefined, "the turn's first write dropped the mark");
+    const line = takeRecordPersistNotice(sessionId);
+    assert.match(
+      line ?? "",
+      /^⟦RECORD-NOT-SAVED⟧ Between 2026-12-12T10:00:00\.000Z and 2026-12-12T10:00:06\.000Z/,
+    );
+    assert.equal(takeRecordPersistNotice(sessionId), undefined, "delivered once");
   });
 });

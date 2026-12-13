@@ -25,6 +25,7 @@ import {
 } from "../../spawn-ledger.js";
 import type {
   PersistedActor,
+  RecordPersistFailure,
   SessionAcpxState,
   SessionListing,
   SessionMessage,
@@ -81,6 +82,12 @@ import {
 } from "./metadata-merge.js";
 import { mergeRecordPinnedModelForPersist, rememberSessionModelBaseline } from "./model-merge.js";
 import { parseSessionRecord } from "./parse.js";
+import { mergeRecordPersistFailure, parseRecordPersistFailure } from "./persist-failure.js";
+import {
+  hasRecordPersistAuthority,
+  noteRecordPersistFailure,
+  noteRecordPersistSuccess,
+} from "./persist-health.js";
 import {
   RECORD_LOCK_LOST_ATTEMPTS,
   RecordLockLostError,
@@ -341,6 +348,8 @@ function matchesAgentIdentity(
 export type PersistedSessionLifecycle = {
   /** The record's unknown top-level keys as they stand on disk (A-65, C3.5 (iv)); see `unknownFieldsForWrite`. */
   unknownTopLevelFields?: Readonly<Record<string, unknown>>;
+  /** Brick dce67687 — the `persist_failure` mark on disk; a non-owner write carries it (`markForWrite`). */
+  persistFailure?: RecordPersistFailure;
   closed: boolean | undefined;
   closedAt: string | undefined;
   /** The monotonicity guard's warrant for a closed:true->false transition —
@@ -407,6 +416,7 @@ export async function readPersistedLifecycle(
     }
     return {
       unknownTopLevelFields: parsed[UNKNOWN_TOP_LEVEL_FIELDS],
+      persistFailure: parsed.persistFailure,
       closed: parsed.closed,
       closedAt: parsed.closedAt,
       reopenedAt: parsed.reopenedAt,
@@ -1258,6 +1268,25 @@ function unknownFieldsForWrite(
   return fresh === undefined ? record[UNKNOWN_TOP_LEVEL_FIELDS] : fresh.unknownTopLevelFields;
 }
 
+/** Brick dce67687, HoD call B: a turn's own write clears the mark; every other write carries the disk's. */
+function markForWrite(
+  authoritative: boolean,
+  fresh: PersistedSessionLifecycle | undefined,
+): RecordPersistFailure | undefined {
+  return authoritative ? undefined : fresh?.persistFailure;
+}
+
+/** The carried mark back on the serialized record (the serializer never emits `persist_failure` itself). */
+function withCarriedMark(
+  persisted: Record<string, unknown>,
+  mark: RecordPersistFailure | undefined,
+): Record<string, unknown> {
+  if (mark !== undefined) {
+    persisted.persist_failure = mark;
+  }
+  return persisted;
+}
+
 async function writeSessionRecordInternal(
   record: SessionRecord,
   options: {
@@ -1310,7 +1339,12 @@ async function writeSessionRecordInternal(
       logThrough: options.logThrough,
       mode: options.messageWrite ?? "own",
     };
-    await retryOnLostRecordLock(file, () =>
+    // 🛑 BRICK dce67687 D1 — this write's outcome is NOTED by `noteLockedWriteOutcome` below, the one
+    // place every record write passes: a throw from this locked region schedules the session's
+    // `persist_failure` mark (D2) and marks the error for the delivery mapper (D4), then the SAME error
+    // object is rethrown. Do not wrap it, and do not move the noting into a caller.
+    const authoritative = hasRecordPersistAuthority(record);
+    const lockedWrite = retryOnLostRecordLock(file, () =>
       withRecordFileLock(file, async (lock) => {
         // 🛑 THE DISK READ THAT EVERY MERGE BELOW USES IS TAKEN HERE — AFTER THE MESSAGES-LOG FLUSH,
         // IMMEDIATELY BEFORE THE TEMP-WRITE + RENAME — AND THAT PLACEMENT IS THE FIX (brick eb4c8d06).
@@ -1413,14 +1447,26 @@ async function writeSessionRecordInternal(
         // Only a spawn-owned record (metadata.spawn_key) opens the spawn ledger; every other
         // record write stays off SQLite entirely.
         const ledger = openSpawnLedgerForRecord(record.metadata, sessionDir);
+        // Brick dce67687 D2 (amended, HoD call B) ⚠️ — ONLY A TURN'S OWN RECORD WRITE CLEARS THE MARK (the
+        // record `runSessionPrompt` loaded, `markRecordPersistAuthority`); every other write — another
+        // process's, or the owner's idle drain writing back a copy it read from disk — carries it over, set on THIS object because the index entry below
+        // is projected from memory, not disk. Do not "simplify" this into clear-always: atrium's CLI
+        // pre-submit write is a healthy process, so it would erase the mark before the owner loads it (no
+        // ⟦RECORD-NOT-SAVED⟧ after a recycle) and the row would read healthy while the owner still fails.
+        // `test/record-persist-failure-cli.test.ts` holds both. Harmless when this write fails: the mark's
+        // writer reads the disk, never this object.
+        record.persistFailure = markForWrite(authoritative, freshPersisted);
         try {
           // The snake_case key policy is asserted INSIDE serializeSessionRecordForDisk
           // (brick://48aca560) so test fixtures cannot bypass it; do not re-walk here.
-          const persistedRecord = serializeSessionRecordForDisk(record, {
-            messages: "split-tail",
-            inlineMessages,
-            unknownTopLevelFields: unknownFieldsForWrite(record, freshPersisted),
-          });
+          const persistedRecord = withCarriedMark(
+            serializeSessionRecordForDisk(record, {
+              messages: "split-tail",
+              inlineMessages,
+              unknownTopLevelFields: unknownFieldsForWrite(record, freshPersisted),
+            }),
+            record.persistFailure,
+          );
 
           // The temp name must be unique PER CALL, not per millisecond: two writes
           // from this process in the same millisecond used to build the identical
@@ -1441,6 +1487,8 @@ async function writeSessionRecordInternal(
         }
       }),
     );
+    // Before the index half: an index failure is not a record failure.
+    await noteLockedWriteOutcome(record.acpxRecordId, lockedWrite, authoritative);
 
     await updateIndexForWrittenRecord(sessionDir, record, path.basename(file), options);
     rememberSessionMetadataBaseline(record);
@@ -1527,6 +1575,94 @@ export async function writeCloseScalarsOnFreshRecord(
     preserveLifecycle: false,
   });
   return hydrated;
+}
+
+/**
+ * Brick dce67687 D1 — THE ONE PLACE A RECORD WRITE'S OUTCOME IS NOTED (`writeSessionRecordInternal`'s locked
+ * region, which every exported write entry point funnels through). A throw schedules the `persist_failure`
+ * mark and marks the error for the delivery mapper, then rethrows the SAME object — `instanceof
+ * SpawnLedgerError`, `code` and message checks downstream keep matching; a success closes any open episode.
+ * Every silent miss so far was a call site that forgot to report (`live-checkpoint.ts`): none is asked to.
+ */
+async function noteLockedWriteOutcome(
+  recordId: string,
+  lockedWrite: Promise<void>,
+  authoritative: boolean,
+): Promise<void> {
+  try {
+    await lockedWrite;
+  } catch (error) {
+    noteRecordPersistFailure(recordId, error, writePersistFailureOnFreshRecord);
+    throw error;
+  }
+  // HoD call B, as measured: a non-turn write succeeding proves nothing about the turn — the owner's idle
+  // drain re-writes a copy it read from disk while every turn write still fails — so only a turn's write
+  // closes the episode.
+  if (authoritative) {
+    noteRecordPersistSuccess(recordId);
+  }
+}
+
+/**
+ * Brick dce67687 D2 — PUT THE `persist_failure` MARK ON THE RECORD AS IT STANDS ON DISK, by a raw patch:
+ * read the raw JSON under the record's lock, set (merge) the one key, write it back. Every other field
+ * goes back exactly as it is on disk — the last good state.
+ *
+ * ⚠️ NEVER ROUTE THIS THROUGH `serializeSessionRecordForDisk` / `writeSessionRecordInternal`. Re-serializing
+ * the in-memory record is precisely what is failing (a key-policy poison throws there every time); the raw
+ * patch skips the policy walk, and the ledger does not re-check it, so the mark lands for that class.
+ *
+ * Skips, and writes nothing, when: this process recorded a successful write after the failure the mark
+ * was scheduled for (`isSuperseded`, asked under the lock — a slow mark must not land on a healthy
+ * record); there is no hot record file (archived or deleted — never re-create one); or the file is not a
+ * record acpx parses. Called fire-and-forget by `persist-health.ts`, at most one in flight per session.
+ */
+export async function writePersistFailureOnFreshRecord(
+  acpxRecordId: string,
+  failure: RecordPersistFailure,
+  isSuperseded: () => boolean,
+): Promise<void> {
+  const sessionDir = sessionBaseDir();
+  const file = sessionFilePath(acpxRecordId);
+  let written: SessionRecord | undefined;
+  await retryOnLostRecordLock(file, () =>
+    withRecordFileLock(file, async (lock) => {
+      written = undefined;
+      if (isSuperseded()) {
+        return;
+      }
+      let text: string;
+      try {
+        text = await fs.readFile(file, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          return;
+        }
+        throw error;
+      }
+      const raw = JSON.parse(text) as DiskRecord & { persist_failure?: unknown };
+      raw.persist_failure = mergeRecordPersistFailure(
+        parseRecordPersistFailure(raw.persist_failure),
+        failure,
+      );
+      const parsed = parseSessionRecord(raw);
+      if (!parsed) {
+        return;
+      }
+      const ledger = openSpawnLedgerForRecord(parsed.metadata, sessionDir);
+      try {
+        await persistRecordFile(file, raw, ledger, lock);
+      } finally {
+        ledger?.close();
+      }
+      written = parsed;
+    }),
+  );
+  if (written !== undefined) {
+    await updateIndexForWrittenRecord(sessionDir, written, path.basename(file), {
+      preserveLifecycle: false,
+    });
+  }
 }
 
 async function persistRecordFile(
