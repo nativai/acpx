@@ -24,6 +24,10 @@ import { seatFieldsToIndexEntry } from "./persistence/seat-fields.js";
 import { findHolderlessSeats, reapHolderlessSeats } from "./persistence/seat-holderless.js";
 import { locateSeatStore, sessionDirOfSeatStorePath } from "./persistence/seat-store-location.js";
 import {
+  type QuarantinedSeatNames,
+  readQuarantinedSeatNames,
+} from "./persistence/seat-store-salvage.js";
+import {
   backfillSeatRow,
   fillSeatActiveHolder,
   fillSeatBrickLink,
@@ -206,6 +210,17 @@ export type SeatBackfillReport = {
   /** Seats that take a legacy name because they have none (dry run: would take;
    * apply: did — a fresh mint carrying the name counts). */
   seatsTakingName: number;
+  /**
+   * Brick e938ca7a: of `seatsTakingName`, the seats whose name comes from a QUARANTINED copy
+   * of the store (`<store>.corrupt-*` beside it) — the malformed-store advice's rebuild, where
+   * that copy is the only place the names still are. Dry run: would take; apply: did.
+   */
+  seatsTakingQuarantinedName: number;
+  /** Brick e938ca7a: every quarantined store copy read, newest first, with how many seats in
+   * this run take their name from it. Identical on a dry run and an apply. */
+  quarantinedStoreCopies: { file: string; seatsNamed: number }[];
+  /** Brick e938ca7a: quarantined copies that could not be read — skipped, never fatal. */
+  quarantinedStoreCopiesUnreadable: { file: string; message: string }[];
   /** Seats whose own name differs from a holder record's legacy name, or whose
    * holders disagree: the SEAT wins (it is the display truth), the case is LISTED
    * by id and the record's different name is dropped with the field. */
@@ -401,6 +416,8 @@ type SeatPlan = {
    * `fillSeatName` writes it).
    */
   takenName: string | undefined;
+  /** Brick e938ca7a: the quarantined store copy `takenName` was salvaged from, when it was. */
+  takenNameFrom: string | undefined;
   /** The name the seat has, or takes, and keeps. */
   seatName: string | undefined;
   /** Holders whose legacy name differs from the name the seat ends up with. */
@@ -549,7 +566,12 @@ function brickLinkFromHolders(members: readonly RecordPlan[]): SeatBrickLink | u
   return ref === undefined ? undefined : { ref, validated: false };
 }
 
-function planSeatRow(seatId: string, members: readonly RecordPlan[], now: string): SeatRecord {
+function planSeatRow(
+  seatId: string,
+  members: readonly RecordPlan[],
+  now: string,
+  name: string | undefined,
+): SeatRecord {
   const holder = activeHolderFor(members);
   return {
     seatId,
@@ -557,7 +579,7 @@ function planSeatRow(seatId: string, members: readonly RecordPlan[], now: string
     activeHolderId: holder?.record.acpxRecordId ?? null,
     nextOrdinal: Math.max(...members.map((member) => member.holderOrdinal)) + 1,
     closedAt: null,
-    name: recordNameFromHolders(members),
+    name,
     brickId: brickLinkFromHolders(members),
     favorite: favoriteFromHolders(members),
     // A backfilled seat has no level of its own yet: the default (brick 4f3fa88c).
@@ -853,21 +875,46 @@ function groupBySeat(plans: readonly RecordPlan[]): Map<string, RecordPlan[]> {
   return bySeat;
 }
 
-/** D-NAME-HARD-MIGRATION, per seat: the name it takes (only when it has none), the name it
- * ends up with, and the holders whose record name differs from that — the SEAT wins. */
+/**
+ * D-NAME-HARD-MIGRATION, per seat: the name it takes (only when it has none), the name it
+ * ends up with, and the holders whose record name differs from that — the SEAT wins.
+ *
+ * Brick e938ca7a — the name a seat with none takes comes, in order, from (a) a QUARANTINED
+ * copy of the store beside it (`readQuarantinedSeatNames`), then (b) its holders' legacy
+ * record names. (a) is first because after the name migration records carry no name: on a
+ * store rebuilt by the malformed-store advice the quarantined copy is the ONLY place the
+ * names still are, and without it every rebuilt seat comes back nameless. An existing row's
+ * own name still always wins — a quarantine name never overwrites one.
+ */
 function planSeatName(
+  seatId: string,
   seatRow: SeatRecord | undefined,
   members: readonly RecordPlan[],
-): Pick<SeatPlan, "takenName" | "seatName" | "differing"> {
+  quarantined: QuarantinedSeatNames,
+): Pick<SeatPlan, "takenName" | "takenNameFrom" | "seatName" | "differing"> {
   const existingName = seatRow?.name?.trim() || undefined;
-  const takenName = existingName === undefined ? recordNameFromHolders(members) : undefined;
+  const taken = existingName === undefined ? nameToTake(seatId, members, quarantined) : undefined;
+  const takenName = taken?.name;
   const seatName = existingName ?? takenName;
   const differing = members.flatMap((member) =>
     member.recordName !== undefined && member.recordName !== seatName
       ? [{ acpxRecordId: member.record.acpxRecordId, recordName: member.recordName }]
       : [],
   );
-  return { takenName, seatName, differing };
+  return { takenName, takenNameFrom: taken?.from, seatName, differing };
+}
+
+/** The name a seat with none takes, and the quarantined copy it came from (if one did). */
+function nameToTake(
+  seatId: string,
+  members: readonly RecordPlan[],
+  quarantined: QuarantinedSeatNames,
+): { name: string | undefined; from: string | undefined } {
+  const salvaged = quarantined.names.get(seatId);
+  if (salvaged !== undefined) {
+    return { name: salvaged.name, from: salvaged.file };
+  }
+  return { name: recordNameFromHolders(members), from: undefined };
 }
 
 async function planSeats(
@@ -875,15 +922,21 @@ async function planSeats(
   plans: readonly RecordPlan[],
   now: string,
   archivedSeatIds: ReadonlySet<string>,
+  quarantined: QuarantinedSeatNames,
 ): Promise<Map<string, SeatPlan>> {
   const store = await readSeatStore(sessionDir);
   const seatPlans = new Map<string, SeatPlan>();
   // Brick 87497c17: a seat in the ledger is archived with its holder — never planned here.
   const unarchived = plans.filter((plan) => !archivedSeatIds.has(plan.seatId));
   for (const [seatId, members] of groupBySeat(unarchived)) {
-    const row = planSeatRow(seatId, members, now);
     const existing = store.seats.get(seatId);
-    const { takenName, seatName, differing } = planSeatName(store.seats.get(seatId), members);
+    const { takenName, takenNameFrom, seatName, differing } = planSeatName(
+      seatId,
+      existing,
+      members,
+      quarantined,
+    );
+    const row = planSeatRow(seatId, members, now, takenName);
     seatPlans.set(seatId, {
       row,
       needsRow: !existing,
@@ -898,6 +951,7 @@ async function planSeats(
         row.activeHolderId !== null,
       holder: activeHolderFor(members),
       takenName,
+      takenNameFrom,
       seatName,
       differing,
     });
@@ -1311,7 +1365,16 @@ export async function runSeatBackfill(options: SeatBackfillOptions): Promise<Sea
   const archivedSeats = [...groupBySeat(scanned.plans).keys()].filter((seatId) =>
     ledgerSeatIds.has(seatId),
   );
-  const seatPlans = await planSeats(sessionDir, scanned.plans, now().toISOString(), ledgerSeatIds);
+  // Brick e938ca7a: names salvaged from quarantined copies beside the store (the
+  // malformed-store advice keeps one there), read before any leg runs.
+  const quarantined = await readQuarantinedSeatNames((await readSeatStore(sessionDir)).storePath);
+  const seatPlans = await planSeats(
+    sessionDir,
+    scanned.plans,
+    now().toISOString(),
+    ledgerSeatIds,
+    quarantined,
+  );
   // Found BEFORE any leg runs, on the store as it stood: a row this run mints has a
   // record by construction, so the two populations cannot overlap.
   const holderless = await findHolderlessSeats(sessionDir);
@@ -1320,6 +1383,11 @@ export async function runSeatBackfill(options: SeatBackfillOptions): Promise<Sea
 
   const base = {
     ...nameStripBase(scanned, seatPlans),
+    quarantinedStoreCopies: quarantined.files.map((file) => ({
+      file,
+      seatsNamed: [...seatPlans.values()].filter((seat) => seat.takenNameFrom === file).length,
+    })),
+    quarantinedStoreCopiesUnreadable: quarantined.unreadable,
     apply: options.apply,
     sessionDir,
     sweep,
@@ -1347,6 +1415,9 @@ export async function runSeatBackfill(options: SeatBackfillOptions): Promise<Sea
       holderlessSeats: holderless.map((seat) => seat.seatId),
       seatsTakingName: [...seatPlans.values()].filter((seat) => seat.takenName !== undefined)
         .length,
+      seatsTakingQuarantinedName: [...seatPlans.values()].filter(
+        (seat) => seat.takenNameFrom !== undefined,
+      ).length,
       stripped: 0,
       errors,
       backupSuffix: undefined,
@@ -1394,6 +1465,9 @@ export async function runSeatBackfill(options: SeatBackfillOptions): Promise<Sea
     holderMirrorsSet: counts.holderMirrorsSet,
     holderlessSeats: holderlessReaped,
     seatsTakingName: counts.namesTaken.size,
+    seatsTakingQuarantinedName: [...counts.namesTaken].filter(
+      (seatId) => seatPlans.get(seatId)?.takenNameFrom !== undefined,
+    ).length,
     stripped: counts.stripped,
     errors,
     backupSuffix: suffix,

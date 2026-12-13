@@ -379,7 +379,8 @@ function seatRowsMalformedMessage(seatIds: readonly string[], storePath: string)
     `unreadable rows verbatim as a data-loss defence, and such a row may still be ` +
     `hand-recoverable. Only the named row is corrupt — every other row in the file read ` +
     `fine, so there is no need to audit the whole store. Repair: QUARANTINE a copy of ` +
-    `${storePath} (${storePath}.corrupt-<timestamp>, and KEEP it), hand-repair or ` +
+    `${storePath} (${storePath}.corrupt-<timestamp>, and KEEP it beside the store under ` +
+    `that name — the backfill reads seat names back from it), hand-repair or ` +
     `hand-remove the named row, then run \`acpx seats backfill --apply\` for anything left ` +
     `without a row. Do not delete the store to clear this.`
   );
@@ -1043,6 +1044,8 @@ function headlineLines(report: SeatBackfillReport): string[] {
     // apply's own tally. All `0` on the run after the first apply.
     `  records with a legacy name:  ${report.recordsWithLegacyName}`,
     `  seats taking a name:         ${report.seatsTakingName}`,
+    // Brick e938ca7a: of those, the names read back from a quarantined store copy.
+    `  names from quarantined copy: ${report.seatsTakingQuarantinedName}`,
     `  seats already differing:     ${report.seatsDifferingName.length}`,
     `  records to strip:            ${report.recordsToStrip}`,
     `  stripped:                    ${report.stripped}`,
@@ -1095,6 +1098,14 @@ function detailLines(report: SeatBackfillReport): string[] {
     ),
   );
   lines.push(...nameStripLines(report));
+  lines.push(
+    ...report.quarantinedStoreCopies.map(
+      (copy) => `  quarantined store copy read: ${copy.file} (names for ${copy.seatsNamed} seats)`,
+    ),
+    ...report.quarantinedStoreCopiesUnreadable.map(
+      (copy) => `  ⚠ quarantined store copy UNREADABLE, skipped: ${copy.file} (${copy.message})`,
+    ),
+  );
   if (report.backupSuffix !== undefined) {
     lines.push(`  rollback copies:      ${report.backups.length} × *${report.backupSuffix}`);
   }
@@ -2298,7 +2309,10 @@ the store to its exact pre-apply state.
 
 IT REFUSES rather than overwriting:
   - a seats.json that exists and does not parse, or cannot be read. It CANNOT repair
-    corruption; quarantine the file first (the error prints the step).
+    corruption; quarantine the file first (the error prints the step) and keep the
+    quarantined <store>.corrupt-<timestamp> copy beside the store: seat names live only
+    in the store, so the backfill reads each seat's name back from that copy (the report
+    lists every copy it read and "names from quarantined copy: N").
   - an index.json that exists and fails readSessionIndex's all-or-nothing contract.
 Neither refusal writes anything, including the rollback copies.
 

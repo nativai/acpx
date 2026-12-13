@@ -2174,6 +2174,12 @@ export function seatRowMissingMessage(
  *
  * The ABSOLUTE path is spelled out everywhere the operator must act on the file —
  * including the quarantine target — so the step can be pasted (brick `6391b51b`).
+ *
+ * 🛑 THE QUARANTINED COPY MUST STAY BESIDE THE STORE UNDER `<store>.corrupt-*` (brick
+ * e938ca7a). Since the name migration a seat's name lives only on its row, so that copy is
+ * the one place the names survive; the backfill reads them back from it
+ * (`readQuarantinedSeatNames`). Advice that let the copy be moved elsewhere rebuilds every
+ * seat nameless — `test/seat-backfill-quarantine-names.test.ts` runs this advice as printed.
  */
 export function seatStoreUnhealthyMessage(
   fileState: "malformed" | "unreadable",
@@ -2184,10 +2190,14 @@ export function seatStoreUnhealthyMessage(
       `${storePath} EXISTS but its top level does not parse, so no seat in it can be ` +
       `read — this is NOT an empty store and NOT a missing seat. Repair: QUARANTINE the ` +
       `file (rename ${storePath} to ${storePath}.corrupt-<timestamp>, keeping ` +
-      `it — it may hold hand-recoverable rows), THEN put an EMPTY store in its place ` +
+      `it BESIDE the store under that name — seat names live only in that file since the ` +
+      `name migration, and the backfill reads every seat's NAME back from it; it may also ` +
+      `hold hand-recoverable rows), THEN put an ` +
+      `EMPTY store in its place ` +
       `(\`echo '{}' > ${storePath}\` — a store that is simply gone after the migration is refused, ` +
       `never replaced from the legacy file), THEN run \`acpx seats backfill --apply\`, ` +
-      `which rebuilds every row from the session records. Do not delete it, and do not ` +
+      `which rebuilds every row from the session records and takes each seat's name from ` +
+      `the quarantined copy. Do not delete or move the copy, and do not ` +
       `expect the backfill alone to fix this: it refuses to run against a malformed store ` +
       `rather than overwrite one.`
     );
