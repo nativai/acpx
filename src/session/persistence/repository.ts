@@ -1731,6 +1731,82 @@ export async function writePersistFailureOnFreshRecord(
   }
 }
 
+/**
+ * Brick 24023bc1 — `acpx sessions set-metadata <key> <value>`: SET ONE METADATA KEY ON THE RECORD AS IT STANDS ON
+ * DISK, by a raw patch read under the record's lock. Every other field — every other metadata key, the title, the
+ * usage counters, acpx state, unknown keys — goes back exactly as it is on disk at write time. Returns the written
+ * record, hydrated.
+ *
+ * ⚠️ DO NOT ROUTE THIS THROUGH `writeSessionRecord` WITH THE CLI'S EARLY READ (`{ ...record, metadata: {...} }`).
+ * That was the defect: the copy is a new object, so the metadata merge has no baseline and runs "disk ∪ copy, copy
+ * winning", and every field the write path does not merge is serialized from the copy. A key another writer changed
+ * or deleted between the CLI's read and its lock went back to the copy's value, and so did the title. Rows 1-3 of
+ * `test/set-metadata-fresh-record.test.ts` go red on it.
+ *
+ * `record` is the CLI's resolved record, used ONLY for its id and its archive status: an archived record is
+ * refused (`SessionArchivedError`, as the write guard in `writeSessionRecordInternal` refuses it), and a record with
+ * no hot file under the lock is refused with nothing written — never re-created.
+ */
+export async function writeMetadataKeyOnFreshRecord(
+  record: SessionRecord,
+  key: string,
+  value: string,
+): Promise<SessionRecord> {
+  const acpxRecordId = record.acpxRecordId;
+  if (isArchivedRecord(record)) {
+    throw new SessionArchivedError(acpxRecordId);
+  }
+  const sessionDir = sessionBaseDir();
+  const file = sessionFilePath(acpxRecordId);
+  let written: SessionRecord | undefined;
+  await retryOnLostRecordLock(file, () =>
+    withRecordFileLock(file, async (lock) => {
+      written = undefined;
+      let text: string;
+      try {
+        text = await fs.readFile(file, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          throw new AcpxOperationalError(
+            `session ${acpxRecordId} is no longer in the session store (archived or removed); nothing was written`,
+            { outputCode: "RUNTIME", detailCode: "SESSION_NOT_FOUND", origin: "runtime" },
+          );
+        }
+        throw error;
+      }
+      let raw: DiskRecord;
+      try {
+        raw = JSON.parse(text) as DiskRecord;
+      } catch (error) {
+        throw new Error(
+          `session record ${acpxRecordId} is not readable (${(error as Error).message}); nothing was written`,
+          { cause: error },
+        );
+      }
+      raw.metadata = { ...raw.metadata, [key]: value };
+      const parsed = parseSessionRecord(raw);
+      if (!parsed) {
+        throw new Error(`session record ${acpxRecordId} is not readable; nothing was written`);
+      }
+      const ledger = openSpawnLedgerForRecord(parsed.metadata, sessionDir);
+      try {
+        await persistRecordFile(file, raw, ledger, lock);
+      } finally {
+        ledger?.close();
+      }
+      written = parsed;
+    }),
+  );
+  if (!written) {
+    throw new Error(`session record ${acpxRecordId}: set-metadata wrote nothing`);
+  }
+  const hydrated = await hydrateSessionRecordMessages(written);
+  await updateIndexForWrittenRecord(sessionDir, hydrated, path.basename(file), {
+    preserveLifecycle: false,
+  });
+  return hydrated;
+}
+
 async function persistRecordFile(
   file: string,
   raw: DiskRecord,

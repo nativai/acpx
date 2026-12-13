@@ -5,7 +5,6 @@ import {
   PRINCIPAL_METADATA_PREFIX,
 } from "../../session/persistence/principal.js";
 import { SEAT_AUTO_NAME_KEY } from "../../session/seat-display-name.js";
-import type { SessionRecord } from "../../types.js";
 import { isBrickUuid } from "./brick-link.js";
 
 /** Refuses a `metadata` key that breaks the rule, as a usage error (exit 2) naming the key and the rule. */
@@ -62,18 +61,4 @@ export function validateSessionMetadataValue(key: string, value: string): string
     return normalized;
   }
   return trimmed;
-}
-
-/**
- * Update-in-place (per-key) merge of a single metadata entry into a session
- * record. Pure: returns a new record, never mutates the input. Uses the
- * `{ ...existing, ...new }` merge shape so the create and self-apply paths
- * cannot drift; other metadata keys are preserved.
- */
-export function mergeSessionMetadata(
-  record: SessionRecord,
-  key: string,
-  value: string,
-): SessionRecord {
-  return { ...record, metadata: { ...record.metadata, [key]: value } };
 }

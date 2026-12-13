@@ -43,6 +43,7 @@ export {
   sessionBaseDir,
   sessionRecordFileName,
   writeCloseScalarsOnFreshRecord,
+  writeMetadataKeyOnFreshRecord,
   writeSessionRecord,
   writeSessionRecordAtBoundary,
   writeSessionRecordAtBoundaryNow,
