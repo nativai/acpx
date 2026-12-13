@@ -304,3 +304,72 @@ test(
     });
   },
 );
+
+test(
+  "24023bc1 row 7 (positive): a record with NO `metadata` field on disk gets exactly the one key, nothing else changes",
+  { timeout: ROW_TIMEOUT_MS },
+  async () => {
+    await withTempHome("acpx-setmeta-no-metadata-", async (homeDir) => {
+      const id = await newSessionWith(homeDir, {});
+      await withRecordFileLock(recordFile(homeDir, id), async () => {
+        patchRecordFile(homeDir, id, (raw) => {
+          delete raw.metadata;
+        });
+      });
+      const before = readRaw(homeDir, id);
+      assert.equal(Object.hasOwn(before, "metadata"), false, "control: no metadata field on disk");
+
+      const set = await setMetadata(homeDir, id, "task_folder", "/abs");
+      assert.equal(set.code, 0, `${set.stdout}${set.stderr}`);
+      const after = readRaw(homeDir, id);
+      assert.deepEqual(after.metadata, { task_folder: "/abs" });
+      const { metadata: _added, ...rest } = after;
+      assert.deepEqual(rest, before, "every other field is byte-for-byte as before");
+    });
+  },
+);
+
+test(
+  "24023bc1 row 8 (negative): an unreadable record (invalid JSON) is refused, naming the session, and left as it is",
+  { timeout: ROW_TIMEOUT_MS },
+  async () => {
+    await withTempHome("acpx-setmeta-corrupt-", async (homeDir) => {
+      const id = await newSessionWith(homeDir, {});
+      const file = recordFile(homeDir, id);
+      // The corrupt bytes appear in the window, after set-metadata's own (successful) resolve read.
+      await setMetadataAcrossWindowExpectingFailure(homeDir, id, () => {
+        fs.writeFileSync(`${file}.writer-b.tmp`, "{ not json\n");
+        fs.renameSync(`${file}.writer-b.tmp`, file);
+      }).then((result) => {
+        assert.notEqual(result.code, 0, "set-metadata on an unreadable record must fail");
+        assert.match(
+          `${result.stdout}${result.stderr}`,
+          new RegExp(`session record ${id} is not readable .*nothing was written`),
+        );
+      });
+      assert.equal(fs.readFileSync(file, "utf8"), "{ not json\n", "the file bytes are unchanged");
+    });
+  },
+);
+
+/** `setMetadataAcrossWindow` for one `te_j` set whose CLI is EXPECTED to fail: returns its result unasserted. */
+async function setMetadataAcrossWindowExpectingFailure(
+  homeDir: string,
+  id: string,
+  writerB: () => void,
+): Promise<Finished> {
+  const file = recordFile(homeDir, id);
+  const marker = path.join(homeDir, "waiting-fail");
+  let running: Promise<Finished> | undefined;
+  await withRecordFileLock(file, async () => {
+    running = setMetadata(homeDir, id, "te_j", "j-set", {
+      NODE_OPTIONS: `--import=${WAIT_HOOK_URL}`,
+      SETMETA_WAIT_MARKER: marker,
+      SETMETA_LOCK_PATH: `${file}.lock`,
+      SETMETA_RECORD_PATH: file,
+    });
+    await waitUntil("the set-metadata CLI to wait on the record lock", () => fs.existsSync(marker));
+    writerB();
+  });
+  return await (running as Promise<Finished>);
+}

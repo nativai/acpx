@@ -1708,7 +1708,15 @@ export async function writeMetadataKeyOnFreshRecord(
         }
         throw error;
       }
-      const raw = JSON.parse(text) as DiskRecord;
+      let raw: DiskRecord;
+      try {
+        raw = JSON.parse(text) as DiskRecord;
+      } catch (error) {
+        throw new Error(
+          `session record ${acpxRecordId} is not readable (${(error as Error).message}); nothing was written`,
+          { cause: error },
+        );
+      }
       raw.metadata = { ...raw.metadata, [key]: value };
       const parsed = parseSessionRecord(raw);
       if (!parsed) {
