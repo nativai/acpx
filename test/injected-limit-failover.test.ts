@@ -792,7 +792,7 @@ test("a MAIN turn whose first sibling is limited too still writes ONE terminal, 
   );
 });
 
-test("NEGATIVE: a MAIN turn with every sibling exhausted writes exactly ONE failed, carrying the exhaustion", async () => {
+test("NEGATIVE: a MAIN turn with every sibling exhausted writes exactly ONE failed, carrying the exhaustion", async (t) => {
   await withRig(EXHAUSTED, async (rig) => {
     const id = await newSessionOnDefault(rig);
     try {
@@ -806,6 +806,8 @@ test("NEGATIVE: a MAIN turn with every sibling exhausted writes exactly ONE fail
       const diagnosis = await diagnose(rig, id);
       assert.deepEqual(phases.filter(isTerminalPhase), ["failed"], diagnosis);
       const terminal = deliveryFrames(frames, messageId).at(-1);
+      // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
+      t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
       const error = terminal?.error as { detailCode?: unknown; message?: unknown } | undefined;
       assert.equal(error?.detailCode, "all-subscriptions-exhausted", diagnosis);
       // atrium re-queues a failed delivery at the reset on this text (acpx-ui delivery-runner.ts).
@@ -872,7 +874,7 @@ test("CONTROL: a non-limit error on a MAIN turn writes ONE failed, as before, no
 // brick 744f5d4e — the other side of the fix: removing the FALSE `failed` must not swallow a TRUE one.
 // Failover runs, the retry ALSO fails, and the message really is not delivered: exactly one `failed`,
 // written after the last retry's `accepted`, carrying the final error, and no `done`.
-test("TRUE FAILURE: the failed-over retry fails with a non-limit error — ONE failed after the retry's accepted, carrying it", async () => {
+test("TRUE FAILURE: the failed-over retry fails with a non-limit error — ONE failed after the retry's accepted, carrying it", async (t) => {
   await withRig(HEALTHY_TARGET, async (rig) => {
     const id = await newSessionOnDefault(rig);
     try {
@@ -887,6 +889,8 @@ test("TRUE FAILURE: the failed-over retry fails with a non-limit error — ONE f
       assert.ok(!phases.includes("done"), `${JSON.stringify(phases)}\n${diagnosis}`);
       assert.deepEqual(phases, TRUE_FAILURE_PHASES, diagnosis);
       const terminal = deliveryFrames(frames, messageId).at(-1);
+      // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
+      t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
       assert.deepEqual(
         terminal?.error,
         MAIN_NON_LIMIT_FAILED_ERROR,
@@ -903,7 +907,7 @@ test("TRUE FAILURE: the failed-over retry fails with a non-limit error — ONE f
   });
 });
 
-test("TRUE FAILURE: the retry hits the limit too and no sibling is left — ONE failed after the retry's accepted, carrying the exhaustion", async () => {
+test("TRUE FAILURE: the retry hits the limit too and no sibling is left — ONE failed after the retry's accepted, carrying the exhaustion", async (t) => {
   // `weekly-limited-on t` is refused on both `dflt` and `target` (both end in `t`): failover switches
   // to target, target refuses it too, and nothing is left to try.
   await withRig(HEALTHY_TARGET, async (rig) => {
@@ -920,6 +924,8 @@ test("TRUE FAILURE: the retry hits the limit too and no sibling is left — ONE 
       assert.ok(!phases.includes("done"), `${JSON.stringify(phases)}\n${diagnosis}`);
       assert.deepEqual(phases, TRUE_FAILURE_PHASES, diagnosis);
       const terminal = deliveryFrames(frames, messageId).at(-1);
+      // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
+      t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
       const error = terminal?.error as { detailCode?: unknown; message?: unknown } | undefined;
       assert.equal(error?.detailCode, "all-subscriptions-exhausted", diagnosis);
       assert.match(String(error?.message), /^All subscriptions are exhausted or unavailable\./u);

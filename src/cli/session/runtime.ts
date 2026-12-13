@@ -323,7 +323,15 @@ type DeferredInjectedPrompt = {
 // the failover driver until the retry settles, so a failover-classified failure writes NONE: a
 // `failed` followed by the next sibling's `done` would let acpx-ui re-drive a limit-failed message
 // the retry already delivered. `written` reports whether a turn wrote the terminal after all.
-type HeldDeliveryTerminal = { written: boolean };
+// brick 744f5d4e — every MAIN turn of the queue owner carries one too (`runQueuedTurnPart`), shared by
+// the turn and each failover retry of it, so a chain writes ONE terminal per member.
+type HeldDeliveryTerminal = {
+  written: boolean;
+  /** brick 744f5d4e — the first `failed` a turn of the chain held back, exactly as it would have written it. */
+  suppressed?: DeliveryEventError;
+  /** brick 744f5d4e — failover took the chain (`runQueuedTaskFailover` found it eligible). */
+  failoverRan?: boolean;
+};
 
 /**
  * UMQ §22.1 — a batch turn of N >= 2 members failed because the recipient's context could not hold
@@ -2132,18 +2140,24 @@ async function runQueuedTurnPart(
   split: BatchSplitPart | undefined,
 ): Promise<SessionSendResult> {
   const turnStart: TurnStartProgress = { turnOwnsTerminal: false };
+  // brick 744f5d4e — this part's delivery terminal belongs to THIS driver across the whole failover
+  // chain: the turn and every retry of it hold back a failover-classified `failed`
+  // (`appendMainFailedTerminal`), so a message the retry delivers reads `accepted, accepted, done`,
+  // never `accepted, failed, accepted, done` — a `failed` atrium could re-drive.
+  const held: HeldDeliveryTerminal = { written: false };
+  const chainOptions: QueuedTaskRuntimeOptions = { ...options, heldDeliveryTerminal: held };
   try {
     try {
       const lockPolicy = await applyQueuedTaskSubscriptionLockPolicy(
         sessionRecordId,
-        options,
+        chainOptions,
         part,
       );
       return await runSessionPrompt({
         ...buildQueuedTaskRunOptions(
           sessionRecordId,
           part,
-          turnRuntimeOptions(options, lockPolicy),
+          turnRuntimeOptions(chainOptions, lockPolicy),
           outputFormatter,
           turnStart,
           split,
@@ -2157,7 +2171,7 @@ async function runQueuedTurnPart(
       return await runQueuedTaskFailover(
         sessionRecordId,
         part,
-        options,
+        chainOptions,
         outputFormatter,
         error,
         turnStart,
@@ -2172,8 +2186,36 @@ async function runQueuedTurnPart(
         // After the two above, so a task they already terminalized is skipped here.
         terminalizeTurnThatNeverStarted(sessionRecordId, task, error, turnStart);
       }
+      // Last, so every member a writer above terminalized is skipped.
+      writeHeldFailedTerminal(sessionRecordId, part, held, error);
     }
     throw error;
+  }
+}
+
+// brick 744f5d4e — the ONE `failed` of a failover chain no turn of which wrote a terminal. Written only
+// when a turn held its `failed` back (`suppressed`): every other failure keeps whatever terminal it got
+// before. Its content: the turn's own held-back error if failover never ran (byte-identical to what the
+// turn would have written), else the error the chain ended on (`AllSubscriptionsExhaustedError`, a
+// lock block, a retry that never started …) — the deferred path's contract (`retryDeferredInjectedPrompt`).
+// ⚠️ DO NOT DROP THE `suppressed` GATE to "make sure every failure gets a terminal": a pre-submit refusal
+// (`isPreSubmitTerminalError`) deliberately writes none, and this would invent one for it.
+function writeHeldFailedTerminal(
+  sessionRecordId: string,
+  part: QueueTask[],
+  held: HeldDeliveryTerminal,
+  error: unknown,
+): void {
+  if (held.written || held.suppressed === undefined) {
+    return;
+  }
+  const terminalError = held.failoverRan ? deliveryErrorFrom(error) : held.suppressed;
+  for (const task of part) {
+    if (task.terminalWritten) {
+      continue;
+    }
+    task.terminalWritten = true;
+    appendDeliveryStreamEventSync(sessionRecordId, task, "failed", terminalError);
   }
 }
 
@@ -2566,6 +2608,9 @@ async function runQueuedTaskFailover(
   if (!record) {
     await mirrorUnrecoveredTerminalTurnError(sessionRecordId, error);
     throw error;
+  }
+  if (options.heldDeliveryTerminal) {
+    options.heldDeliveryTerminal.failoverRan = true;
   }
   let outcome: { result: SessionSendResult; switchedTo: string };
   try {
@@ -3348,11 +3393,21 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
   // The main delivery's `failed` terminal for a turn that failed. brick 901ecf75 — except on a
   // deferred message's retry turn, where a failover-classified failure is the failover driver's to
   // terminalize (`HeldDeliveryTerminal`): the next sibling may still deliver it.
+  // brick 744f5d4e — held back only when failover will take the error (the same gates as
+  // `resolveFailoverRecord`): with failover off the turn writes its own `failed`, byte-identical to
+  // before. `suppressed` keeps the first one held back for the driver, should failover not run after all.
   const appendMainFailedTerminal = async (
     error: unknown,
     deliveryError: DeliveryEventError,
   ): Promise<void> => {
-    if (options.heldDeliveryTerminal !== undefined && classifyFailover(error) !== null) {
+    const held = options.heldDeliveryTerminal;
+    if (
+      held !== undefined &&
+      classifyFailover(error) !== null &&
+      failoverEnabled() &&
+      failoverEnabledForRecord(record)
+    ) {
+      held.suppressed ??= deliveryError;
       return;
     }
     // UMQ §22.1 — the splitter re-runs these members: this attempt terminalizes none of them.
