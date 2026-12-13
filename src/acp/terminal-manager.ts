@@ -15,7 +15,6 @@ import type {
   WaitForTerminalExitRequest,
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
-import { deleteCallerScopedEnv } from "../config/providers.js";
 import { PermissionDeniedError, PermissionPromptUnavailableError } from "../errors.js";
 import { promptForPermission } from "../permission-prompt.js";
 import {
@@ -25,7 +24,7 @@ import {
   type TerminalSpawnCommand,
 } from "../spawn-command-options.js";
 import type { ClientOperation, NonInteractivePermissionPolicy, PermissionMode } from "../types.js";
-import { deleteAgentStrippedCredentialEnv } from "./agent-credential-env.js";
+import { stripAgentInheritedEnv } from "./agent-credential-env.js";
 import { applyFuncnestLimit } from "./shell-recursion-limit.js";
 
 const DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES = 64 * 1024;
@@ -85,7 +84,9 @@ function toCommandLine(command: string, args: string[] | undefined): string {
 // The box API credentials are dropped from the inherited base for the same reason
 // `buildAgentEnvironment` drops them (brick 1dc24c1c): a terminal command is something the
 // AGENT runs, and the queue owner's own environment can still carry a pre-rule snapshot.
-// Like `PORT`, a request that names one explicitly keeps it.
+// Like `PORT`, a request that names one explicitly keeps it. The same holds for the bricks-realm
+// credential, the caller-scoped names and `ACPX_QUEUE_OWNER_PAYLOAD` (brick 21f9228d), all dropped by
+// the shared `stripAgentInheritedEnv` — ACPX_OWNER_LOG alone is deleted again after the request env.
 //
 // ⚠️ LATENT OS BYPASS (P3a §3.9): this env is acpx's own, so it carries the queue owner's `ATRIUM_OS`
 // and PATH, not the session's — `applyAtriumOsEnvironment` is not applied, because no session context
@@ -94,8 +95,9 @@ function toCommandLine(command: string, args: string[] | undefined): string {
 function toEnvObject(env: CreateTerminalRequest["env"]): NodeJS.ProcessEnv {
   const merged: NodeJS.ProcessEnv = { ...process.env };
   delete merged.PORT;
-  deleteAgentStrippedCredentialEnv(merged);
-  deleteCallerScopedEnv(merged);
+  // The shared agent-env strip (brick f705e77a): box credentials, bricks-realm credential, caller-scoped
+  // names, ACPX_QUEUE_OWNER_PAYLOAD (brick 21f9228d) and ACPX_OWNER_LOG — from the inherited base only.
+  stripAgentInheritedEnv(merged);
   // A terminal command is an agent shell too: the queue owner's own env normally carries no FUNCNEST (acpx
   // sets it per adapter spawn), so the adapter-env default does not reach here. Before the request env, so a request-named value wins.
   applyFuncnestLimit(merged);

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { stripAgentInheritedEnv } from "../../acp/agent-credential-env.js";
 import { TimeoutError } from "../../async-control.js";
 import type { ShellActionExecution, ShellActionResult } from "../runtime.js";
 
@@ -40,16 +41,29 @@ function rejectIfShellFailed(
   return undefined;
 }
 
+/**
+ * A flow shell action runs a command a flow author (often an agent) wrote, so its inherited base gets
+ * the shared agent-env strip (brick f705e77a — this spawn used to pass `{...process.env}` untouched,
+ * credentials, `ACPX_QUEUE_OWNER_PAYLOAD` and all). A name the flow sets in `spec.env` wins, as a
+ * terminal request's does in `terminal-manager.ts`.
+ *
+ * `PORT` is deliberately KEPT here, unlike the terminal: the flow runner is the CLI a person or agent
+ * started, not the queue owner carrying acpx-ui's `PORT=3456`; an agent's own env has no `PORT`
+ * (`buildAgentEnvironment` deletes it), so a `PORT` here was set on purpose by whoever ran the flow.
+ */
+export function buildShellActionEnv(specEnv: ShellActionExecution["env"]): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  stripAgentInheritedEnv(env);
+  return { ...env, ...specEnv };
+}
+
 export async function runShellAction(spec: ShellActionExecution): Promise<ShellActionResult> {
   const cwd = spec.cwd ?? process.cwd();
   const args = spec.args ?? [];
   const startMs = Date.now();
   const child = spawn(spec.command, args, {
     cwd,
-    env: {
-      ...process.env,
-      ...spec.env,
-    },
+    env: buildShellActionEnv(spec.env),
     shell: spec.shell,
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
