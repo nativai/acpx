@@ -2197,7 +2197,7 @@ async function runQueuedTurnPart(
 // when a turn held its `failed` back (`suppressed`): every other failure keeps whatever terminal it got
 // before. Its content: the turn's own held-back error if failover never ran (byte-identical to what the
 // turn would have written), else the error the chain ended on (`AllSubscriptionsExhaustedError`, a
-// lock block, a retry that never started …) — the deferred path's contract (`retryDeferredInjectedPrompt`).
+// lock block, a retry that never started …), its message and detailCode verbatim, its code -32603.
 // ⚠️ DO NOT DROP THE `suppressed` GATE to "make sure every failure gets a terminal": a pre-submit refusal
 // (`isPreSubmitTerminalError`) deliberately writes none, and this would invent one for it.
 function writeHeldFailedTerminal(
@@ -2209,7 +2209,7 @@ function writeHeldFailedTerminal(
   if (held.written || held.suppressed === undefined) {
     return;
   }
-  const terminalError = held.failoverRan ? deliveryErrorFrom(error) : held.suppressed;
+  const terminalError = held.failoverRan ? failoverEndedDeliveryError(error) : held.suppressed;
   for (const task of part) {
     if (task.terminalWritten) {
       continue;
@@ -2217,6 +2217,18 @@ function writeHeldFailedTerminal(
     task.terminalWritten = true;
     appendDeliveryStreamEventSync(sessionRecordId, task, "failed", terminalError);
   }
+}
+
+// brick 744f5d4e (HoD decision, 2026-12-13) — a failover-ended main-turn `failed` carries code -32603, for EVERY
+// error the chain can end on. Before this fix each of them reached atrium as the refused turn's -32603 limit
+// `failed`, and atrium re-queues a failed delivery only on -32603 (acpx-ui `delivery-store.ts` limitFailoverRetry,
+// `delivery-runner.ts` isTransientTurnFailure). With it, a true exhaustion behaves there as before: held until the
+// reset when its statuses name one, terminal (sender told) when they do not.
+// ⚠️ DO NOT "ALIGN" THIS WITH `retryDeferredInjectedPrompt`, which writes `deliveryErrorFrom` as is (code 0 for
+// the exhaustion): changing that changes atrium's behaviour for injected messages, which is its own brick.
+// Rows: test/injected-limit-failover.test.ts, the exhausted MAIN-turn rows (code -32603 pinned).
+function failoverEndedDeliveryError(error: unknown): DeliveryEventError {
+  return { ...deliveryErrorFrom(error), code: -32603 };
 }
 
 /**

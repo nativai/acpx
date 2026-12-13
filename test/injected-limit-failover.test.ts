@@ -62,6 +62,12 @@ const EXHAUSTED: ProbeTable = {
   "token-target": { status: 401 },
 };
 
+// Every sibling maxed, with a reset in its usage window: the exhaustion's statuses then name that reset.
+const EXHAUSTED_WITH_RESET: ProbeTable = {
+  "token-dflt": { status: 200, fiveHour: "0.95" },
+  "token-target": { status: 200, fiveHour: "1" },
+};
+
 type Rig = {
   homeDir: string;
   cwd: string;
@@ -808,10 +814,19 @@ test("NEGATIVE: a MAIN turn with every sibling exhausted writes exactly ONE fail
       const terminal = deliveryFrames(frames, messageId).at(-1);
       // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
       t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
-      const error = terminal?.error as { detailCode?: unknown; message?: unknown } | undefined;
+      const error = terminal?.error as
+        | { code?: unknown; detailCode?: unknown; message?: unknown }
+        | undefined;
       assert.equal(error?.detailCode, "all-subscriptions-exhausted", diagnosis);
-      // atrium re-queues a failed delivery at the reset on this text (acpx-ui delivery-runner.ts).
-      assert.match(String(error?.message), /all subscriptions are exhausted/iu, diagnosis);
+      // -32603: atrium classifies a failed delivery as re-queueable only on that code (acpx-ui
+      // delivery-runner.ts isTransientTurnFailure); these statuses name no reset, so there it is terminal.
+      assert.equal(error?.code, -32603, diagnosis);
+      assert.match(
+        String(error?.message),
+        /^All subscriptions are exhausted or unavailable\. target-account \(target\): authentication failed/u,
+        diagnosis,
+      );
+      assert.doesNotMatch(String(error?.message), /resets/u);
       assert.equal(promptFramesWithText(frames, text).length, 1, "no retry was sent anywhere");
       const record = await readRecord(rig, id);
       assert.equal(record.acpx?.session_options?.profile, "dflt", "selection left unchanged");
@@ -926,10 +941,47 @@ test("TRUE FAILURE: the retry hits the limit too and no sibling is left — ONE 
       const terminal = deliveryFrames(frames, messageId).at(-1);
       // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
       t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
-      const error = terminal?.error as { detailCode?: unknown; message?: unknown } | undefined;
+      const error = terminal?.error as
+        | { code?: unknown; detailCode?: unknown; message?: unknown }
+        | undefined;
       assert.equal(error?.detailCode, "all-subscriptions-exhausted", diagnosis);
+      assert.equal(error?.code, -32603, diagnosis);
       assert.match(String(error?.message), /^All subscriptions are exhausted or unavailable\./u);
       assert.equal(promptFramesWithText(frames, text).length, 2, "refused on dflt, then on target");
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+test("NEGATIVE: a MAIN turn exhausted on siblings whose window names a reset — ONE failed, -32603, the reset in its statuses", async (t) => {
+  await withRig(EXHAUSTED_WITH_RESET, async (rig) => {
+    const id = await newSessionOnDefault(rig);
+    try {
+      const messageId = randomUUID();
+      const text = "weekly-limited-on /dflt";
+      const main = await runMainTurn(rig, id, text, messageId);
+      assert.notEqual(main.code, 0, "the caller is told the turn failed");
+
+      const phases = await settledDeliveryPhases(rig, id, messageId);
+      const frames = await readFrames(rig, id);
+      const diagnosis = await diagnose(rig, id);
+      assert.deepEqual(phases, ["accepted", "failed"], diagnosis);
+      const terminal = deliveryFrames(frames, messageId).at(-1);
+      // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
+      t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
+      const error = terminal?.error as
+        | { code?: unknown; detailCode?: unknown; message?: unknown }
+        | undefined;
+      assert.equal(error?.detailCode, "all-subscriptions-exhausted", diagnosis);
+      assert.equal(error?.code, -32603, diagnosis);
+      // The statuses renderer (failover.ts describeUsage / formatReset): `<account> (<id>): N% used, resets HH:MMZ`.
+      assert.match(
+        String(error?.message),
+        /^All subscriptions are exhausted or unavailable\. .*target-account \(target\): 100% used, resets \d{2}:\d{2}Z/u,
+        diagnosis,
+      );
+      assert.equal(promptFramesWithText(frames, text).length, 1, "no retry was sent anywhere");
     } finally {
       await closeSession(rig, id);
     }
