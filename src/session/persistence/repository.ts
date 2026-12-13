@@ -35,6 +35,7 @@ import { UNKNOWN_TOP_LEVEL_FIELDS } from "../../types.js";
 import {
   isArchivedFileCorrupt,
   readArchivedFileVerified,
+  resolveArchivedFile,
   ZstdUnavailable,
 } from "../archive/compressed.js";
 import { sessionArchiveDirFor } from "../archive/paths.js";
@@ -179,8 +180,16 @@ async function resolveArchivedSessionRecord(sessionId: string): Promise<SessionR
     if (isArchivedFileCorrupt(error) || error instanceof ZstdUnavailable) {
       throw error;
     }
-    throw new SessionLookupError(sessionId, path.join(archiveDir, logName), error);
+    throw new SessionLookupError(sessionId, await archivedLogPathFor(archiveDir, logName), error);
   }
+}
+
+/** The archived log file that was read: `<log>` or `<log>.zst` — only the archive's resolver knows which is on disk. */
+async function archivedLogPathFor(archiveDir: string, logName: string): Promise<string> {
+  const resolved = await resolveArchivedFile(archiveDir, logName).catch(() => undefined);
+  return resolved !== undefined && resolved.form !== "absent"
+    ? resolved.path
+    : path.join(archiveDir, logName);
 }
 
 /**

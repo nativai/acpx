@@ -14,15 +14,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test, { mock } from "node:test";
-import { SessionLookupError, SessionNotFoundError } from "../src/errors.js";
+import { SessionLookupError, SessionNotFoundError, SessionResolutionError } from "../src/errors.js";
 import { resolveTargetOutcome } from "../src/pod/target-resolver.js";
 import {
   armTargetVerdict,
   disarmTargetVerdictForTests,
   toldEvents,
 } from "../src/pod/target-verdict.js";
+import { zstNameFor } from "../src/session/archive/compressed.js";
 import { sessionArchiveDirFor } from "../src/session/archive/paths.js";
-import { messagesLogPath } from "../src/session/messages-log.js";
+import { messagesLogFileName, messagesLogPath } from "../src/session/messages-log.js";
 import {
   listSessionIndexEntries,
   listSessionRecordBodies,
@@ -78,11 +79,11 @@ async function makeUnreadable(file: string): Promise<void> {
  * Every `fs.readFile` of `file` fails EIO, as a failing disk would; every other path reads normally. The product imports
  * the same `node:fs/promises` object, so this reaches its reads. Returns the restore.
  */
-function failReadsWithEio(file: string): () => void {
+function failReadsWithEio(...files: string[]): () => void {
   const original = fs.readFile.bind(fs);
   const failing = (async (target: Parameters<typeof fs.readFile>[0], options?: unknown) => {
-    if (target === file) {
-      throw Object.assign(new Error(`EIO: i/o error, read '${file}'`), { code: "EIO" });
+    if (typeof target === "string" && files.includes(target)) {
+      throw Object.assign(new Error(`EIO: i/o error, read '${target}'`), { code: "EIO" });
     }
     return await original(target, options as Parameters<typeof fs.readFile>[1]);
   }) as typeof fs.readFile;
@@ -175,6 +176,76 @@ test("archive leg: an unreadable archived record raises SessionLookupError namin
     assertLookupFailure(await failureOf(() => resolveSessionRecord(id)), file);
   });
 });
+
+// G1: several index matches. The three records share the suffix `SHARED`; no other record in the store ends in it.
+const SHARED = "00000000c0de";
+const SIBLINGS = ["8001", "8002", "8003"].map((part) => `d6cc6af3-0000-4000-${part}-${SHARED}`);
+
+async function seedSiblings(): Promise<string[]> {
+  await writeRecord(sessionBaseDir(), GOOD);
+  for (const id of SIBLINGS) {
+    await writeRecord(sessionBaseDir(), id);
+  }
+  await rebuildSessionIndex(sessionBaseDir(), "test seed");
+  return SIBLINGS.map((id) => path.join(sessionBaseDir(), `${id}.json`));
+}
+
+for (const unreadable of [1, 2]) {
+  test(`index leg, several matches: a suffix matching 3 records with ${unreadable} unreadable raises SessionLookupError — never a resolve, never ambiguous`, async () => {
+    await withTempHome(`acpx-f2-siblings-${unreadable}-`, async () => {
+      const files = await seedSiblings();
+      const failing = files.slice(0, unreadable);
+      const restore = failReadsWithEio(...failing);
+      try {
+        // ⚠️ the unfixed leg dropped the unreadable bodies: with 1 of 3 it said "ambiguous" over the two it could read,
+        // and with 2 of 3 it RESOLVED to the one readable record — possibly the wrong one, at rc 0
+        const error = await failureOf(() => resolveSessionRecord(SHARED));
+        assert.ok(
+          !(error instanceof SessionResolutionError),
+          `answered ambiguous: ${String(error)}`,
+        );
+        assert.ok(
+          error instanceof SessionLookupError,
+          `expected SessionLookupError, got ${String(error)}`,
+        );
+        assert.ok(failing.includes(error.filePath), error.filePath);
+        assert.match(error.message, /EIO/);
+      } finally {
+        restore();
+      }
+    });
+  });
+}
+
+test("control: a suffix matching 3 readable records is still ambiguous (the sibling fixture really matches 3)", async () => {
+  await withTempHome("acpx-f2-siblings-ok-", async () => {
+    await seedSiblings();
+    const error = await failureOf(() => resolveSessionRecord(SHARED));
+    assert.ok(error instanceof SessionResolutionError, String(error));
+    assert.ok(!(error instanceof SessionLookupError));
+  });
+});
+
+// G2: the archive leg's messages log, plain or compressed. Both forms are read through `readArchivedFileVerified`.
+for (const form of ["plain", "zst"] as const) {
+  test(`archive leg: an archived record whose ${form} messages log cannot be read raises SessionLookupError naming the log, never not-found`, async () => {
+    await withTempHome(`acpx-f2-archive-log-${form}-`, async () => {
+      await seedHot();
+      const archiveDir = sessionArchiveDirFor(sessionBaseDir());
+      const id = "d6cc6af3-0000-4000-8000-0000000000a3";
+      await writeRecord(archiveDir, id);
+      const plainLog = path.join(archiveDir, messagesLogFileName(id));
+      const log =
+        form === "plain" ? plainLog : path.join(archiveDir, zstNameFor(messagesLogFileName(id)));
+      if (form === "zst") {
+        await fs.rm(plainLog); // only the compressed form is on disk
+        await fs.writeFile(log, "");
+      }
+      await makeUnreadable(log);
+      assertLookupFailure(await failureOf(() => resolveSessionRecord(id)), log);
+    });
+  });
+}
 
 test("control: the archive leg still RESOLVES a readable archived record (the archive fixture is real)", async () => {
   await withTempHome("acpx-f2-archive-ok-", async () => {
