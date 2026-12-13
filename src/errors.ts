@@ -106,6 +106,29 @@ export class SessionNotFoundError extends AcpxOperationalError {
 export class SessionResolutionError extends AcpxOperationalError {}
 
 /**
+ * A-52 (brick d6cc6af3): the resolver could not READ a session record that exists — EACCES, EIO, EMFILE, EISDIR on the
+ * record file, or its messages log failing to hydrate. ⚠️ DO NOT make this a subclass of `SessionNotFoundError` or
+ * `SessionResolutionError`: every consumer that tests those (the pod target resolver's `not-found` / `ambiguous`, the
+ * armed verdict child's agreement check, the template selector's slug fall-through) would then answer "Session not
+ * found" for a session that is there — the defect this class exists to end (`test/resolver-lookup-failure.test.ts`).
+ */
+export class SessionLookupError extends AcpxOperationalError {
+  readonly sessionId: string;
+  readonly filePath: string;
+
+  constructor(sessionId: string, filePath: string, cause: unknown) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    super(`Session lookup failed for ${sessionId}: cannot read ${filePath}: ${reason}`, {
+      cause,
+      outputCode: "RUNTIME",
+      origin: "cli",
+    });
+    this.sessionId = sessionId;
+    this.filePath = filePath;
+  }
+}
+
+/**
  * brick://16712ece — ⚠️ THIS MESSAGE IS TESTED, WORD BY ROUTE. Every route it
  * names must EXIST, and every route that exists and an operator can reach from
  * a CLI must be named.

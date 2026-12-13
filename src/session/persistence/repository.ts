@@ -6,6 +6,7 @@ import { mapWithConcurrency } from "../../async-control.js";
 import {
   AcpxOperationalError,
   SessionArchivedError,
+  SessionLookupError,
   SessionNotFoundError,
   SessionResolutionError,
 } from "../../errors.js";
@@ -35,6 +36,7 @@ import { UNKNOWN_TOP_LEVEL_FIELDS } from "../../types.js";
 import {
   isArchivedFileCorrupt,
   readArchivedFileVerified,
+  resolveArchivedFile,
   ZstdUnavailable,
 } from "../archive/compressed.js";
 import { sessionArchiveDirFor } from "../archive/paths.js";
@@ -157,27 +159,66 @@ export function isArchivedRecord(record: SessionRecord): boolean {
 async function resolveArchivedSessionRecord(sessionId: string): Promise<SessionRecord | undefined> {
   const archiveDir = sessionArchiveDirFor(sessionBaseDir());
   const filePath = path.join(archiveDir, `${encodeURIComponent(sessionId)}.json`);
+  let payload: string;
   try {
-    const record = parseSessionRecord(JSON.parse(await fs.readFile(filePath, "utf8")));
-    if (!record) {
+    payload = await fs.readFile(filePath, "utf8");
+  } catch (error) {
+    // The file name is derived from the operand, so an over-long one (ENAMETOOLONG) is a miss like ENOENT.
+    if (isAbsentFile(error, OPERAND_ABSENCE_CODES)) {
       return undefined;
     }
-    archivedRecords.add(record);
+    throw new SessionLookupError(sessionId, filePath, error);
+  }
+  const record = parseRecordPayload(payload);
+  if (!record) {
+    return undefined;
+  }
+  archivedRecords.add(record);
+  const logName = messagesLogFileName(record.acpxRecordId);
+  try {
     // The log may be plain or `<log>.zst` (brick 1861b06d): read its VERIFIED logical
     // bytes, never the plain path alone — that path is ENOENT once compressed, and
     // ENOENT here used to mean "using inline messages only", i.e. silent empty history.
-    const log = await readArchivedFileVerified(
-      archiveDir,
-      messagesLogFileName(record.acpxRecordId),
-    );
+    const log = await readArchivedFileVerified(archiveDir, logName);
     return await hydrateSessionMessagesFromBuffer(record, log?.bytes);
   } catch (error) {
-    // 🛑 RETHROW, OR A CORRUPT LOG READS AS "Session not found". This catch exists for
-    // an absent or unparseable RECORD; an integrity failure of the log is a loud error
-    // naming the file (AC-2), never a lookup miss.
+    // 🛑 RETHROW, OR A CORRUPT LOG READS AS "Session not found": an integrity failure of the log is a loud error
+    // naming the file (AC-2), and any other failure to hydrate a record that exists is a lookup failure (A-52).
     if (isArchivedFileCorrupt(error) || error instanceof ZstdUnavailable) {
       throw error;
     }
+    throw new SessionLookupError(sessionId, await archivedLogPathFor(archiveDir, logName), error);
+  }
+}
+
+/** The archived log file that was read: `<log>` or `<log>.zst` — only the archive's resolver knows which is on disk. */
+async function archivedLogPathFor(archiveDir: string, logName: string): Promise<string> {
+  const resolved = await resolveArchivedFile(archiveDir, logName).catch(() => undefined);
+  return resolved !== undefined && resolved.form !== "absent"
+    ? resolved.path
+    : path.join(archiveDir, logName);
+}
+
+/**
+ * A-52 (brick d6cc6af3): which read errors mean "there is no such file" — a miss, so the resolver may try its next leg
+ * or answer not-found. EVERY OTHER error (EACCES, EIO, EMFILE, EISDIR …) is on a file that may well exist, and becomes
+ * a `SessionLookupError`: never widen these lists to "any error", which is the defect this fixes
+ * (`test/resolver-lookup-failure.test.ts`). A path derived from the OPERAND also counts ENAMETOOLONG / ENOTDIR as a
+ * miss — a garbage or over-long id must stay a plain not-found; a path read from the index counts ENOENT alone.
+ */
+const INDEXED_ABSENCE_CODES: readonly string[] = ["ENOENT"];
+const OPERAND_ABSENCE_CODES: readonly string[] = ["ENOENT", "ENOTDIR", "ENAMETOOLONG"];
+
+function isAbsentFile(error: unknown, codes: readonly string[]): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && codes.includes(code);
+}
+
+/** A record file's text as a record; `undefined` when it is not JSON or not a record (a parse failure, not I/O). */
+function parseRecordPayload(payload: string): SessionRecord | undefined {
+  try {
+    return parseSessionRecord(JSON.parse(payload)) ?? undefined;
+  } catch {
     return undefined;
   }
 }
@@ -251,6 +292,31 @@ export async function loadSessionRecordBodyFromIndexEntry(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The RESOLVER's body read (A-52, brick d6cc6af3): like `loadSessionRecordBodyFromIndexEntry`, but a record file that
+ * cannot be READ throws `SessionLookupError` instead of dropping the entry — dropped, the lookup answered "Session not
+ * found" for a session that exists. ENOENT stays `undefined` (a stale entry, or a concurrent delete: a miss), and so
+ * does a body that is not JSON or not a record.
+ * ⚠️ DO NOT route the whole-store scans through this one: one unreadable record must not hide the rest of a listing
+ * (`test/resolver-lookup-failure.test.ts`, the whole-store scan control).
+ */
+async function loadSessionRecordBodyForLookup(
+  entry: SessionIndexEntry,
+  sessionId: string,
+): Promise<SessionRecord | undefined> {
+  const file = path.join(sessionBaseDir(), entry.file);
+  let payload: string;
+  try {
+    payload = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (isAbsentFile(error, INDEXED_ABSENCE_CODES)) {
+      return undefined;
+    }
+    throw new SessionLookupError(sessionId, file, error);
+  }
+  return parseRecordPayload(payload);
 }
 
 async function loadSessionIndexEntries(): Promise<SessionIndexEntry[]> {
@@ -1876,21 +1942,24 @@ function inlineEntriesToPublish(
 }
 
 /**
- * The one record among `entries` whose body loads, hydrated; `undefined` when no body loads, or
- * when the single body's messages log cannot be read (the old leg dropped such a record too).
- * Throws `ambiguous()` when more than one body loads.
+ * The one record among `entries` whose body loads, hydrated; `undefined` when no body loads (every
+ * entry's file absent or unparseable). Throws `ambiguous()` when more than one body loads, and
+ * `SessionLookupError` when an entry's file cannot be read or the single body's messages log
+ * cannot be hydrated (A-52, brick d6cc6af3): the record exists, so it is never a miss — nor can the
+ * lookup claim a unique match while a matching entry is unreadable.
  *
  * Bodies first, and only the winner is hydrated: a short suffix can match hundreds of entries, and
- * the old leg hydrated every one of them before it could say "ambiguous" (brick 38465e2c). One
- * intended difference: two bodies where one log is unreadable is now ambiguous, where the old leg
- * returned the other record.
+ * the old leg hydrated every one of them before it could say "ambiguous" (brick 38465e2c).
  */
 async function loadUniqueRecordFromIndexEntries(
   entries: SessionIndexEntry[],
+  sessionId: string,
   ambiguous: () => Error,
 ): Promise<SessionRecord | undefined> {
   const bodies = (
-    await mapWithConcurrency(entries, SESSION_SCAN_CONCURRENCY, loadSessionRecordBodyFromIndexEntry)
+    await mapWithConcurrency(entries, SESSION_SCAN_CONCURRENCY, (entry) =>
+      loadSessionRecordBodyForLookup(entry, sessionId),
+    )
   ).filter((record) => record !== undefined);
   if (bodies.length > 1) {
     throw ambiguous();
@@ -1900,8 +1969,12 @@ async function loadUniqueRecordFromIndexEntries(
   }
   try {
     return await hydrateSessionRecordMessages(bodies[0]);
-  } catch {
-    return undefined;
+  } catch (error) {
+    throw new SessionLookupError(
+      sessionId,
+      messagesLogPath(sessionBaseDir(), bodies[0].acpxRecordId),
+      error,
+    );
   }
 }
 
@@ -1980,23 +2053,44 @@ export async function resolveSessionRecord(sessionId: string): Promise<SessionRe
     : await resolveSessionRecordArmed(verdict, sessionId);
 }
 
+/**
+ * The direct leg: `<operand>.json`, hydrated. `undefined` (fall back to the indexed search) only when the file is
+ * absent or does not parse as a record; an existing record that cannot be READ or hydrated throws
+ * `SessionLookupError` (A-52, brick d6cc6af3) — it used to fall through and end as "Session not found".
+ */
+async function resolveDirectSessionRecord(sessionId: string): Promise<SessionRecord | undefined> {
+  const directPath = sessionFilePath(sessionId);
+  let directPayload: string | undefined;
+  try {
+    directPayload = await measurePerf("session.resolve_direct", async () => {
+      return await fs.readFile(directPath, "utf8");
+    });
+  } catch (error) {
+    // The name is derived from the operand, so ENAMETOOLONG / ENOTDIR are absence too; EACCES, EIO, EMFILE,
+    // EISDIR … are an existing record we cannot read.
+    if (!isAbsentFile(error, OPERAND_ABSENCE_CODES)) {
+      throw new SessionLookupError(sessionId, directPath, error);
+    }
+  }
+  // An unparseable record still falls back to the indexed search, as before: a parse failure is not an I/O error.
+  const directRecord = directPayload === undefined ? undefined : parseRecordPayload(directPayload);
+  if (!directRecord) {
+    return undefined;
+  }
+  const logPath = messagesLogPath(sessionBaseDir(), directRecord.acpxRecordId);
+  try {
+    return await hydrateSessionMessagesFromLog(directRecord, logPath);
+  } catch (error) {
+    throw new SessionLookupError(sessionId, logPath, error);
+  }
+}
+
 async function resolveSessionRecordFromDisk(sessionId: string): Promise<SessionRecord> {
   await ensureSessionDir();
 
-  const directPath = sessionFilePath(sessionId);
-  try {
-    const directPayload = await measurePerf("session.resolve_direct", async () => {
-      return await fs.readFile(directPath, "utf8");
-    });
-    const directRecord = parseSessionRecord(JSON.parse(directPayload));
-    if (directRecord) {
-      return await hydrateSessionMessagesFromLog(
-        directRecord,
-        messagesLogPath(sessionBaseDir(), directRecord.acpxRecordId),
-      );
-    }
-  } catch {
-    // fallback to indexed search
+  const directRecord = await resolveDirectSessionRecord(sessionId);
+  if (directRecord) {
+    return directRecord;
   }
 
   const entries = await loadSessionIndexEntries();
@@ -2005,6 +2099,7 @@ async function resolveSessionRecordFromDisk(sessionId: string): Promise<SessionR
   );
   const exactRecord = await loadUniqueRecordFromIndexEntries(
     exactEntries,
+    sessionId,
     () => new SessionResolutionError(`Multiple sessions match id: ${sessionId}`),
   );
   if (exactRecord) {
@@ -2016,6 +2111,7 @@ async function resolveSessionRecordFromDisk(sessionId: string): Promise<SessionR
   );
   const suffixRecord = await loadUniqueRecordFromIndexEntries(
     suffixEntries,
+    sessionId,
     () => new SessionResolutionError(`Session id is ambiguous: ${sessionId}`),
   );
   if (suffixRecord) {
