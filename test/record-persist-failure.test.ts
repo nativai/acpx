@@ -31,6 +31,7 @@ import { flushPendingSessionIndexUpdates } from "../src/session/persistence/inde
 import { readSessionIndex, type SessionIndexEntry } from "../src/session/persistence/index.js";
 import { parseSessionRecord } from "../src/session/persistence/parse.js";
 import {
+  armRecordPersistNotice,
   awaitPersistFailureMarkersForTesting,
   isRecordPersistError,
   markRecordPersistAuthority,
@@ -540,5 +541,32 @@ test("F1 negative: a second owner failing WITHIN 5 s of the disk mark is the sam
       () => false,
     );
     assert.equal(markSchema(readDisk(home, id).persist_failure).failures, 1);
+  });
+});
+
+// F3 (TE VERIFICATION.md "F1 re-check"): after an owner recycle the notice is armed from the DISK mark at turn load;
+// a later in-process episode closing must MERGE into it, not replace it, or the agent is told a window that starts
+// after the first lost delivery.
+test("F3: a disk-armed notice plus a later in-process episode, then a success, keeps the DISK since in the line", async () => {
+  await withTempHome("acpx-dce67687-f3-", async (home) => {
+    const id = "dce67687-f3";
+    const resolve = recordPersistProvider();
+    await writeSessionRecord(cleanRecord(home, id));
+    armRecordPersistNotice(id, {
+      since: "2026-12-13T02:11:56.000Z",
+      last_failure_at: "2026-12-13T02:12:01.000Z",
+      failures: 2,
+      cause: "key_policy",
+      detail: "acpx.cost_units.0.cacheRead",
+    });
+    const record = asTurn(plant(parseSessionRecord(readDisk(home, id))!));
+    await failedWrite(record);
+    await awaitPersistFailureMarkersForTesting();
+    await writeSessionRecord(unplant(record));
+    const line = (resolve(id) as string | undefined) ?? "";
+    // On 61d194a5 the in-process episode REPLACED the armed notice: "Between <now> and <now>".
+    assert.match(line, /^⟦RECORD-NOT-SAVED⟧ Between 2026-12-13T02:11:56\.000Z and /, line);
+    assert.doesNotMatch(line, /and 2026-12-13T02:12:01\.000Z,/, "the newest last_failure_at wins");
+    assert.equal(resolve(id), undefined, "still delivered once");
   });
 });

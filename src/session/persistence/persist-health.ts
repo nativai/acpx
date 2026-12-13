@@ -20,7 +20,7 @@
 import { PERSISTED_KEY_POLICY_VIOLATION_PREFIX } from "../../persisted-key-policy.js";
 import { SpawnLedgerError } from "../../spawn-ledger.js";
 import type { RecordPersistFailure, RecordPersistFailureCause } from "../../types.js";
-import { RECORD_PERSIST_FAILURE_WINDOW_MS } from "./persist-failure.js";
+import { mergeRecordPersistFailure, RECORD_PERSIST_FAILURE_WINDOW_MS } from "./persist-failure.js";
 import {
   RECORD_LOCK_LOST_CODE,
   RECORD_LOCK_TIMEOUT_CODE,
@@ -236,16 +236,21 @@ export function noteRecordPersistSuccess(recordId: string): void {
   lastSuccessSeq.set(recordId, ++sequence);
   if (episode !== undefined) {
     episodes.delete(recordId);
-    pendingNotices.set(recordId, episode.failure);
+    armRecordPersistNotice(recordId, episode.failure);
   }
   if (!markerSlots.has(recordId)) {
     lastSuccessSeq.delete(recordId);
   }
 }
 
-/** D5 b — a record loaded with a mark (an episode of an earlier owner) arms the same notice. */
+/**
+ * D5 b — a record loaded with a mark (an episode of an earlier owner) arms the same notice. Both arm sites
+ * MERGE into a notice already pending (F3): after an owner recycle the turn load arms from the disk mark, and
+ * this owner's own episode closing later must not replace it, or the agent is told a window that begins after
+ * the first lost delivery. Same rule as the disk mark (`mergeRecordPersistFailure`).
+ */
 export function armRecordPersistNotice(recordId: string, failure: RecordPersistFailure): void {
-  pendingNotices.set(recordId, failure);
+  pendingNotices.set(recordId, mergeRecordPersistFailure(pendingNotices.get(recordId), failure));
 }
 
 export function recordNotSavedLine(failure: RecordPersistFailure): string {
