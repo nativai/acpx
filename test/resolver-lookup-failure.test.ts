@@ -1,15 +1,19 @@
 // Brick d6cc6af3 (F-2, rule A-52 "a lookup failure is never not-found"): the session resolver must never answer
 // "Session not found" for a record that EXISTS but cannot be read. Each leg of `resolveSessionRecordFromDisk` gets a
 // committed negative: an existing record made unreadable by a non-ENOENT error raises `SessionLookupError`, never
-// `SessionNotFoundError`. The fault is a DIRECTORY at the file's path (EISDIR), so every row holds whether or not the
-// suite runs as root — chmod would not bite for root.
+// `SessionNotFoundError`. Two faults, both of which hold whether or not the suite runs as root (chmod would not bite
+// for root):
+//   EISDIR  a DIRECTORY at the file's path — for paths the resolver reads by NAME (the direct path, the logs, the archive);
+//   EIO     an injected `fs.readFile` failure on that one path — for the index leg. ⚠️ DO NOT "simplify" the index rows to
+//           the directory fault: the index enumerates regular files only (`listSessionRecordFiles`), so a directory at a
+//           record's path reads as a DELETED record, its entry is dropped, and the row goes red with or without the fix.
 //
 // Controls: an absent id and an over-long operand stay a plain not-found; a whole-store scan over a store holding one
 // unreadable record still returns the others (one bad record must not hide the rest).
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { SessionLookupError, SessionNotFoundError } from "../src/errors.js";
 import { resolveTargetOutcome } from "../src/pod/target-resolver.js";
 import {
@@ -20,6 +24,7 @@ import {
 import { sessionArchiveDirFor } from "../src/session/archive/paths.js";
 import { messagesLogPath } from "../src/session/messages-log.js";
 import {
+  listSessionIndexEntries,
   listSessionRecordBodies,
   rebuildSessionIndex,
   resolveSessionRecord,
@@ -69,6 +74,22 @@ async function makeUnreadable(file: string): Promise<void> {
   await fs.mkdir(file);
 }
 
+/**
+ * Every `fs.readFile` of `file` fails EIO, as a failing disk would; every other path reads normally. The product imports
+ * the same `node:fs/promises` object, so this reaches its reads. Returns the restore.
+ */
+function failReadsWithEio(file: string): () => void {
+  const original = fs.readFile.bind(fs);
+  const failing = (async (target: Parameters<typeof fs.readFile>[0], options?: unknown) => {
+    if (target === file) {
+      throw Object.assign(new Error(`EIO: i/o error, read '${file}'`), { code: "EIO" });
+    }
+    return await original(target, options as Parameters<typeof fs.readFile>[1]);
+  }) as typeof fs.readFile;
+  const spy = mock.method(fs, "readFile", failing);
+  return () => spy.mock.restore();
+}
+
 async function failureOf(run: () => Promise<unknown>): Promise<unknown> {
   return await run().then(
     () => assert.fail("expected the lookup to fail"),
@@ -76,7 +97,7 @@ async function failureOf(run: () => Promise<unknown>): Promise<unknown> {
   );
 }
 
-function assertLookupFailure(error: unknown, file: string): void {
+function assertLookupFailure(error: unknown, file: string, code: RegExp = /EISDIR/): void {
   assert.ok(
     !(error instanceof SessionNotFoundError),
     `an existing but unreadable record answered not-found: ${String(error)}`,
@@ -86,7 +107,7 @@ function assertLookupFailure(error: unknown, file: string): void {
     `expected SessionLookupError, got ${String(error)}`,
   );
   assert.equal(error.filePath, file);
-  assert.match(error.message, /EISDIR/);
+  assert.match(error.message, code);
   assert.ok(error.message.includes(file), error.message);
 }
 
@@ -112,9 +133,25 @@ test("index leg: an index entry whose record body cannot be read raises SessionL
   await withTempHome("acpx-f2-index-body-", async () => {
     await seedHot();
     const file = path.join(sessionBaseDir(), `${BAD}.json`);
-    await makeUnreadable(file);
-    // by ACP id: the direct path `<acp id>.json` is absent (ENOENT, a miss), so only the index leg can find it
-    assertLookupFailure(await failureOf(() => resolveSessionRecord(`${BAD}-acp`)), file);
+    const restore = failReadsWithEio(file);
+    try {
+      // by ACP id (the exact leg) and by a unique suffix (the suffix leg): the direct path `<operand>.json` is absent
+      // (ENOENT, a miss), so only the index can find the record
+      for (const operand of [`${BAD}-acp`, BAD.slice(-14)]) {
+        assertLookupFailure(await failureOf(() => resolveSessionRecord(operand)), file, /EIO/);
+      }
+    } finally {
+      restore();
+    }
+  });
+});
+
+test("index fixture: a DIRECTORY at a record's path is no index entry at all — why the index rows inject EIO instead", async () => {
+  await withTempHome("acpx-f2-index-fixture-", async () => {
+    await seedHot();
+    assert.ok((await listSessionIndexEntries()).some((entry) => entry.acpxRecordId === BAD));
+    await makeUnreadable(path.join(sessionBaseDir(), `${BAD}.json`));
+    assert.ok(!(await listSessionIndexEntries()).some((entry) => entry.acpxRecordId === BAD));
   });
 });
 
@@ -185,15 +222,20 @@ test("target resolver: an unreadable existing record is {kind:'failed'} with the
   await withTempHome("acpx-f2-target-", async () => {
     await seedHot();
     const file = path.join(sessionBaseDir(), `${BAD}.json`);
-    await makeUnreadable(file);
-    for (const target of [
-      { via: "operand" as const, value: BAD },
-      { via: "flag" as const, flag: "--session-id", value: `${BAD}-acp` },
-    ]) {
-      const outcome = await resolveTargetOutcome(target);
-      assert.equal(outcome.recordId, null);
-      assert.equal(outcome.error?.kind, "failed", JSON.stringify(outcome));
-      assert.ok(outcome.error?.message?.includes(file), JSON.stringify(outcome));
+    const restore = failReadsWithEio(file);
+    try {
+      for (const target of [
+        { via: "operand" as const, value: BAD },
+        { via: "flag" as const, flag: "--session-id", value: `${BAD}-acp` },
+      ]) {
+        const outcome = await resolveTargetOutcome(target);
+        assert.equal(outcome.recordId, null);
+        assert.equal(outcome.error?.kind, "failed", JSON.stringify(outcome));
+        assert.ok(outcome.error?.message?.includes(file), JSON.stringify(outcome));
+        assert.match(outcome.error?.message ?? "", /EIO/);
+      }
+    } finally {
+      restore();
     }
     // control: an absent id stays not-found on the same store
     const absent = await resolveTargetOutcome({
