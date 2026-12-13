@@ -5,6 +5,7 @@ import { podModeVerdictNow } from "../../pod/placement.js";
 import { localProofScope } from "../../pod/proof-scope.js";
 import { loadSqlite } from "../../pod/sqlite-loader.js";
 import { isRecordedPidPossiblyAlive, type RecordPidIdentity } from "../../process-identity.js";
+import { readSeatStore, seatFromStore } from "../persistence/seat-store.js";
 import { hasActiveSidecar } from "./identity.js";
 
 /**
@@ -33,8 +34,20 @@ export type WakeupLiveness =
   | { status: "unevaluable"; detail: string };
 
 /**
- * One query per RUN, not per id: a non-terminal wakeup row names its session in
- * `callback_url` as `/api/sessions/<id>/message`.
+ * One query per RUN, not per id: a non-terminal wakeup row names its target in `callback_url`, in one of
+ * two forms.
+ *
+ * - `/api/sessions/<id>/message` names the SESSION directly.
+ * - `/api/seats/<seat>/message` names a SEAT — the canonical self-arm since 2026-10 (brick 068b5ce5; on
+ *   2026-12-05 every pending row on all five boxes used it). A fire is delivered to whichever session is the
+ *   seat's ACTIVE HOLDER at fire time, so the row is resolved through the seat store
+ *   (`readSeatStore` + `seatFromStore`, the access the `favorite` guard uses) and `activeHolderId` is counted
+ *   live. ONLY the active holder: a retired holder receives nothing, so archiving it strands no wakeup — this
+ *   is acpx-ui's own `wakeupLiveSessionIds` rule. A seat that is unknown or vacant adds nothing.
+ *
+ * ⚠️ The seat store is read ONLY when at least one seat-addressed row exists, so a box with session-addressed
+ * rows alone behaves as it did before. A seat store that cannot be read (malformed file, malformed row for a
+ * seat a row names) throws into the catch below and the result is `unevaluable`: every id is live.
  *
  * ⚠️ NON-TERMINAL, NOT "HAS ANY ROW". The rig's `NOTCLOSED-WAKEUP-TERMINAL`
  * fixture is the control for exactly this: its only row is `cancelled`, and an
@@ -74,11 +87,25 @@ export async function loadWakeupLiveness(
         )
         .all() as Array<{ callback_url?: unknown }>;
       const ids = new Set<string>();
+      const seatIds = new Set<string>();
       for (const row of rows) {
         const url = typeof row.callback_url === "string" ? row.callback_url : "";
         const match = /\/api\/sessions\/([^/?#]+)\//.exec(url);
         if (match) {
           ids.add(decodeURIComponent(match[1]));
+        }
+        const seatMatch = /\/api\/seats\/([^/?#]+)\//.exec(url);
+        if (seatMatch) {
+          seatIds.add(decodeURIComponent(seatMatch[1]));
+        }
+      }
+      if (seatIds.size > 0) {
+        const store = await readSeatStore(hotDir);
+        for (const seatId of seatIds) {
+          const holder = seatFromStore(store, seatId)?.activeHolderId;
+          if (holder) {
+            ids.add(holder);
+          }
         }
       }
       return { status: "ok", ids };
