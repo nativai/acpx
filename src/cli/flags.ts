@@ -229,6 +229,13 @@ export type SessionsImportFlags = {
 
 export type StatusFlags = SessionSelectorFlags;
 
+// brick 7312b7d5 K2 — `set` on a gated setting (outputStyle, subscription, profile, model on a
+// provider-route change): consent to end the live background tasks, or (output style) wait for them.
+export type SetConfigFlags = StatusFlags & {
+  killBackgroundTasks?: boolean;
+  whenTasksEnd?: boolean;
+};
+
 // D1 (brick://53437107) — `sessions close` flags. `drain` is Commander's
 // `--no-drain` boolean: absent/true = the barrier runs, false = today's
 // destroy-on-close behaviour, chosen explicitly.

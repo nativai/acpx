@@ -91,6 +91,122 @@ export function bindTurnOwnWrites(
   return JSON.stringify([...slots]);
 }
 
+/**
+ * brick 7312b7d5 K1 — the slot classes, for an owner that holds ≥ 1 live background task. With 0
+ * live tasks every differing slot rebinds at the next turn start, exactly as before.
+ *   LIVE     the running process already serves the value once the owner applied it to its own
+ *            held session (`set model` on the same route, `set effort`/`reasoning_effort`).
+ *   NO-BIND  read by no client code — failover reads the record — so binding it needs no rebuild.
+ *   ACCOUNT  a new CLAUDE_CONFIG_DIR: a new process, and it cannot wait (D6).
+ *   STYLE    output style: a new process; it may wait (D7).
+ *   WAITS    the principal: never gated, never killed; binds with the next rebuild (K3.3).
+ * A model ROUTE change (native ↔ OpenRouter) is GATED like STYLE; `modelRouteChanged` decides it.
+ */
+export type SettingsSlotClass = "live" | "no-bind" | "account" | "style" | "waits";
+
+const SLOT_CLASSES: Readonly<Record<string, SettingsSlotClass>> = {
+  "metadata.principal_id": "waits",
+  "metadata.principal_name": "waits",
+  "session_options.model": "live",
+  "session_options.effort": "live",
+  "session_options.output_style": "style",
+  "session_options.profile": "account",
+  "session_options.subscription": "account",
+  "session_options.auto_failover": "no-bind",
+  "session_options.auto_subscription": "no-bind",
+  "session_options.fable_degrade_ok": "no-bind",
+  "desired_config_options.effort": "live",
+  "desired_config_options.reasoning_effort": "live",
+  "desired_config_options.outputStyle": "style",
+};
+
+export const MODEL_SLOT = "session_options.model";
+
+/** The class of a binding slot. ⚠️ A slot added to the fingerprint without a class here throws. */
+export function settingsSlotClass(slot: string): SettingsSlotClass {
+  const slotClass = SLOT_CLASSES[slot];
+  if (slotClass === undefined) {
+    throw new Error(`settings slot ${slot} has no class (brick 7312b7d5 K1)`);
+  }
+  return slotClass;
+}
+
+/** The record's value per slot (the fingerprint's own reading). */
+export function settingsBindingValues(record: SessionRecord): Map<string, unknown> {
+  return new Map(settingsBindingSlots(record));
+}
+
+/** The slots whose record value differs from the binding `bound`, in fingerprint order. */
+export function differingSlots(bound: string, record: SessionRecord): string[] {
+  const slots = new Map(JSON.parse(bound) as BindingSlots);
+  return settingsBindingSlots(record)
+    .filter(([slot, value]) => !Object.is(slots.get(slot), value))
+    .map(([slot]) => slot);
+}
+
+/** The bound value of one slot. */
+export function boundSlotValue(bound: string, slot: string): unknown {
+  return new Map(JSON.parse(bound) as BindingSlots).get(slot);
+}
+
+/**
+ * K3.1 step 1, THE FOLD — binds, without a rebuild, every slot whose change the live process does
+ * not need a new client for:
+ *   - NO-BIND slots, always (their record value);
+ *   - LIVE slots the owner applied to its own held session since the last bind (`applied`, the
+ *     owner's in-memory memo), PER SLOT and ONLY where the record holds exactly that value — F1's
+ *     `bindTurnOwnWrites` rule, so an outside set that landed after the apply stays pending;
+ *   - the model only when its route class is unchanged (`modelRouteChanged` false): a route change
+ *     needs a new process however it was applied.
+ * Returns the new binding; whatever still differs afterwards needs a rebuild (or waits).
+ */
+export function foldSettingsBinding(params: {
+  bound: string;
+  record: SessionRecord;
+  applied: ReadonlyMap<string, unknown>;
+  modelRouteChanged: boolean;
+}): string {
+  const slots = new Map(JSON.parse(params.bound) as BindingSlots);
+  for (const [slot, value] of settingsBindingSlots(params.record)) {
+    if (!Object.is(slots.get(slot), value) && foldsWithoutRebuild(slot, value, params)) {
+      slots.set(slot, value);
+    }
+  }
+  return JSON.stringify([...slots]);
+}
+
+function foldsWithoutRebuild(
+  slot: string,
+  value: unknown,
+  params: { applied: ReadonlyMap<string, unknown>; modelRouteChanged: boolean },
+): boolean {
+  const slotClass = settingsSlotClass(slot);
+  if (slotClass === "no-bind") {
+    return true;
+  }
+  if (slotClass !== "live" || (slot === MODEL_SLOT && params.modelRouteChanged)) {
+    return false;
+  }
+  return params.applied.has(slot) && Object.is(params.applied.get(slot), value);
+}
+
+/**
+ * K1 route class — the bound and the requested model differ in "this spawn must serve it through
+ * the OpenRouter shim" (`resolveOpenRouterRouteModel(...) !== undefined`, the spawn's own decider).
+ * `isRouted` is injected so the session layer stays free of the routing module.
+ */
+export async function modelRouteDiffers(
+  from: unknown,
+  to: unknown,
+  isRouted: (model: string | undefined) => Promise<boolean>,
+): Promise<boolean> {
+  const asModel = (value: unknown) => (typeof value === "string" ? value : undefined);
+  if (Object.is(from, to)) {
+    return false;
+  }
+  return (await isRouted(asModel(from))) !== (await isRouted(asModel(to)));
+}
+
 const SETTINGS_FLAG_KEYS = [
   "model",
   "modelSource",

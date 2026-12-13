@@ -24,8 +24,16 @@ import type { LiveBackgroundTask } from "./session/background-task-tracker.js";
 export const LIVE_BACKGROUND_TASKS_EXIT_CODE = 7;
 export const LIVE_BACKGROUND_TASKS_CODE = "LIVE_BACKGROUND_TASKS";
 export const KILL_BACKGROUND_TASKS_FLAG = "--kill-background-tasks";
+/** brick 7312b7d5 K2 — `set outputStyle` only: write it now, bind it once the tasks have ended. */
+export const WHEN_TASKS_END_FLAG = "--when-tasks-end";
 
-export type BackgroundTaskGateVerb = "close" | "template";
+export type BackgroundTaskGateVerb = "close" | "template" | "set";
+
+/** brick 7312b7d5 K2 — the setter changes that need a new agent process, and so end its tasks. */
+export type GatedSetting = "outputStyle" | "subscription" | "profile" | "model";
+
+/** The gated `set`: which setting, and the value exactly as the caller typed it. */
+export type GatedSet = { setting: GatedSetting; value: string };
 
 export type BackgroundTasksGate = {
   queried: boolean;
@@ -40,6 +48,10 @@ export type LiveBackgroundTasksRefusal = {
   sessionId: string;
   tasks: LiveBackgroundTask[];
   retryCommand: string;
+  /** brick 7312b7d5 — only for `verb: "set"`. */
+  set?: GatedSet;
+  /** `set outputStyle` only: the same command with `--when-tasks-end`. */
+  whenTasksEndCommand?: string;
 };
 
 export type BackgroundTasksJson = {
@@ -62,7 +74,7 @@ export type BackgroundTasksJson = {
  * `test/background-task-close-gate.test.ts` EXECUTES it through a shell.
  */
 export function backgroundTaskRetryCommand(
-  verb: BackgroundTaskGateVerb,
+  verb: Exclude<BackgroundTaskGateVerb, "set">,
   acpxRecordId: string,
   explicitAgentName: string | undefined,
   retryArgs: readonly string[] = [],
@@ -71,6 +83,25 @@ export function backgroundTaskRetryCommand(
   const target =
     verb === "close" ? ["close", "--session-id", acpxRecordId] : ["template", acpxRecordId];
   return ["acpx", ...agent, "sessions", ...target, ...retryArgs, KILL_BACKGROUND_TASKS_FLAG]
+    .map(shellQuote)
+    .join(" ");
+}
+
+/**
+ * brick 7312b7d5 K2 — the gated setter's retry: `acpx [agent] set <setting> <value> --session-id
+ * <acpxRecordId> <flag>`, under the same rules as {@link backgroundTaskRetryCommand} (the resolved
+ * record id, never a name or seat; the agent token only if the caller gave one; no `--format`; the
+ * caller's value verbatim, shell-quoted). `set` has no other verb options to carry.
+ * `test/background-task-setter-gate.test.ts` EXECUTES it through a shell (T3).
+ */
+export function setterRetryCommand(
+  set: GatedSet,
+  acpxRecordId: string,
+  explicitAgentName: string | undefined,
+  flag: typeof KILL_BACKGROUND_TASKS_FLAG | typeof WHEN_TASKS_END_FLAG,
+): string {
+  const agent = explicitAgentName ? [explicitAgentName] : [];
+  return ["acpx", ...agent, "set", set.setting, set.value, "--session-id", acpxRecordId, flag]
     .map(shellQuote)
     .join(" ");
 }
@@ -132,8 +163,24 @@ function countPhrase(count: number): string {
   return count === 1 ? "1 live background task" : `${count} live background tasks`;
 }
 
-function refusalClause(verb: BackgroundTaskGateVerb): { would: string; anyway: string } {
-  return verb === "close"
+const SETTER_ACTION: Readonly<Record<GatedSetting, string>> = {
+  outputStyle: "applying this output style",
+  subscription: "moving it to this subscription",
+  profile: "moving it to this profile",
+  model: "switching to this model (another provider route)",
+};
+
+function refusalClause(refusal: LiveBackgroundTasksRefusal): { would: string; anyway: string } {
+  if (refusal.set) {
+    return {
+      would: `that ${SETTER_ACTION[refusal.set.setting]} would end (it needs a new agent process)`,
+      anyway:
+        refusal.set.setting === "outputStyle"
+          ? `to change it now and end them, or with ${WHEN_TASKS_END_FLAG} to change it once they have ended`
+          : "to change it now and end them",
+    };
+  }
+  return refusal.verb === "close"
     ? { would: "that closing it would kill", anyway: "to close it anyway and kill them" }
     : {
         would: "that marking it as a template would kill (marking it as a template closes it)",
@@ -142,7 +189,7 @@ function refusalClause(verb: BackgroundTaskGateVerb): { would: string; anyway: s
 }
 
 export function liveBackgroundTasksErrorMessage(refusal: LiveBackgroundTasksRefusal): string {
-  const { would, anyway } = refusalClause(refusal.verb);
+  const { would, anyway } = refusalClause(refusal);
   const list = refusal.tasks.map((task) => `${taskLabel(task)} (task ${task.taskId})`).join(", ");
   return (
     `refused: session ${refusal.sessionId} has ${countPhrase(refusal.tasks.length)} ${would}: ` +
@@ -150,17 +197,33 @@ export function liveBackgroundTasksErrorMessage(refusal: LiveBackgroundTasksRefu
   );
 }
 
+function refusalTail(refusal: LiveBackgroundTasksRefusal): string[] {
+  if (refusal.set) {
+    return [
+      "Nothing was changed. To change it now and end these tasks, run:",
+      `  ${refusal.retryCommand}`,
+      ...(refusal.whenTasksEndCommand
+        ? ["To change it once these tasks have ended, run:", `  ${refusal.whenTasksEndCommand}`]
+        : []),
+    ];
+  }
+  const doing = refusal.verb === "close" ? "close it" : "mark it as a template";
+  return [
+    `Nothing was closed or stopped. To ${doing} anyway and kill these tasks, run:`,
+    `  ${refusal.retryCommand}`,
+  ];
+}
+
 export function liveBackgroundTasksRefusalText(
   refusal: LiveBackgroundTasksRefusal,
   nowMs: number,
 ): string {
-  const { would } = refusalClause(refusal.verb);
-  const doing = refusal.verb === "close" ? "close it" : "mark it as a template";
+  const { would } = refusalClause(refusal);
+  const head = refusal.set ? `set ${refusal.set.setting}` : `sessions ${refusal.verb}`;
   const lines = [
-    `sessions ${refusal.verb}: ${LIVE_BACKGROUND_TASKS_CODE}: refused: session ${refusal.sessionId} has ${countPhrase(refusal.tasks.length)} ${would}:`,
+    `${head}: ${LIVE_BACKGROUND_TASKS_CODE}: refused: session ${refusal.sessionId} has ${countPhrase(refusal.tasks.length)} ${would}:`,
     ...refusal.tasks.map((task) => `  - ${formatTaskLine(task, nowMs)}`),
-    `Nothing was closed or stopped. To ${doing} anyway and kill these tasks, run:`,
-    `  ${refusal.retryCommand}`,
+    ...refusalTail(refusal),
   ];
   return `${lines.join("\n")}\n`;
 }
@@ -176,6 +239,8 @@ export async function evaluateBackgroundTaskGate(params: {
   verb: BackgroundTaskGateVerb;
   /** The caller's own verb options, reproduced in the retry command. */
   retryArgs?: readonly string[];
+  /** brick 7312b7d5 — required for `verb: "set"`. */
+  set?: GatedSet;
   query?: (sessionId: string) => Promise<BackgroundTasksQuery>;
 }): Promise<{
   refusal?: LiveBackgroundTasksRefusal;
@@ -206,9 +271,39 @@ export function backgroundTasksRefusal(
     explicitAgentName: string | undefined;
     verb: BackgroundTaskGateVerb;
     retryArgs?: readonly string[];
+    set?: GatedSet;
   },
   tasks: LiveBackgroundTask[],
 ): LiveBackgroundTasksRefusal {
+  if (params.verb === "set") {
+    const set = params.set;
+    if (!set) {
+      throw new Error("a set refusal needs the gated set (brick 7312b7d5)");
+    }
+    const id = params.record.acpxRecordId;
+    return {
+      verb: "set",
+      sessionId: id,
+      tasks,
+      set,
+      retryCommand: setterRetryCommand(
+        set,
+        id,
+        params.explicitAgentName,
+        KILL_BACKGROUND_TASKS_FLAG,
+      ),
+      ...(set.setting === "outputStyle"
+        ? {
+            whenTasksEndCommand: setterRetryCommand(
+              set,
+              id,
+              params.explicitAgentName,
+              WHEN_TASKS_END_FLAG,
+            ),
+          }
+        : {}),
+    };
+  }
   return {
     verb: params.verb,
     sessionId: params.record.acpxRecordId,
@@ -249,9 +344,13 @@ export function emitLiveBackgroundTasksRefusal(
     code: LIVE_BACKGROUND_TASKS_CODE,
     error: liveBackgroundTasksErrorMessage(refusal),
     sessionId: refusal.sessionId,
+    ...(refusal.set ? { setting: refusal.set.setting } : {}),
     liveBackgroundTasks: refusal.tasks,
     forceFlag: KILL_BACKGROUND_TASKS_FLAG,
     retryCommand: refusal.retryCommand,
+    ...(refusal.whenTasksEndCommand
+      ? { whenTasksEndFlag: WHEN_TASKS_END_FLAG, whenTasksEndCommand: refusal.whenTasksEndCommand }
+      : {}),
   };
   if (!emitJsonResult(format, payload) && format !== "quiet") {
     process.stderr.write(liveBackgroundTasksRefusalText(refusal, nowMs));

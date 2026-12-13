@@ -70,6 +70,7 @@ import {
   tryCloseSessionOnRunningOwner,
   tryQueryActiveTurnOnRunningOwner,
   tryScheduleCloseOnRunningOwner,
+  tryBindSettingsOnRunningOwner,
   type ScheduleCloseOutcome,
   trySetConfigOptionOnRunningOwner,
   trySetDepthOnRunningOwner,
@@ -78,7 +79,7 @@ import {
 } from "../queue/ipc.js";
 import { readQueueOwnerRecord, type CloserTaskContext } from "../queue/lease-store.js";
 import type { LiveBackgroundTask } from "./background-task-tracker.js";
-import { DEFAULT_CLOSE_DRAIN_TIMEOUT_MS } from "./contracts.js";
+import { DEFAULT_CLOSE_DRAIN_TIMEOUT_MS, type SetterBackgroundTaskConsent } from "./contracts.js";
 import type {
   SessionCancelOptions,
   SessionCancelResult,
@@ -239,6 +240,8 @@ type OwnerRecycle = {
   ownerRestartSkipped?: string;
   reap?: ReapReport;
   ownerRebind?: "next-turn";
+  /** brick 7312b7d5 K2 — C2's object, when a consent was handed to the live owner. */
+  backgroundTasks?: Record<string, unknown>;
 };
 
 const OWNER_REBINDS_NEXT_TURN: OwnerRecycle = { ownerRestarted: false, ownerRebind: "next-turn" };
@@ -255,11 +258,56 @@ const OWNER_REBINDS_NEXT_TURN: OwnerRecycle = { ownerRestarted: false, ownerRebi
  * removed the branch that told them apart; the lease marker is still written, never read).
  * Rows NA1/NA2 in test/settings-rebind.test.ts.
  */
-export async function bindSettingsChange(sessionId: string): Promise<OwnerRecycle> {
+export async function bindSettingsChange(
+  sessionId: string,
+  consent?: SetterBackgroundTaskConsent,
+): Promise<OwnerRecycle> {
   if (await readQueueOwnerRecord(sessionId)) {
-    return { ...OWNER_REBINDS_NEXT_TURN };
+    return consent && consent.tasks.length > 0
+      ? await bindWithConsent(sessionId, consent)
+      : { ...OWNER_REBINDS_NEXT_TURN };
   }
   return await recycleLiveOwner(sessionId);
+}
+
+/**
+ * brick 7312b7d5 K2/K3.2 — `--kill-background-tasks`: the change is written; the owner now binds it
+ * with the person's consent over exactly the tasks the gate read. Idle → it rebinds at once and the
+ * answer carries the reap; in a turn → at that turn's end (K5 reports it). An owner that cannot take
+ * the consent (an older acpx) ends the tasks at its next turn start, unreported, as before: the
+ * caller is told `consentDelivered:false` and WARNED.
+ */
+async function bindWithConsent(
+  sessionId: string,
+  consent: SetterBackgroundTaskConsent,
+): Promise<OwnerRecycle> {
+  const outcome = await tryBindSettingsOnRunningOwner(sessionId, {
+    taskIds: consent.tasks.map((task) => task.taskId),
+    slots: consent.slots,
+  });
+  if (outcome.kind === "bound") {
+    return {
+      ownerRestarted: false,
+      ...(outcome.bound === "turn-end" ? { ownerRebind: "next-turn" as const } : {}),
+      ...(outcome.backgroundTasks ? { backgroundTasks: outcome.backgroundTasks } : {}),
+    };
+  }
+  if (outcome.kind === "unsupported") {
+    process.stderr.write(
+      `[acpx] WARNING: the owner of ${sessionId} could not take the consent to end its background ` +
+        `tasks (${outcome.detail}); it runs an older acpx and ends them at its next turn start, ` +
+        `unreported (brick 7312b7d5)\n`,
+    );
+  }
+  return {
+    ...OWNER_REBINDS_NEXT_TURN,
+    backgroundTasks: {
+      queried: true,
+      killed: false,
+      tasks: consent.tasks,
+      ...(outcome.kind === "unsupported" ? { consentDelivered: false } : {}),
+    },
+  };
 }
 
 /**
@@ -344,7 +392,10 @@ export async function setSessionModel(
   }
 
   if (ownerToRecycle) {
-    Object.assign(result, await bindSettingsChange(options.sessionId));
+    Object.assign(
+      result,
+      await bindSettingsChange(options.sessionId, options.backgroundTaskConsent),
+    );
     if (options.verbose && result.ownerRestarted) {
       process.stderr.write(
         `[acpx] restarted queue owner for session ${options.sessionId} to bind model "${options.modelId}"\n`,
@@ -576,7 +627,7 @@ export async function setSessionSubscription(
   // fresh client resumes WITH context.
   let recycled: OwnerRecycle = { ownerRestarted: false };
   if (ownerAlive) {
-    recycled = await bindSettingsChange(options.sessionId);
+    recycled = await bindSettingsChange(options.sessionId, options.backgroundTaskConsent);
     if (options.verbose && recycled.ownerRestarted) {
       process.stderr.write(
         `[acpx] restarted queue owner for session ${options.sessionId} to bind subscription "${to}"\n`,
@@ -625,7 +676,7 @@ export async function setSessionProfile(
 
   let recycled: OwnerRecycle = { ownerRestarted: false };
   if (ownerAlive) {
-    recycled = await bindSettingsChange(options.sessionId);
+    recycled = await bindSettingsChange(options.sessionId, options.backgroundTaskConsent);
     if (options.verbose && recycled.ownerRestarted) {
       process.stderr.write(
         `[acpx] restarted queue owner for session ${options.sessionId} to bind profile "${toProfile}"\n`,
@@ -742,7 +793,15 @@ export async function setSessionOutputStyle(
   if (turnActive) {
     // ACCEPTED, not applied. The owner discovers the mismatch itself at its turn
     // boundary — we send it nothing, precisely so nothing can be lost in transit.
+    // brick 7312b7d5 K2 — except a person's consent to end the live tasks: the owner keeps it
+    // in memory and binds at that turn's end (`appliesAt:"turn-end"`).
     result.pending = true;
+    if (options.backgroundTaskConsent) {
+      Object.assign(
+        result,
+        await bindSettingsChange(options.sessionId, options.backgroundTaskConsent),
+      );
+    }
     return result;
   }
 
@@ -767,7 +826,10 @@ export async function setSessionOutputStyle(
     // model's actual behaviour would disagree — the one signal no automated test
     // reads by default. `test/output-style-no-live-apply.test.ts` pins the
     // structural half of this.
-    Object.assign(result, await bindSettingsChange(options.sessionId));
+    Object.assign(
+      result,
+      await bindSettingsChange(options.sessionId, options.backgroundTaskConsent),
+    );
   }
   return result;
 }

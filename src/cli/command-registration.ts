@@ -76,6 +76,7 @@ import {
   type SessionsOwnerStatusFlags,
   type SessionsPruneFlags,
   type SessionsTemplateFlags,
+  type SetConfigFlags,
   type StatusFlags,
 } from "./flags.js";
 import { resolveGlobalFlags } from "./flags.js";
@@ -1231,11 +1232,28 @@ export function registerSharedAgentSubcommands(
       parseNonEmptyValue("Config option value", value),
     );
   addSessionNameOption(setConfigCommand);
+  // brick 7312b7d5 K2 — the gated settings (outputStyle, subscription, profile, a model on another
+  // provider route) refuse while the session has live background tasks, unless one of these is given.
+  setConfigCommand
+    .addOption(
+      new Option(
+        "--kill-background-tasks",
+        "Change it now even though the session has live background tasks (Monitor, background " +
+          "Bash, background Agent) that the change ends: they are ended, and reported.",
+      ).conflicts("whenTasksEnd"),
+    )
+    .addOption(
+      new Option(
+        "--when-tasks-end",
+        "set outputStyle only: write it now and apply it at the first turn after the session's " +
+          "live background tasks have ended.",
+      ).conflicts("killBackgroundTasks"),
+    );
   setConfigCommand.action(async function (
     this: Command,
     key: string,
     value: string,
-    flags: StatusFlags,
+    flags: SetConfigFlags,
   ) {
     await handleSetConfigOption(explicitAgentName, key, value, flags, this, config);
   });

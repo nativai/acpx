@@ -641,6 +641,44 @@ export type SessionAgentMessage = {
    * terminal error reflects a real prompt attempt and must keep surfacing loudly.
    */
   synthetic?: true;
+  /**
+   * brick 7312b7d5 K5-2 — the machine marker of acpx ending (or holding back for) a session's
+   * background tasks outside the caller's own output. Present only on that synthetic entry.
+   * ⚠️ snake_case throughout (CONCEPTION Amendment A-1): this entry is persisted, and the persisted-key
+   * policy throws — silently stopping the record's writes — on any camelCase key, in this build and
+   * in every older acpx writer still on the fleet.
+   */
+  acpx_event?: SessionAcpxEvent;
+};
+
+/** brick 7312b7d5 K5-2 — see {@link SessionAgentMessage.acpx_event}. */
+export type SessionAcpxEvent = {
+  kind: "background_tasks_ended" | "setting_pending";
+  reason: string;
+  at: string;
+  /** One person-facing sentence. */
+  summary: string;
+  /** Profile ids, or model ids for a fable-degrade. */
+  from?: string;
+  to?: string;
+  tasks: Array<{
+    task_id: string;
+    task_type: string;
+    tool_name?: string;
+    description: string;
+    consented: boolean;
+  }>;
+  reap?: {
+    measured: boolean;
+    task_processes: number;
+    survivors: number;
+    survivor_pids: number[];
+    skipped?: string;
+  };
+  /** `setting_pending`: which setting waits, its waiting value, and the task ids it waits for. */
+  setting?: string;
+  value?: unknown;
+  waiting_for?: string[];
 };
 
 export type SessionMessage =
@@ -1659,6 +1697,8 @@ export type SessionSetModelResult = {
   ownerRebind?: "next-turn";
   /** brick ad6ba1c2 — what the owner recycle did to the session's task processes. */
   reap?: ReapReport;
+  /** brick 7312b7d5 K2 — C2's object when a consent was handed to the owner. */
+  backgroundTasks?: Record<string, unknown>;
 };
 
 export type AgentSessionListResult = {

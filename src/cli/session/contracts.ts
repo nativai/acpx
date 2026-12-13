@@ -21,6 +21,7 @@ import type {
   SessionRecord,
 } from "../../types.js";
 import type { BatchFileMember } from "../batch-file.js";
+import type { LiveBackgroundTask } from "./background-task-tracker.js";
 
 type TimedRunOptions = {
   timeoutMs?: number;
@@ -316,9 +317,21 @@ export type SessionSetModeOptions = {
   verbose?: boolean;
 } & TimedRunOptions;
 
+/**
+ * brick 7312b7d5 K2/K3.2 — a person's consent (`--kill-background-tasks`) to end exactly the live
+ * tasks the gate read, so the owner binds the change the setter writes. `slots` are binding-slot
+ * names (session/settings-binding.ts) → the consented value.
+ */
+export type SetterBackgroundTaskConsent = {
+  tasks: LiveBackgroundTask[];
+  slots: Record<string, unknown>;
+};
+
 export type SessionSetModelOptions = {
   sessionId: string;
   modelId: string;
+  /** brick 7312b7d5 K2 — the caller passed --kill-background-tasks over these live tasks. */
+  backgroundTaskConsent?: SetterBackgroundTaskConsent;
   mcpServers?: McpServer[];
   nonInteractivePermissions?: NonInteractivePermissionPolicy;
   authCredentials?: Record<string, string>;
@@ -378,6 +391,8 @@ export type SessionCreateWithClientResult = {
 export type SessionSetSubscriptionOptions = {
   sessionId: string;
   subscriptionId: string;
+  /** brick 7312b7d5 K2 — the caller passed --kill-background-tasks over these live tasks. */
+  backgroundTaskConsent?: SetterBackgroundTaskConsent;
   verbose?: boolean;
   /** Test override for the registry/home lookup. */
   loadOpts?: SubscriptionLookupOptions;
@@ -394,11 +409,15 @@ export type SessionSetSubscriptionResult = {
   ownerRebind?: "next-turn";
   /** brick ad6ba1c2 — what the owner recycle did to the session's task processes. */
   reap?: ReapReport;
+  /** brick 7312b7d5 K2 — C2's object when a consent was handed to the owner. */
+  backgroundTasks?: Record<string, unknown>;
 };
 
 export type SessionSetProfileOptions = {
   sessionId: string;
   profileId: string;
+  /** brick 7312b7d5 K2 — the caller passed --kill-background-tasks over these live tasks. */
+  backgroundTaskConsent?: SetterBackgroundTaskConsent;
   verbose?: boolean;
   /** Test override for the registry/home lookup. */
   loadOpts?: SubscriptionLookupOptions;
@@ -415,6 +434,8 @@ export type SessionSetProfileResult = {
   ownerRebind?: "next-turn";
   /** brick ad6ba1c2 — what the owner recycle did to the session's task processes. */
   reap?: ReapReport;
+  /** brick 7312b7d5 K2 — C2's object when a consent was handed to the owner. */
+  backgroundTasks?: Record<string, unknown>;
 };
 
 export type SessionSetAutoFailoverOptions = {
@@ -478,6 +499,8 @@ export type SessionSetOutputStyleOptions = {
    *  a null-shaped clear cannot reach the create-time flag slot our styles arrive
    *  through, so "revert" is an ordinary set of the advertised `"default"` id. */
   outputStyle: string;
+  /** brick 7312b7d5 K2 — the caller passed --kill-background-tasks over these live tasks. */
+  backgroundTaskConsent?: SetterBackgroundTaskConsent;
 };
 
 export type SessionSetOutputStyleResult = {
@@ -490,6 +513,8 @@ export type SessionSetOutputStyleResult = {
   ownerRebind?: "next-turn";
   /** brick ad6ba1c2 — what the owner recycle did to the session's task processes. */
   reap?: ReapReport;
+  /** brick 7312b7d5 K2 — C2's object when a consent was handed to the owner. */
+  backgroundTasks?: Record<string, unknown>;
   /**
    * True when the write was ACCEPTED but the recycle was deferred because a turn
    * was in flight. The change is durable and will bind at the turn boundary (or

@@ -2046,7 +2046,15 @@ export async function runQueuedTask(
     replaceSharedClient?: (reason: SharedClientRebindReason) => Promise<AcpClient | undefined>;
     // brick 6e27669f: whether a record's settings differ from those the owner's
     // shared client was built from (settings-binding.ts).
-    settingsBindingDiffers?: (record: SessionRecord) => boolean;
+    /**
+     * brick 6e27669f / 7312b7d5 K3.1 — `true`: rebuild the client (the record moved and nothing holds
+     * the change back); `"folded"`: the record moved but the client keeps serving — bound without a
+     * rebuild, or deferred for live background tasks — so only the spawn-time settings flags are
+     * dropped; `false`: nothing moved.
+     */
+    settingsBindingDiffers?: (
+      record: SessionRecord,
+    ) => boolean | "folded" | Promise<boolean | "folded">;
     liveBackgroundTaskCount?: () => number;
   },
 ): Promise<void> {
@@ -2411,13 +2419,15 @@ export async function applyQueuedTaskSubscriptionLockPolicy(
     await writeSessionRecord(record);
   }
   // Read before any switch below moves the account: this is the change made from OUTSIDE.
-  const settingsChanged = options.settingsBindingDiffers?.(record) === true;
+  // brick 7312b7d5 K3.1 — `"folded"`: the record moved, the client stays; only the spawn-time flags
+  // are dropped, so a spawn-time `--model` cannot win a live-bound value back (row T6).
+  const binding = (await options.settingsBindingDiffers?.(record)) ?? false;
   try {
     const outcome = await enforceSubscriptionLockBeforeTurn(record);
     if (outcome.switchedTo) {
       return withSettingsChanged(
         await queuedSwitchResult(outcome.switchedTo, "lock", options),
-        settingsChanged,
+        binding !== false,
       );
     }
     // brick://4d517be2: proactive selection runs after lock enforcement (skipped
@@ -2429,7 +2439,7 @@ export async function applyQueuedTaskSubscriptionLockPolicy(
     if (selection.switchedTo) {
       return withSettingsChanged(
         await queuedSwitchResult(selection.switchedTo, "selection", options),
-        settingsChanged,
+        binding !== false,
       );
     }
     await enforceAutomationWeeklyCeilingBeforeTurn(record);
@@ -2437,7 +2447,19 @@ export async function applyQueuedTaskSubscriptionLockPolicy(
     await persistPreSubmitTerminalError(record, error);
     throw error;
   }
-  return settingsChanged ? await queuedSettingsRebindResult(options) : { useFreshClient: false };
+  return await settingsBindingPolicy(binding, options);
+}
+
+async function settingsBindingPolicy(
+  binding: boolean | "folded",
+  options: QueuedTaskRuntimeOptions,
+): Promise<QueuedTaskClientPolicy> {
+  if (binding === true) {
+    return await queuedSettingsRebindResult(options);
+  }
+  return binding === "folded"
+    ? { useFreshClient: false, settingsChanged: true }
+    : { useFreshClient: false };
 }
 
 function withSettingsChanged(
