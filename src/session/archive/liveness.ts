@@ -5,6 +5,7 @@ import { podModeVerdictNow } from "../../pod/placement.js";
 import { localProofScope } from "../../pod/proof-scope.js";
 import { loadSqlite } from "../../pod/sqlite-loader.js";
 import { isRecordedPidPossiblyAlive, type RecordPidIdentity } from "../../process-identity.js";
+import { readSeatStore, seatFromStore } from "../persistence/seat-store.js";
 import { hasActiveSidecar } from "./identity.js";
 
 /**
@@ -33,8 +34,20 @@ export type WakeupLiveness =
   | { status: "unevaluable"; detail: string };
 
 /**
- * One query per RUN, not per id: a non-terminal wakeup row names its session in
- * `callback_url` as `/api/sessions/<id>/message`.
+ * One query per RUN, not per id: a non-terminal wakeup row names its target in `callback_url`, in one of
+ * two forms.
+ *
+ * - `/api/sessions/<id>/message` names the SESSION directly.
+ * - `/api/seats/<seat>/message` names a SEAT — the canonical self-arm since 2026-10 (brick 068b5ce5; on
+ *   2026-12-05 every pending row on all five boxes used it). A fire is delivered to whichever session is the
+ *   seat's ACTIVE HOLDER at fire time, so the row is resolved through the seat store
+ *   (`readSeatStore` + `seatFromStore`, the access the `favorite` guard uses) and `activeHolderId` is counted
+ *   live. ONLY the active holder: a retired holder receives nothing, so archiving it strands no wakeup — this
+ *   is acpx-ui's own `wakeupLiveSessionIds` rule. A seat that is unknown or vacant adds nothing.
+ *
+ * ⚠️ The seat store is read ONLY when at least one seat-addressed row exists, so a box with session-addressed
+ * rows alone behaves as it did before. A seat store that cannot be read (malformed file, malformed row for a
+ * seat a row names) throws into the catch below and the result is `unevaluable`: every id is live.
  *
  * ⚠️ NON-TERMINAL, NOT "HAS ANY ROW". The rig's `NOTCLOSED-WAKEUP-TERMINAL`
  * fixture is the control for exactly this: its only row is `cancelled`, and an
@@ -73,20 +86,57 @@ export async function loadWakeupLiveness(
           "SELECT callback_url FROM wakeups WHERE status NOT IN ('completed','cancelled','dead_letter')",
         )
         .all() as Array<{ callback_url?: unknown }>;
-      const ids = new Set<string>();
-      for (const row of rows) {
-        const url = typeof row.callback_url === "string" ? row.callback_url : "";
-        const match = /\/api\/sessions\/([^/?#]+)\//.exec(url);
-        if (match) {
-          ids.add(decodeURIComponent(match[1]));
-        }
-      }
-      return { status: "ok", ids };
+      return { status: "ok", ids: await liveIdsFromCallbackUrls(hotDir, rows) };
     } finally {
       db.close();
     }
   } catch (error) {
     return { status: "unevaluable", detail: (error as Error).message };
+  }
+}
+
+/** The first capture of `pattern` in `url`, percent-decoded; `undefined` when the url is not of that form. */
+function idInCallbackUrl(pattern: RegExp, url: string): string | undefined {
+  const raw = pattern.exec(url)?.[1];
+  return raw === undefined ? undefined : decodeURIComponent(raw);
+}
+
+/** Split the pending rows' `callback_url`s into the sessions they name and the seats they name, and resolve the seats. */
+async function liveIdsFromCallbackUrls(
+  hotDir: string,
+  rows: ReadonlyArray<{ callback_url?: unknown }>,
+): Promise<ReadonlySet<string>> {
+  const ids = new Set<string>();
+  const seatIds = new Set<string>();
+  for (const row of rows) {
+    const url = typeof row.callback_url === "string" ? row.callback_url : "";
+    const sessionId = idInCallbackUrl(/\/api\/sessions\/([^/?#]+)\//, url);
+    const seatId = idInCallbackUrl(/\/api\/seats\/([^/?#]+)\//, url);
+    if (sessionId !== undefined) {
+      ids.add(sessionId);
+    }
+    if (seatId !== undefined) {
+      seatIds.add(seatId);
+    }
+  }
+  if (seatIds.size > 0) {
+    await addActiveHolders(hotDir, seatIds, ids);
+  }
+  return ids;
+}
+
+/** One seat-store read for the whole run; a throw (unhealthy file, malformed named row) reaches the caller's catch. */
+async function addActiveHolders(
+  hotDir: string,
+  seatIds: ReadonlySet<string>,
+  ids: Set<string>,
+): Promise<void> {
+  const store = await readSeatStore(hotDir);
+  for (const seatId of seatIds) {
+    const holder = seatFromStore(store, seatId)?.activeHolderId;
+    if (holder) {
+      ids.add(holder);
+    }
   }
 }
 
