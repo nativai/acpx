@@ -471,6 +471,13 @@ const KNOWN_SESSION_INDEX_KEYS: ReadonlySet<string> = new Set(SESSION_INDEX_ENTR
  * Seeded from history: `metadataTaskFolder` (478dab60, the legacy task_folder mechanism),
  * `outputStyle` / `appliedOutputStyle` (861dbc0d, renamed to `outputStyleDesired` /
  * `outputStyleApplied`).
+ *
+ * 🛑 ROLLOUT RULE — WHAT THE PASS-THROUGH DOES NOT COVER (brick 38e495f3, TE finding F-1): only a NEW
+ * OPTIONAL key is forward-compatible. A new `kind` value, a new REQUIRED field, or a type change of a
+ * required field makes the entry fail `parseIndexEntry` on an older build, and `readSessionIndex` then
+ * rejects the WHOLE index: the next write rebuilds it from records and strips every forward-compat
+ * key from every entry. Such a change must ship the READER's acceptance one release before any
+ * writer emits it.
  */
 const RETIRED_SESSION_INDEX_KEY_TABLE = {
   metadataTaskFolder: true,
@@ -724,6 +731,10 @@ function parseIndexEntry(raw: unknown): SessionIndexEntry | undefined {
   if (!record) {
     return undefined;
   }
+  // 🛑 NOT FORWARD-COMPATIBLE (brick 38e495f3, TE F-1): a rejection here rejects the WHOLE index
+  // (`readSessionIndex`), and the rebuild that follows strips every unknown key. A new `kind` value, a
+  // new required field or a required field's type change ships the reader's acceptance one release
+  // before any writer emits it — see the rollout rule at `RETIRED_SESSION_INDEX_KEY_TABLE`.
   if (!hasRequiredIndexEntryFields(record)) {
     return undefined;
   }
@@ -843,6 +854,11 @@ function parseKnownIndexEntryFields(
   };
 }
 
+/**
+ * 🛑 Adding a field here, or changing one's type, is NOT forward-compatible (brick 38e495f3, TE F-1):
+ * an older build rejects the entry, hence the whole index. Ship the reader's acceptance one release
+ * before any writer emits it — the rollout rule at `RETIRED_SESSION_INDEX_KEY_TABLE`.
+ */
 function hasRequiredIndexEntryFields(record: Record<string, unknown>): record is Record<
   string,
   unknown
