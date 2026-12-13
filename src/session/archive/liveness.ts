@@ -86,34 +86,57 @@ export async function loadWakeupLiveness(
           "SELECT callback_url FROM wakeups WHERE status NOT IN ('completed','cancelled','dead_letter')",
         )
         .all() as Array<{ callback_url?: unknown }>;
-      const ids = new Set<string>();
-      const seatIds = new Set<string>();
-      for (const row of rows) {
-        const url = typeof row.callback_url === "string" ? row.callback_url : "";
-        const match = /\/api\/sessions\/([^/?#]+)\//.exec(url);
-        if (match) {
-          ids.add(decodeURIComponent(match[1]));
-        }
-        const seatMatch = /\/api\/seats\/([^/?#]+)\//.exec(url);
-        if (seatMatch) {
-          seatIds.add(decodeURIComponent(seatMatch[1]));
-        }
-      }
-      if (seatIds.size > 0) {
-        const store = await readSeatStore(hotDir);
-        for (const seatId of seatIds) {
-          const holder = seatFromStore(store, seatId)?.activeHolderId;
-          if (holder) {
-            ids.add(holder);
-          }
-        }
-      }
-      return { status: "ok", ids };
+      return { status: "ok", ids: await liveIdsFromCallbackUrls(hotDir, rows) };
     } finally {
       db.close();
     }
   } catch (error) {
     return { status: "unevaluable", detail: (error as Error).message };
+  }
+}
+
+/** The first capture of `pattern` in `url`, percent-decoded; `undefined` when the url is not of that form. */
+function idInCallbackUrl(pattern: RegExp, url: string): string | undefined {
+  const raw = pattern.exec(url)?.[1];
+  return raw === undefined ? undefined : decodeURIComponent(raw);
+}
+
+/** Split the pending rows' `callback_url`s into the sessions they name and the seats they name, and resolve the seats. */
+async function liveIdsFromCallbackUrls(
+  hotDir: string,
+  rows: ReadonlyArray<{ callback_url?: unknown }>,
+): Promise<ReadonlySet<string>> {
+  const ids = new Set<string>();
+  const seatIds = new Set<string>();
+  for (const row of rows) {
+    const url = typeof row.callback_url === "string" ? row.callback_url : "";
+    const sessionId = idInCallbackUrl(/\/api\/sessions\/([^/?#]+)\//, url);
+    const seatId = idInCallbackUrl(/\/api\/seats\/([^/?#]+)\//, url);
+    if (sessionId !== undefined) {
+      ids.add(sessionId);
+    }
+    if (seatId !== undefined) {
+      seatIds.add(seatId);
+    }
+  }
+  if (seatIds.size > 0) {
+    await addActiveHolders(hotDir, seatIds, ids);
+  }
+  return ids;
+}
+
+/** One seat-store read for the whole run; a throw (unhealthy file, malformed named row) reaches the caller's catch. */
+async function addActiveHolders(
+  hotDir: string,
+  seatIds: ReadonlySet<string>,
+  ids: Set<string>,
+): Promise<void> {
+  const store = await readSeatStore(hotDir);
+  for (const seatId of seatIds) {
+    const holder = seatFromStore(store, seatId)?.activeHolderId;
+    if (holder) {
+      ids.add(holder);
+    }
   }
 }
 
