@@ -365,6 +365,163 @@ export type SessionIndex = {
   entries: SessionIndexEntry[];
 };
 
+/**
+ * Every key `SessionIndexEntry` declares — the keys `parseIndexEntry` validates itself. Typed as a
+ * `Record` over `keyof SessionIndexEntry`, so the compiler checks BOTH directions: a field added to
+ * the type and missing here is a missing-property error, a key here the type does not declare is an
+ * excess-property error. Helper-parsed groups (`seat-fields.ts`) are listed like any other key.
+ *
+ * ⚠️ A KEY MISSING FROM THIS TABLE WOULD BE PASSED THROUGH VERBATIM INSTEAD OF VALIDATED — a
+ * wrong-typed value the parser drops would come back through the pass-through. That is why the
+ * table is exhaustive by construction rather than "the keys the parsed result happens to carry".
+ */
+const SESSION_INDEX_ENTRY_KEY_TABLE: Record<keyof SessionIndexEntry, true> = {
+  file: true,
+  acpxRecordId: true,
+  acpSessionId: true,
+  agentName: true,
+  agentCommand: true,
+  cwd: true,
+  closed: true,
+  lastUsedAt: true,
+  kind: true,
+  name: true,
+  lastWriteAt: true,
+  activePath: true,
+  lastPromptAt: true,
+  favorite: true,
+  title: true,
+  createdAt: true,
+  parentSessionId: true,
+  parentSessionUrl: true,
+  parentSetAt: true,
+  spawnedBySessionId: true,
+  forkedFromSessionId: true,
+  forkedAtMessageIndex: true,
+  forkedAtMessageIndexRequested: true,
+  metadataBrick: true,
+  metadataBrickValidation: true,
+  metadataSpawnState: true,
+  metadataInfra: true,
+  metadataInfraPurpose: true,
+  metadataInfraWakeupId: true,
+  metadataBywayViewAt: true,
+  byway: true,
+  currentModelId: true,
+  sessionModel: true,
+  promptImageSupported: true,
+  desiredEffort: true,
+  depthOutcome: true,
+  depthServed: true,
+  lastTurnProvider: true,
+  lastTurnNativeFinishReason: true,
+  lastTurnProviderAt: true,
+  startedBy: true,
+  principal: true,
+  atriumOs: true,
+  sleeping: true,
+  createdBy: true,
+  forkTemplate: true,
+  worktree: true,
+  canSetModelLive: true,
+  resolvedModelLabel: true,
+  servedModel: true,
+  outputStyleDesired: true,
+  outputStyleSupported: true,
+  outputStyleApplied: true,
+  outputStyleRefused: true,
+  autoFailover: true,
+  autoSubscription: true,
+  fableDegradeOk: true,
+  modelSource: true,
+  degradedFrom: true,
+  subscription: true,
+  profile: true,
+  subscriptionSwitch: true,
+  accountSwitch: true,
+  templateEnabled: true,
+  templateCreatedAt: true,
+  templateAutoPrompt: true,
+  templateSlug: true,
+  templateVersion: true,
+  seatId: true,
+  holderOrdinal: true,
+  holderActive: true,
+  parentSeatId: true,
+  persistFailure: true,
+};
+
+/** The KNOWN index keys (see {@link SESSION_INDEX_ENTRY_KEY_TABLE}, which the compiler holds exhaustive). */
+export const SESSION_INDEX_ENTRY_KEYS: readonly (keyof SessionIndexEntry)[] = Object.keys(
+  SESSION_INDEX_ENTRY_KEY_TABLE,
+) as (keyof SessionIndexEntry)[];
+
+const KNOWN_SESSION_INDEX_KEYS: ReadonlySet<string> = new Set(SESSION_INDEX_ENTRY_KEYS);
+
+/**
+ * Index keys a past build wrote and a later build RETIRED. `parseIndexEntry` strips them, so a
+ * retired key leaves every entry on the next whole-index rewrite — the pass-through below would
+ * otherwise keep it forever on entries whose record is never rewritten (closed sessions).
+ *
+ * ⚠️ RETIRING AN INDEX KEY MEANS ADDING IT HERE, in the commit that removes it from
+ * `SessionIndexEntry`. And a retired key must NEVER be reused with a new meaning: an owner on a
+ * build from before the reuse would strip it again. The `satisfies` clause makes declaring one of
+ * these on `SessionIndexEntry` a type error.
+ *
+ * Seeded from history: `metadataTaskFolder` (478dab60, the legacy task_folder mechanism),
+ * `outputStyle` / `appliedOutputStyle` (861dbc0d, renamed to `outputStyleDesired` /
+ * `outputStyleApplied`).
+ *
+ * 🛑 ROLLOUT RULE — WHAT THE PASS-THROUGH DOES NOT COVER (brick 38e495f3, TE finding F-1): only a NEW
+ * OPTIONAL key is forward-compatible. A new `kind` value, a new REQUIRED field, or a type change of a
+ * required field makes the entry fail `parseIndexEntry` on an older build, and `readSessionIndex` then
+ * rejects the WHOLE index: the next write rebuilds it from records and strips every forward-compat
+ * key from every entry. Such a change must ship the READER's acceptance one release before any
+ * writer emits it.
+ */
+const RETIRED_SESSION_INDEX_KEY_TABLE = {
+  metadataTaskFolder: true,
+  outputStyle: true,
+  appliedOutputStyle: true,
+} as const satisfies Record<string, true> & Partial<Record<keyof SessionIndexEntry, never>>;
+
+export const RETIRED_SESSION_INDEX_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(RETIRED_SESSION_INDEX_KEY_TABLE),
+);
+
+/**
+ * Copy every key of `raw` that is neither KNOWN nor RETIRED onto `entry`, VERBATIM, whatever its
+ * JSON type (brick 38e495f3). This is the forward-compat half of the index: an owner on build N
+ * rewrites the whole index every few seconds, and before this it rebuilt every untouched entry from
+ * its own field list — stripping every key build N+1 had added, from every session, on every write.
+ * Build N never reads an unknown key, so its shape cannot hurt it; build N+1 validates it through
+ * its own parser.
+ *
+ * `defineProperty`, not assignment: a JSON `__proto__` key is an own data property, and assigning
+ * it would set the entry's prototype instead of carrying the key.
+ *
+ * ⚠️ DO NOT CARRY THESE ONTO A TOUCHED ENTRY. `toSessionIndexEntry` stays a pure projection of the
+ * record: carrying the previous entry's unknown keys forward would let an old build preserve a value
+ * the new build has since changed in the record. `test/session-index-unknown-keys.test.ts` pins both.
+ */
+function carryUnknownIndexKeys(
+  entry: SessionIndexEntry,
+  raw: Record<string, unknown>,
+): SessionIndexEntry {
+  for (const [key, value] of Object.entries(raw)) {
+    if (KNOWN_SESSION_INDEX_KEYS.has(key) || RETIRED_SESSION_INDEX_KEYS.has(key)) {
+      continue;
+    }
+    Object.defineProperty(entry, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return entry;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return undefined;
@@ -569,12 +726,15 @@ function worktreeFromIndexEntry(raw: unknown): SessionWorktree | undefined {
   return value ? worktreeOf(value.path, value.branch, value.repo) : undefined;
 }
 
-// eslint-disable-next-line complexity -- flat field-by-field projection of the optional hot-path enrichment scalars; linear, not branchy logic
 function parseIndexEntry(raw: unknown): SessionIndexEntry | undefined {
   const record = asRecord(raw);
   if (!record) {
     return undefined;
   }
+  // 🛑 NOT FORWARD-COMPATIBLE (brick 38e495f3, TE F-1): a rejection here rejects the WHOLE index
+  // (`readSessionIndex`), and the rebuild that follows strips every unknown key. A new `kind` value, a
+  // new required field or a required field's type change ships the reader's acceptance one release
+  // before any writer emits it — see the rollout rule at `RETIRED_SESSION_INDEX_KEY_TABLE`.
   if (!hasRequiredIndexEntryFields(record)) {
     return undefined;
   }
@@ -586,7 +746,24 @@ function parseIndexEntry(raw: unknown): SessionIndexEntry | undefined {
   // toSessionIndexEntry and writes back every OTHER entry exactly as parsed here
   // — so dropping these on parse would strip enrichment off all untouched
   // sessions on every record write. Lenient: a wrong-typed optional field is
-  // dropped, never rejects the entry.
+  // dropped, never rejects the entry. Keys this build does not know are carried
+  // verbatim (carryUnknownIndexKeys), so a NEWER build's fields survive too.
+  return carryUnknownIndexKeys(parseKnownIndexEntryFields(record, record.kind), record);
+}
+
+// eslint-disable-next-line complexity -- flat field-by-field projection of the optional hot-path enrichment scalars; linear, not branchy logic
+function parseKnownIndexEntryFields(
+  record: Record<string, unknown> & {
+    file: string;
+    acpxRecordId: string;
+    acpSessionId: string;
+    agentCommand: string;
+    cwd: string;
+    lastUsedAt: string;
+    closed: boolean;
+  },
+  kind: "session" | "subagent" | undefined,
+): SessionIndexEntry {
   return {
     file: record.file,
     acpxRecordId: record.acpxRecordId,
@@ -596,7 +773,7 @@ function parseIndexEntry(raw: unknown): SessionIndexEntry | undefined {
     cwd: record.cwd,
     closed: record.closed,
     lastUsedAt: record.lastUsedAt,
-    kind: record.kind,
+    kind,
     lastWriteAt: optionalString(record.lastWriteAt),
     activePath: optionalString(record.activePath),
     lastPromptAt: optionalString(record.lastPromptAt),
@@ -677,6 +854,11 @@ function parseIndexEntry(raw: unknown): SessionIndexEntry | undefined {
   };
 }
 
+/**
+ * 🛑 Adding a field here, or changing one's type, is NOT forward-compatible (brick 38e495f3, TE F-1):
+ * an older build rejects the entry, hence the whole index. Ship the reader's acceptance one release
+ * before any writer emits it — the rollout rule at `RETIRED_SESSION_INDEX_KEY_TABLE`.
+ */
 function hasRequiredIndexEntryFields(record: Record<string, unknown>): record is Record<
   string,
   unknown

@@ -104,7 +104,58 @@ const OPTIONAL_ENTRY_KEYS = [
   "lastSeq",
 ] as const satisfies readonly (keyof ArchiveIndexEntry)[];
 
-/** ⚠️ Optional keys are OMITTED when absent, never `null` (formats §4.3). */
+/**
+ * Every key `ArchiveIndexEntry` declares. A `Record` over its `keyof`, so the compiler holds it
+ * exhaustive in BOTH directions (missing-property / excess-property). Anything else on an entry is
+ * an UNKNOWN key: a newer build's field, carried verbatim (brick 38e495f3) — shards are
+ * read-modify-written (`mutateArchiveIndexShard`), so an older build that dropped them would strip
+ * a newer build's fields from every untouched entry of every shard it rewrote.
+ */
+const ARCHIVE_INDEX_ENTRY_KEY_TABLE: Record<keyof ArchiveIndexEntry, true> = {
+  id: true,
+  archivedAt: true,
+  reason: true,
+  wave: true,
+  kind: true,
+  name: true,
+  cwd: true,
+  agentName: true,
+  brick: true,
+  closed: true,
+  closedAt: true,
+  lastUsedAt: true,
+  createdAt: true,
+  lastSeq: true,
+  files: true,
+  bytes: true,
+};
+
+const KNOWN_ARCHIVE_INDEX_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(ARCHIVE_INDEX_ENTRY_KEY_TABLE),
+);
+
+/**
+ * Shard-entry keys a past build wrote and a later build RETIRED — stripped on every rewrite, where
+ * the unknown-key pass-through would otherwise keep them forever.
+ *
+ * ⚠️ RETIRING A SHARD-ENTRY KEY MEANS ADDING IT HERE, in the commit that removes it from
+ * `ArchiveIndexEntry`, and a retired key must NEVER be reused with a new meaning (the `satisfies`
+ * clause makes declaring one on `ArchiveIndexEntry` a type error). None retired so far.
+ */
+const RETIRED_ARCHIVE_INDEX_KEY_TABLE = {} as const satisfies Record<string, true> &
+  Partial<Record<keyof ArchiveIndexEntry, never>>;
+
+export const RETIRED_ARCHIVE_INDEX_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(RETIRED_ARCHIVE_INDEX_KEY_TABLE),
+);
+
+/**
+ * ⚠️ Optional keys are OMITTED when absent, never `null` (formats §4.3). Keys the format does not
+ * know (and has not retired) follow `bytes` VERBATIM, in their input order — a newer build's
+ * fields, which this build must not strip (brick 38e495f3). An entry built from a record carries
+ * none; one rebuilt from a parsed entry (`parseEntry`, the compress sweep's `{ ...entry, bytes }`)
+ * keeps them. `defineProperty`, so a JSON `__proto__` key stays a key.
+ */
 export function buildArchiveIndexEntry(input: ArchiveIndexEntry): ArchiveIndexEntry {
   const entry: Record<string, unknown> = {
     id: input.id,
@@ -120,6 +171,16 @@ export function buildArchiveIndexEntry(input: ArchiveIndexEntry): ArchiveIndexEn
   }
   entry.files = input.files;
   entry.bytes = input.bytes;
+  for (const [key, value] of Object.entries(input)) {
+    if (!KNOWN_ARCHIVE_INDEX_KEYS.has(key) && !RETIRED_ARCHIVE_INDEX_KEYS.has(key)) {
+      Object.defineProperty(entry, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
   return entry as unknown as ArchiveIndexEntry;
 }
 
@@ -173,7 +234,11 @@ function parseEntry(value: unknown): ArchiveIndexEntry | undefined {
   if (!required) {
     return undefined;
   }
+  // `...raw` first: its UNKNOWN keys ride through `buildArchiveIndexEntry`'s pass-through; every
+  // KNOWN key is overwritten below by its validated value (a wrong-typed one becomes `undefined`
+  // and is omitted — never resurrected).
   return buildArchiveIndexEntry({
+    ...raw,
     ...required,
     kind: str(raw.kind),
     name: str(raw.name),
