@@ -44,7 +44,8 @@ async function writeRecord(dir: string, id: string): Promise<void> {
   });
   const lines = Array.from(
     { length: LOG_MESSAGES },
-    (_, i) => `${JSON.stringify({ Agent: { content: [{ Text: `${id} ${i}` }], tool_results: {} } })}\n`,
+    (_, i) =>
+      `${JSON.stringify({ Agent: { content: [{ Text: `${id} ${i}` }], tool_results: {} } })}\n`,
   ).join("");
   await fs.writeFile(
     path.join(dir, `${id}.json`),
@@ -80,7 +81,10 @@ function assertLookupFailure(error: unknown, file: string): void {
     !(error instanceof SessionNotFoundError),
     `an existing but unreadable record answered not-found: ${String(error)}`,
   );
-  assert.ok(error instanceof SessionLookupError, `expected SessionLookupError, got ${String(error)}`);
+  assert.ok(
+    error instanceof SessionLookupError,
+    `expected SessionLookupError, got ${String(error)}`,
+  );
   assert.equal(error.filePath, file);
   assert.match(error.message, /EISDIR/);
   assert.ok(error.message.includes(file), error.message);
