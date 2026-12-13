@@ -402,7 +402,7 @@ export async function reportBackgroundTasksEnded(params: {
     armBackgroundTaskNotice(
       params.sessionId,
       `⟦BACKGROUND-TASKS-ENDED⟧ acpx ended ${count} of this session's background ` +
-        `task${count === 1 ? "" : "s"} (${agent}): ${params.tasks.map(taskPhrase).join(", ")}. ` +
+        `tasks (${agent}): ${params.tasks.map(taskPhrase).join(", ")}. ` +
         "Restart any you still need.",
     );
   }

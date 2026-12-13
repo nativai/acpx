@@ -424,6 +424,26 @@ test("reactive failover still switches, and its recycle line counts the task it 
         log,
         /queue owner recycling session \S+ after turn \(reason=account-switch; switched to target by failover\); killing 1 live background task\(s\)/u,
       );
+      // brick 7312b7d5 K5 (N4) — never silent: the UI and the spawner are told why.
+      const ended = (await readText(sessionFile(rig, id, ".messages.ndjson")))
+        .split("\n")
+        .filter((line) => line.includes('"acpx_event"'))
+        .map(
+          (line) =>
+            (JSON.parse(line) as { Agent?: { acpx_event?: Record<string, unknown> } }).Agent
+              ?.acpx_event,
+        );
+      assert.equal(
+        ended.length,
+        1,
+        `no acpx_event for the failover kill:\n${await diagnose(rig, id)}`,
+      );
+      assert.equal(ended[0]?.reason, "failover");
+      assert.equal(ended[0]?.to, "target");
+      assert.match(
+        JSON.stringify(ended[0]?.tasks),
+        /"task_id":"lost4","task_type":"[^"]+".*"consented":false/u,
+      );
     } finally {
       await closeSession(rig, id);
     }
