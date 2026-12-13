@@ -97,9 +97,10 @@ import {
 } from "./contracts.js";
 import { reapTranscriptsAtOwnerExit, type OwnerExitKind } from "./owner-exit-transcript-reap.js";
 import {
-  changedSettingLabel,
   createOwnerSettingsBinder,
+  forcingSetting,
   reportBackgroundTasksEnded,
+  settingsKillReason,
   type BackgroundTasksEndedReason,
 } from "./owner-settings-binder.js";
 import {
@@ -1315,9 +1316,14 @@ type BindSettingsReply = { bound: "now" | "turn-end"; backgroundTasks?: Record<s
 type KillReason = { reason: BackgroundTasksEndedReason; from?: string; to?: string };
 
 /** K5 — why a rebuild before (or between) turns ended the tasks. */
-function rebuildKillReason(reason: SharedClientRebindReason, record: SessionRecord): KillReason {
+function rebuildKillReason(
+  reason: SharedClientRebindReason,
+  record: SessionRecord,
+  tasks: readonly LiveBackgroundTask[],
+  consent: BindSettingsConsent | undefined,
+): KillReason {
   if (reason.kind === "settings") {
-    return { reason: "setting-consented" };
+    return { reason: settingsKillReason(tasks, consent) };
   }
   const from = record.acpx?.session_options?.account_switch?.fromProfile;
   return {
@@ -1673,11 +1679,11 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         ended = { reap, claudeGone };
         await reportBackgroundTasksEnded({
           sessionId: options.sessionId,
-          ...rebuildKillReason(reason, record),
+          ...rebuildKillReason(reason, record, tasksBefore, consent),
           tasks: tasksBefore,
           consentedTaskIds: consent?.taskIds,
           reap,
-          setting: changedSettingLabel(consent, boundBefore, record),
+          ...(reason.kind === "settings" ? { setting: forcingSetting(boundBefore, record) } : {}),
           ownerSurvives: true,
         });
       },

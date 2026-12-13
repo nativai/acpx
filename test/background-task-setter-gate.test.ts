@@ -35,7 +35,9 @@ import {
 import { isProcessAlive, readQueueOwnerProcessIdentity } from "../src/cli/queue/lease-store.js";
 import {
   createOwnerSettingsBinder,
+  forcingSetting,
   reportBackgroundTasksEnded,
+  settingsKillReason,
   type BackgroundTasksEndedReason,
 } from "../src/cli/session/owner-settings-binder.js";
 import { setSessionOutputStyle } from "../src/cli/session/session-control.js";
@@ -246,6 +248,7 @@ const promptOp = (rig: Rig, text: string) =>
 type AcpxEvent = {
   kind: string;
   reason: string;
+  summary?: string;
   from?: string;
   to?: string;
   setting?: string;
@@ -486,6 +489,8 @@ test("N2/T2: --kill-background-tasks on an idle owner ends the task now and repo
       const ended = events.find((event) => event.kind === "background_tasks_ended");
       assert.ok(ended, JSON.stringify(events));
       assert.equal(ended.reason, "setting-consented");
+      assert.equal(ended.setting, "outputStyle");
+      assert.equal(ended.value, "Explanatory");
       assert.deepEqual(
         ended.tasks.map((task) => [task.task_id, task.consented]),
         [["n2task", true]],
@@ -497,7 +502,7 @@ test("N2/T2: --kill-background-tasks on an idle owner ends the task now and repo
       await prompt(rig, id, "echo after-consent");
       assert.match(
         `${promptOp(rig, "echo after-consent")?.turnContext ?? ""}${await diag(rig, id)}\nprompts: ${JSON.stringify(readOps(rig).filter((op) => op.method === "session/prompt"))}`,
-        /⟦BACKGROUND-TASKS-ENDED⟧ acpx ended 1 of this session's background tasks \(output style changed, confirmed by a person\): .*\(task n2task\)\. Restart any you still need\./,
+        /⟦BACKGROUND-TASKS-ENDED⟧ acpx ended 1 of this session's background tasks \(output style changed, with confirmation\): .*\(task n2task\)\. Restart any you still need\./,
       );
       assert.equal((await readRecord(rig, id)).acpx?.applied_output_style, "Explanatory");
     } finally {
@@ -759,6 +764,75 @@ test("T4/N4: a lock switch before a turn ends the task loudly — owner.log, acp
   });
 });
 
+test("F-1/R4: an UNCONSENTED account write (a CLI without the gate) with a live task → setting-changed, named after the profile, no 'person'", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig);
+    try {
+      await prompt(rig, id, "bg-task 120000 r4task");
+      assert.equal((await readRecord(rig, id)).acpx?.session_options?.profile, "dflt");
+      await writeTranscript(rig, id, "dflt");
+      await writeTranscript(rig, id, "target");
+      // What an older CLI (or the gate's 2 s fail-open) leaves behind: a pending style, then a profile
+      // move written to the record — no consent, no bind_settings, the owner untouched.
+      const file = sessionFile(rig, id, ".json");
+      const disk = JSON.parse(await fs.readFile(file, "utf8")) as {
+        acpx: {
+          session_options?: Record<string, unknown>;
+          desired_config_options?: Record<string, unknown>;
+        };
+      };
+      disk.acpx.session_options = {
+        ...disk.acpx.session_options,
+        output_style: "Explanatory",
+        profile: "target",
+      };
+      disk.acpx.desired_config_options = {
+        ...disk.acpx.desired_config_options,
+        outputStyle: "Explanatory",
+      };
+      await fs.writeFile(file, `${JSON.stringify(disk, null, 2)}\n`);
+
+      await prompt(rig, id, "echo after-old-cli");
+      const log = await ownerLog(rig, id);
+      assert.match(
+        log,
+        /ended 1 live background task\(s\) of session \S+ \(reason=setting-changed\): r4task \(not consented\)/,
+        log,
+      );
+      const ended = (await acpxEvents(rig, id)).find(
+        (event) => event.kind === "background_tasks_ended",
+      );
+      assert.ok(ended, await diag(rig, id));
+      assert.equal(ended.reason, "setting-changed");
+      assert.equal(
+        ended.setting,
+        "profile",
+        "named after the first differing slot, not the forcing one",
+      );
+      assert.equal(ended.value, "target");
+      assert.deepEqual(
+        ended.tasks.map((task) => [task.task_id, task.consented]),
+        [["r4task", false]],
+      );
+      const summary = ended.summary ?? "";
+      assert.match(
+        summary,
+        /profile changed without a confirmation covering these background tasks/,
+      );
+      const line = promptOp(rig, "echo after-old-cli")?.turnContext ?? "";
+      assert.match(
+        line,
+        /⟦BACKGROUND-TASKS-ENDED⟧ .*\(profile changed without a confirmation covering these tasks\)/,
+      );
+      for (const text of [summary, line]) {
+        assert.doesNotMatch(text, /person/i);
+      }
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
 test("N4 structural: the one turn-boundary exit and every in-place client replacement report through K5; a planted silent site is flagged", async () => {
   const source = await fs.readFile(
     path.join(SRC_DIR, "cli/session/queue-owner-runtime.ts"),
@@ -799,6 +873,7 @@ test("N4 unit: every kill reason writes its acpx_event (snake_case, synthetic) a
   await withTempHome(async (homeDir) => {
     const reasons: BackgroundTasksEndedReason[] = [
       "setting-consented",
+      "setting-changed",
       "lock-switch",
       "selection",
       "failover",
@@ -855,7 +930,11 @@ test("N4 unit: every kill reason writes its acpx_event (snake_case, synthetic) a
       );
     }
     assert.equal(events[0]?.acpx_event?.tasks[0]?.consented, true);
-    assert.equal(events[3]?.acpx_event?.tasks[0]?.consented, false);
+    assert.equal(events[1]?.acpx_event?.tasks[0]?.consented, false);
+    for (const agent of events) {
+      // Amendment A-2 / TE R6: acpx cannot know who passed the flag — an agent may.
+      assert.doesNotMatch(agent.acpx_event?.summary ?? "", /person/i, agent.acpx_event?.reason);
+    }
     const notice = takeBackgroundTaskNotices(sessionId);
     assert.match(
       notice ?? "",
@@ -866,6 +945,108 @@ test("N4 unit: every kill reason writes its acpx_event (snake_case, synthetic) a
       /hit its limit/,
       "an exiting owner armed a line it cannot deliver",
     );
+  });
+});
+
+test("A-2 unit (TE F-1, R3, R6): the reason splits on consent coverage, the forcing slot names the change, no 'person'", async () => {
+  const task = (taskId: string) => ({ taskId, taskType: "local_bash", description: taskId });
+  // R3: consent for {A}, B started late → at least one ended task was not covered.
+  const consentA = { taskIds: ["A"], slots: { "session_options.profile": "subB" } };
+  assert.equal(settingsKillReason([task("A"), task("B")], consentA), "setting-changed");
+  assert.equal(settingsKillReason([task("A")], consentA), "setting-consented");
+  // F-1: no consent at all (an old CLI's `set profile`, or the gate's fail-open).
+  assert.equal(settingsKillReason([task("A")], undefined), "setting-changed");
+
+  const base = makeSessionRecord({
+    acpxRecordId: "a2",
+    acpSessionId: "a2",
+    agentCommand: "node /opt/claude-agent-acp/dist/index.js",
+    cwd: "/",
+    acpx: {
+      session_options: { profile: "subA", model: "sonnet" },
+      applied_output_style: "default",
+    },
+  });
+  const bound = settingsBindingFingerprint(base);
+  const style = {
+    session_options: { ...base.acpx?.session_options, output_style: "Explanatory" },
+    desired_config_options: { outputStyle: "Explanatory" },
+  };
+  // F-1: a pending style AND an account change → the account forced the rebuild.
+  const both = {
+    ...base,
+    acpx: {
+      ...base.acpx,
+      ...style,
+      session_options: { ...style.session_options, profile: "subB" },
+    },
+  };
+  assert.deepEqual(forcingSetting(bound, both), {
+    setting: "profile",
+    label: "profile",
+    value: "subB",
+  });
+  assert.deepEqual(forcingSetting(bound, { ...base, acpx: { ...base.acpx, ...style } }), {
+    setting: "outputStyle",
+    label: "output style",
+    value: "Explanatory",
+  });
+  const model = {
+    ...base,
+    acpx: { ...base.acpx, session_options: { ...base.acpx?.session_options, model: "or/x" } },
+  };
+  assert.equal(forcingSetting(bound, model)?.setting, "model");
+
+  await withTempHome(async (homeDir) => {
+    const sessionId = "a2-wording";
+    const file = path.join(homeDir, ".acpx", "sessions", `${sessionId}.json`);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const record = makeSessionRecord({
+      acpxRecordId: sessionId,
+      acpSessionId: `${sessionId}-acp`,
+      agentCommand: "node /opt/claude-agent-acp/dist/index.js",
+      cwd: homeDir,
+    });
+    await fs.writeFile(file, `${JSON.stringify(serializeSessionRecordForDisk(record), null, 2)}\n`);
+    const stderr = process.stderr.write;
+    process.stderr.write = (() => true) as typeof process.stderr.write;
+    const notices: string[] = [];
+    try {
+      for (const reason of ["setting-consented", "setting-changed"] as const) {
+        await reportBackgroundTasksEnded({
+          sessionId,
+          reason,
+          tasks: [task("A")],
+          consentedTaskIds: reason === "setting-consented" ? ["A"] : [],
+          setting: { setting: "profile", label: "profile", value: "subB" },
+          ownerSurvives: true,
+        });
+        notices.push(takeBackgroundTaskNotices(sessionId) ?? "");
+      }
+    } finally {
+      process.stderr.write = stderr;
+    }
+    // R6: the flag may have been passed by an agent — "with confirmation", never "a person".
+    assert.match(notices[0] ?? "", /\(profile changed, with confirmation\)/);
+    assert.match(
+      notices[1] ?? "",
+      /\(profile changed without a confirmation covering these tasks\)/,
+    );
+    const events = (await resolveSessionRecord(sessionId)).messages.flatMap((message) =>
+      message !== "Resume" && "Agent" in message && message.Agent.acpx_event
+        ? [message.Agent.acpx_event]
+        : [],
+    );
+    assert.deepEqual(
+      events.map((event) => [event.reason, event.setting, event.value]),
+      [
+        ["setting-consented", "profile", "subB"],
+        ["setting-changed", "profile", "subB"],
+      ],
+    );
+    for (const text of [...notices, ...events.map((event) => event.summary)]) {
+      assert.doesNotMatch(text, /person/i);
+    }
   });
 });
 

@@ -23,7 +23,7 @@ import type { LiveBackgroundTask } from "./background-task-tracker.js";
 /**
  * brick 7312b7d5 K3 — what an owner's shared client is bound to, and the guarantee AT THE KILL
  * POINT: with ≥ 1 live background task the owner rebuilds (and so ends them) only for a change that
- * needs a new process AND either carries a person's consent covering every live task, or moves the
+ * needs a new process AND either carries a caller's consent covering every live task, or moves the
  * account (D6). Everything else is bound without a rebuild (the fold) or waits, loudly.
  *
  * ⚠️ THE DEFAULT AT THE KILL POINT IS TO DEFER. A task that started after the setter's gate read the
@@ -38,7 +38,7 @@ export type OwnerSettingsBinder = {
   setBound(fingerprint: string): void;
   /** K3.1 memo: a LIVE slot the owner applied to its own held session. */
   noteLiveApplied(slot: string, value: unknown): void;
-  /** K3.2: a person's consent, kept in memory only. A newer consent replaces an older one. */
+  /** K3.2: a caller's consent (`--kill-background-tasks`), kept in memory only. A newer consent replaces an older one. */
   setConsent(consent: BindSettingsConsent): void;
   hasConsent(): boolean;
   consent(): BindSettingsConsent | undefined;
@@ -176,17 +176,7 @@ type PendingSetting = { setting: string; label: string; slot: string };
 /** The setting a deferral holds back, for the person-facing lines: the first non-principal slot. */
 function pendingSetting(left: string[]): PendingSetting | undefined {
   const slot = left.find((candidate) => settingsSlotClass(candidate) !== "waits");
-  if (!slot) {
-    return undefined;
-  }
-  if (settingsSlotClass(slot) === "style") {
-    return { setting: "outputStyle", label: "output style", slot: "session_options.output_style" };
-  }
-  if (slot === MODEL_SLOT) {
-    return { setting: "model", label: "model", slot };
-  }
-  const name = slot.slice(slot.indexOf(".") + 1);
-  return { setting: name, label: name.replace("_", " "), slot };
+  return slot === undefined ? undefined : slotSetting(slot);
 }
 
 function taskPhrase(task: {
@@ -305,6 +295,7 @@ function eventReap(reap: ReapReport): NonNullable<SessionAcpxEvent["reap"]> {
 /** K5-2 kill reasons. `selection` cannot meet a live task (proactive selection defers). */
 export type BackgroundTasksEndedReason =
   | "setting-consented"
+  | "setting-changed"
   | "lock-switch"
   | "selection"
   | "failover"
@@ -317,9 +308,15 @@ type PhraseInput = { from: string; to: string; setting: string };
 const ENDED_PHRASES: Readonly<
   Record<BackgroundTasksEndedReason, (input: PhraseInput) => { summary: string; agent: string }>
 > = {
+  // ⚠️ NEVER "a person" (Amendment A-2): acpx cannot know who passed --kill-background-tasks — an
+  // agent may (TE R6). And a rebuild that ended a task outside the consent is `setting-changed`.
   "setting-consented": ({ setting }) => ({
-    summary: `This session's ${setting} changed, and a person confirmed ending its background tasks.`,
-    agent: `${setting} changed, confirmed by a person`,
+    summary: `This session's ${setting} changed with confirmation, which ended its background tasks.`,
+    agent: `${setting} changed, with confirmation`,
+  }),
+  "setting-changed": ({ setting }) => ({
+    summary: `This session's ${setting} changed without a confirmation covering these background tasks, which ended them.`,
+    agent: `${setting} changed without a confirmation covering these tasks`,
   }),
   "lock-switch": ({ from, to }) => ({
     summary: `The session moved from ${from} to ${to} because ${from} is locked.`,
@@ -366,6 +363,21 @@ function endedPhrases(params: {
  * kill — the reason at the top of the agent's next turn. Call BEFORE the chip-clearing empty
  * `_claude/backgroundTasks` line, so the entry precedes it.
  */
+/** The entry's optional fields: the account/model ends, the reap, and the forcing setting (A-2). */
+function endedEventDetails(params: {
+  from?: string;
+  to?: string;
+  reap?: ReapReport;
+  setting?: ForcingSetting;
+}): Partial<SessionAcpxEvent> {
+  return {
+    ...(params.from !== undefined ? { from: params.from } : {}),
+    ...(params.to !== undefined ? { to: params.to } : {}),
+    ...(params.reap ? { reap: eventReap(params.reap) } : {}),
+    ...(params.setting ? { setting: params.setting.setting, value: params.setting.value } : {}),
+  };
+}
+
 export async function reportBackgroundTasksEnded(params: {
   sessionId: string;
   reason: BackgroundTasksEndedReason;
@@ -374,14 +386,15 @@ export async function reportBackgroundTasksEnded(params: {
   reap?: ReapReport;
   from?: string;
   to?: string;
-  setting?: string;
+  /** The setting that FORCED a settings rebuild ({@link forcingSetting}). */
+  setting?: ForcingSetting;
   ownerSurvives: boolean;
 }): Promise<void> {
   if (params.tasks.length === 0) {
     return;
   }
   const consented = new Set(params.consentedTaskIds ?? []);
-  const { summary, agent } = endedPhrases(params);
+  const { summary, agent } = endedPhrases({ ...params, setting: params.setting?.label });
   process.stderr.write(
     `[acpx] queue owner ended ${params.tasks.length} live background task(s) of session ` +
       `${params.sessionId} (reason=${params.reason}): ` +
@@ -392,10 +405,8 @@ export async function reportBackgroundTasksEnded(params: {
     reason: params.reason,
     at: new Date().toISOString(),
     summary,
-    ...(params.from !== undefined ? { from: params.from } : {}),
-    ...(params.to !== undefined ? { to: params.to } : {}),
+    ...endedEventDetails(params),
     tasks: params.tasks.map((task) => eventTask(task, consented.has(task.taskId))),
-    ...(params.reap ? { reap: eventReap(params.reap) } : {}),
   });
   if (params.ownerSurvives) {
     const count = params.tasks.length;
@@ -408,12 +419,51 @@ export async function reportBackgroundTasksEnded(params: {
   }
 }
 
-/** The person-facing name of what a settings rebuild changed (the consent's, else the slots'). */
-export function changedSettingLabel(
+export type ForcingSetting = { setting: string; label: string; value: unknown };
+
+/** A slot's setting name and person-facing label (a style's two slots are one setting). */
+function slotSetting(slot: string): { setting: string; label: string; slot: string } {
+  if (settingsSlotClass(slot) === "style") {
+    return { setting: "outputStyle", label: "output style", slot: "session_options.output_style" };
+  }
+  if (slot === MODEL_SLOT) {
+    return { setting: "model", label: "model", slot };
+  }
+  const name = slot.slice(slot.indexOf(".") + 1);
+  return { setting: name, label: name.replaceAll("_", " "), slot };
+}
+
+/**
+ * Amendment A-2 — the setting a settings rebuild is NAMED after is the slot that FORCED it: an account
+ * slot (profile/subscription) before output style, before the model. Never "the first differing slot":
+ * an account rebind with a style also pending was reported as a style change (TE F-1).
+ */
+export function forcingSetting(bound: string, record: SessionRecord): ForcingSetting | undefined {
+  const left = differingSlots(bound, record);
+  const slot =
+    left.find((candidate) => settingsSlotClass(candidate) === "account") ??
+    left.find((candidate) => settingsSlotClass(candidate) === "style") ??
+    left.find((candidate) => candidate === MODEL_SLOT) ??
+    left.find((candidate) => settingsSlotClass(candidate) !== "waits") ??
+    left[0];
+  if (slot === undefined) {
+    return undefined;
+  }
+  const named = slotSetting(slot);
+  return {
+    setting: named.setting,
+    label: named.label,
+    value: settingsBindingValues(record).get(named.slot),
+  };
+}
+
+/** Amendment A-2 — `setting-consented` only when EVERY ended task was in the consent. */
+export function settingsKillReason(
+  tasks: readonly LiveBackgroundTask[],
   consent: BindSettingsConsent | undefined,
-  bound: string,
-  record: SessionRecord,
-): string | undefined {
-  const slots = consent ? Object.keys(consent.slots) : differingSlots(bound, record);
-  return pendingSetting(slots)?.label;
+): "setting-consented" | "setting-changed" {
+  const ids = new Set(consent?.taskIds ?? []);
+  return consent && tasks.every((task) => ids.has(task.taskId))
+    ? "setting-consented"
+    : "setting-changed";
 }
