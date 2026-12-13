@@ -523,6 +523,9 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   "session/persistence/seat-store.ts::wipeControlContents": NOT(
     "the control state directory (never the sessions dir): every name in it is removed by `acpx seats control-init`",
   ),
+  "session/persistence/seat-store-salvage.ts::listQuarantinedCopies": NOT(
+    "the seat store's directory (control/, or the sessions dir on a pre-move box), keeping only `<store>.corrupt-*` quarantined copies — it reads no record; the backfill salvages seat names from them (brick e938ca7a)",
+  ),
   "session/persistence/seat-archive.ts::unfoldRacedHolders": NOT(
     "a Set of hot names for `<id>.json` existence checks (Set.has)",
   ),
