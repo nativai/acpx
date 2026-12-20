@@ -308,7 +308,10 @@ async function acceptModelForNextTurn(
   return { record, resumed: false, validatedAgainst: "record", ...PENDING_NEXT_TURN };
 }
 
-/** {@link acceptModelForNextTurn} for `effort` / `reasoning_effort`; every other option is refused. */
+/**
+ * {@link acceptModelForNextTurn} for `effort` / `reasoning_effort`. Another option can reach this only
+ * from a non-CLI caller that set `recycleOwner` itself; it keeps the old refusal.
+ */
 async function acceptConfigOptionForNextTurn(
   options: SessionSetConfigOptionOptions,
 ): Promise<SessionSetConfigOptionResult> {
@@ -449,7 +452,8 @@ export async function setSessionConfigOption(
   // A-69 (3) / A-16: the wake guard also judges a lease acpx cannot parse; the no-owner fallbacks below never see it.
   await refuseWakeWhilePodNotGone(options.sessionId);
   // CLI-verb path: a depth change with a turn in flight is taken for the NEXT turn (brick
-  // e18c10a3), any other option is refused as before; an idle owner rebinds after the apply below
+  // e18c10a3). The CLI sets recycleOwner for depth ids only, so `set mode` and other options never
+  // probe and keep their live apply (row SS5); an idle owner rebinds after the apply below
   // (setDesiredConfigOption also syncs session_options.effort, which the owner reads into its
   // context). Internal/replay callers leave recycleOwner off (multi-caller guard).
   const owner = await readOwnerTurnState(options.sessionId, options.recycleOwner);

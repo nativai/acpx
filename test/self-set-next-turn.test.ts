@@ -8,9 +8,11 @@
 //
 //   SS1/SS2  accepted mid-turn, pending, record written — and NO set request reached the owner (a)
 //   SS3/SS4  an invalid value mid-turn is still refused, nothing written (b)
-//   SS5      an option that is not a depth (`mode`) keeps the refusal
+//   SS5      `set mode` mid-turn on the path the CLI takes: NOT taken by the next-turn arm (no
+//            `pending`); it stays the pre-existing live apply, which this item does not change
 //   SS6      the record cannot vouch (unclassified adapter) → the refusal stays, with the reason
 //   C1       the sets survive a REAL turn's own record writes (runQueuedTask) (c)
+//   S1       `served` describes the turn by the pins it STARTED under; the next turn by the new ones
 //   F1       the turn-end floor check judges the turn by the pins it STARTED under
 //   L1       model then effort in one turn: the stale snapshot falls back to the model's ladder
 import assert from "node:assert/strict";
@@ -22,10 +24,15 @@ import type { QueueTask } from "../src/cli/queue/ipc.js";
 import { isProcessAlive, readQueueOwnerProcessIdentity } from "../src/cli/queue/lease-store.js";
 import { runQueuedTask } from "../src/cli/session/runtime.js";
 import { setSessionConfigOption, setSessionModel } from "../src/cli/session/session-control.js";
+import {
+  activeTranscriptConfigDir,
+  transcriptCwdHash,
+} from "../src/config/subscription-transcript.js";
 import { buildCatalogue } from "../src/models/catalogue.js";
 import { textPrompt } from "../src/prompt-content.js";
 import { setDesiredConfigOption } from "../src/session/mode-preference.js";
-import { enforceModelFloorPostServe, turnStartPins } from "../src/session/model-floor-enforce.js";
+import { enforceModelFloorPostServe } from "../src/session/model-floor-enforce.js";
+import { turnStartPins } from "../src/session/model-floor.js";
 import { resolveSessionRecord, writeSessionRecord } from "../src/session/persistence.js";
 import { serializeSessionRecordForDisk } from "../src/session/persistence/serialize.js";
 import { nextTurnConfigOptionVerdict, writeModelPin } from "../src/session/record-only-set.js";
@@ -253,24 +260,28 @@ test("SS4 (b): an effort the record does not advertise mid-turn is still refused
   });
 });
 
-test("SS5: an option that is not a thinking depth keeps the turn-in-flight refusal", async () => {
+test("SS5: `set mode` mid-turn on the CLI's own path is not taken by the next-turn arm (pre-existing live apply, unchanged)", async () => {
   await withTempHome(async (homeDir) => {
     const id = "ss5-mode";
     await seed(homeDir, claudeRecord(id, homeDir, claudeAcpx("haiku")));
     const owner = await plantBusyOwner(homeDir, id);
     try {
-      await assert.rejects(
-        async () =>
-          await setSessionConfigOption({
-            sessionId: id,
-            configId: "mode",
-            value: "plan",
-            recycleOwner: true,
-          }),
-        (error: unknown) =>
-          error instanceof Error && error.name === "ConfigOptionTurnInFlightError",
+      // The exact call `handleSetConfigOption` makes for `set mode`: `recycleOwner` is false for
+      // every non-depth option (`isDepthConfigOption`), so the turn-state probe never runs and the
+      // set goes to the owner as before. Only the absence of the next-turn arm is this item's claim.
+      const result = await setSessionConfigOption({
+        sessionId: id,
+        configId: "mode",
+        value: "plan",
+        recycleOwner: false,
+      });
+      assert.equal(result.pending, undefined, "mode was taken by the next-turn arm");
+      assert.equal(result.validatedAgainst, "adapter");
+      assert.deepEqual(
+        owner.requests.map((request) => request.type),
+        ["set_config_option"],
+        "the CLI path for mode changed",
       );
-      assert.equal((await resolveSessionRecord(id)).acpx?.desired_mode_id, undefined);
     } finally {
       await owner.stop();
     }
@@ -352,6 +363,72 @@ test("C1 (c): model and effort set while a real turn runs survive that turn's ow
     assert.equal(raw.acpx.current_model_id, "opus");
     assert.equal(raw.acpx.session_options?.effort, "max", "the turn put the effort back");
     assert.equal(raw.acpx.desired_config_options?.effort, "max");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// S1 — `served` (TE finding F-served): the turn that set itself is described by what it ran with.
+// ---------------------------------------------------------------------------------------------
+
+async function appendTranscriptModel(record: SessionRecord, model: string): Promise<void> {
+  const dir = path.join(
+    activeTranscriptConfigDir(record),
+    "projects",
+    transcriptCwdHash(record.cwd),
+  );
+  await fs.mkdir(dir, { recursive: true });
+  const entry = { type: "assistant", message: { role: "assistant", model, content: [] } };
+  await fs.appendFile(path.join(dir, `${record.acpSessionId}.jsonl`), `${JSON.stringify(entry)}\n`);
+}
+
+/** One real turn (runQueuedTask); `duringTurn` runs while its prompt is in flight. */
+async function runTurn(
+  record: SessionRecord,
+  messageId: string,
+  duringTurn: () => Promise<void>,
+): Promise<void> {
+  const control = makePathologicalClient({ acpSessionId: record.acpSessionId });
+  const connected = createDeferred<void>();
+  const run = runQueuedTask(
+    record.acpxRecordId,
+    [makeTask(`req-${messageId}`, MAIN_PROMPT_TEXT, messageId)],
+    {
+      sharedClient: control.client,
+      onClientAvailable: () => connected.resolve(),
+      suppressSdkConsoleErrors: true,
+    },
+  );
+  await connected.promise;
+  await control.mainPromptInFlight;
+  await duringTurn();
+  control.resolveMainPrompt({ stopReason: "end_turn" });
+  await run;
+}
+
+test("S1: served reports the turn-start model and effort on the turn that set itself, the new ones on the next turn", async () => {
+  await withTempHome(async (homeDir) => {
+    const record = claudeRecord("s1-served", homeDir, claudeAcpx("haiku")); // starts haiku / high
+    const file = await seed(homeDir, record);
+    const served = async () =>
+      (JSON.parse(await fs.readFile(file, "utf8")) as { acpx: SessionAcpxState }).acpx.served;
+
+    await runTurn(record, "51000000-0000-4000-8000-000000000001", async () => {
+      await appendTranscriptModel(record, "claude-haiku-5-5");
+      const cliCopy = await resolveSessionRecord(record.acpxRecordId);
+      writeModelPin(cliCopy, "opus");
+      setDesiredConfigOption(cliCopy, "effort", "max");
+      await writeSessionRecord(cliCopy);
+    });
+    const first = await served();
+    assert.equal(first?.model, "claude-haiku-5-5");
+    assert.equal(first?.effort, "high", "the turn that set max is described as served at max");
+
+    await runTurn(record, "51000000-0000-4000-8000-000000000002", async () => {
+      await appendTranscriptModel(record, "claude-opus-5-5");
+    });
+    const second = await served();
+    assert.equal(second?.model, "claude-opus-5-5");
+    assert.equal(second?.effort, "max", "the next turn does not report the new depth");
   });
 });
 

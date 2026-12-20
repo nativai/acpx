@@ -1289,7 +1289,7 @@ export function registerAgentCommand(
     cancel: "Cooperatively cancel current in-flight prompt",
     setMode: "Set session mode",
     setConfig:
-      "Set session config option (special keys: `model`, `subscription` <id> — switch the Claude subscription in place; `profile` <id> — move the session to a different credential profile, SDK sub1↔sub2; `outputStyle` <name> — set the Claude Code output style, accepted even mid-turn and bound when the turn ends)",
+      "Set session config option (special keys: `model`, `subscription` <id> — switch the Claude subscription in place; `profile` <id> — move the session to a different credential profile, SDK sub1↔sub2; `outputStyle` <name> — set the Claude Code output style. `outputStyle`, `model` and `effort`|`reasoning_effort` are accepted even mid-turn (an agent may set its own) and bound when the turn ends; other options and modes are not deferred to the next turn)",
     outputStyles:
       "List the output styles this agent offers (pass --session-id to read a session's own advertised list instead of opening a transient one)",
     modelCatalogue:

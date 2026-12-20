@@ -148,12 +148,12 @@ import {
   applyRequestedModelIfAdvertised,
   modelServedOutOfBand,
 } from "../../session/model-application.js";
+import { enforceModelFloorPostServe } from "../../session/model-floor-enforce.js";
 import {
-  enforceModelFloorPostServe,
+  captureServedState,
   turnStartPins,
   type TurnStartPins,
-} from "../../session/model-floor-enforce.js";
-import { captureServedState } from "../../session/model-floor.js";
+} from "../../session/model-floor.js";
 import { guardServedModel, stampModelGuardBreadcrumb } from "../../session/model-guard.js";
 import { reportOperatorDiagnostic } from "../../session/operator-diagnostic.js";
 import {
@@ -5224,7 +5224,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     // LIVE `acpx.served` block — never the desired pin. Best-effort; no-op for
     // non-Claude adapters. Re-sync acpxState so the finally re-merge (which bases
     // off acpxState) preserves the served block through to the persisted write.
-    const servedModel = await captureServedState(record).catch(() => undefined);
+    const servedModel = await captureServedState(record, pinsAtTurnStart).catch(() => undefined);
     acpxState = cloneSessionAcpxState(record.acpx);
     // Post-serve floor check (single path, both modes). Non-hard: warn + breadcrumb
     // + ACCEPT. --floor-hard + below floor: throw a loud terminal so the served-down

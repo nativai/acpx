@@ -6,10 +6,10 @@ import {
   evaluateModelFloor,
   floorHardEnabled,
   type ModelFloorEvaluation,
-  pinnedEffortFloor,
-  pinnedModelFloor,
   setFloorParked,
   stampServedBelowFloor,
+  turnStartPins,
+  type TurnStartPins,
 } from "./model-floor.js";
 import {
   mirrorTerminalTurnErrorToMessages,
@@ -25,13 +25,6 @@ import { writeSessionRecordAtBoundary } from "./persistence.js";
 export type ModelFloorVerdict =
   | { accept: true; recovered?: boolean }
   | { accept: false; error: ModelFloorUnmetError; evaluation: ModelFloorEvaluation };
-
-export type TurnStartPins = { model: string | undefined; effort: string | undefined };
-
-/** The model / effort pins a turn is judged against — read once, when the turn starts. */
-export function turnStartPins(record: SessionRecord): TurnStartPins {
-  return { model: pinnedModelFloor(record), effort: pinnedEffortFloor(record) };
-}
 
 /**
  * Post-serve model-floor check — the SINGLE code path shared by both modes

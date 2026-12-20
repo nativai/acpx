@@ -450,18 +450,38 @@ export function belowFloorEpisodeOpen(record: SessionRecord): boolean {
   return record.acpx?.served_below_floor !== undefined;
 }
 
+export type TurnStartPins = { model: string | undefined; effort: string | undefined };
+
+/**
+ * brick e18c10a3 — the model / effort pins a turn was STARTED with, read once at turn start. At turn
+ * end the record has merged the latest pins from disk, and a `set model` / `set effort` accepted
+ * while the turn ran (an agent setting its own) belongs to the NEXT turn: a turn is judged
+ * (`enforceModelFloorPostServe`) and described (`captureServedState`) by these, never by the merge.
+ */
+export function turnStartPins(record: SessionRecord): TurnStartPins {
+  return { model: pinnedModelFloor(record), effort: pinnedEffortFloor(record) };
+}
+
 /**
  * Read the served model from the transcript and stamp the per-turn served block
  * (model + derived effort) onto the record. Returns the served model (or
  * undefined when unreadable / non-Claude — the served block is then left as-is).
  * Deliberately does NOT touch the desired pin.
+ *
+ * The effort is DERIVED from the pin the turn ran under (`pinsAtTurnStart`), not the record's
+ * current pin: that has merged a mid-turn set by now and would describe the next turn's depth as
+ * this one's (TE finding F-served, brick e18c10a3). Absent ⇒ the record's pin (callers outside a turn).
  */
-export async function captureServedState(record: SessionRecord): Promise<string | undefined> {
+export async function captureServedState(
+  record: SessionRecord,
+  pinsAtTurnStart?: TurnStartPins,
+): Promise<string | undefined> {
   const servedModel = await readLastServedModel(record);
   if (!servedModel) {
     return undefined;
   }
-  const servedEffort = deriveServedEffort(pinnedEffortFloor(record), servedModel);
+  const pinnedEffort = pinsAtTurnStart ? pinsAtTurnStart.effort : pinnedEffortFloor(record);
+  const servedEffort = deriveServedEffort(pinnedEffort, servedModel);
   setServedState(record, {
     model: servedModel,
     effort: servedEffort,
