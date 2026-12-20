@@ -1629,6 +1629,8 @@ export type SessionSetConfigOptionResult = {
   ownerRebind?: "next-turn";
   /** brick ad6ba1c2 — what the owner recycle did to the session's task processes. */
   reap?: ReapReport;
+  /** brick e18c10a3 — set while the session's turn ran: recorded, served from its next turn. */
+  pending?: true;
 };
 
 /**
@@ -1659,6 +1661,8 @@ export type SessionSetModelResult = {
   ownerRebind?: "next-turn";
   /** brick ad6ba1c2 — what the owner recycle did to the session's task processes. */
   reap?: ReapReport;
+  /** brick e18c10a3 — set while the session's turn ran: recorded, served from its next turn. */
+  pending?: true;
 };
 
 export type AgentSessionListResult = {

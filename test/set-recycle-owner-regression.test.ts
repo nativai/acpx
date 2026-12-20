@@ -19,8 +19,11 @@
 // in spawn-flag-correctness-regression.test.ts):
 //   T5.1/T5.2 WARM: the owner survives with ownerRebind="next-turn", and the desired
 //             value (incl. the session_options.effort sync) is persisted.
-//   T5.3/T5.4 TURN-IN-FLIGHT: a change with a turn in flight is REFUSED (the
+//   T5.3/T5.4 TURN-IN-FLIGHT: a change with a turn in flight that the record cannot
+//             vouch for (here: the unclassified "agent" adapter) is REFUSED (the
 //             TURN_IN_FLIGHT detailCode acpx-ui maps to 409) and the owner survives.
+//             One the record vouches for is taken for the next turn instead (brick
+//             e18c10a3, test/self-set-next-turn.test.ts).
 //   T5.5/T5.6 MULTI-CALLER GUARD (the #1 risk): recycleOwner defaults OFF, so the
 //             SAME call without it leaves a live owner ALIVE — internal/replay
 //             callers (ensureSession, prompt-runner, reconnect) never recycle.

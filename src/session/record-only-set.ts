@@ -7,6 +7,7 @@ import {
   setDesiredModelSource,
 } from "./mode-preference.js";
 import { flattenSelectValues } from "./model-application.js";
+import { resolveSessionModelLadder } from "./model-ladder.js";
 
 /**
  * Ownerless `acpx <agent> set …` (brick 5c44d8ba, DESIGN §2, §6 T1): may the setting be written to
@@ -125,6 +126,42 @@ function advertisedConfigOptionVerdict(
     return { kind: "live", reason: "stale-advertisement" };
   }
   return RECORD;
+}
+
+/**
+ * brick e18c10a3 — may a thinking-depth `set` that lands while the session's own turn runs be
+ * accepted for the NEXT turn? The live owner is busy and must not be asked (that would apply the
+ * value inside the turn), so the record is the only check there is: the same verdict as the
+ * ownerless path, plus one widening for the agent that sets its model and its depth in one turn.
+ *
+ * A mid-turn `set model` moves `session_options.model` but not the stored advertisement, so the
+ * following `set effort` reads `stale-advertisement` (row N3's protection). There the pinned
+ * model's OWN catalogue ladder answers instead — the same source `acpx status` reports the ceiling
+ * from — and only when it resolves and lists the value. Anything else stays the existing
+ * turn-in-flight refusal; this never refuses a value the old path would have accepted.
+ */
+export async function nextTurnConfigOptionVerdict(
+  record: SessionRecord,
+  configId: string,
+  value: string,
+  options: Parameters<typeof resolveSessionModelLadder>[1] = {},
+): Promise<RecordOnlyVerdict> {
+  const verdict = recordOnlyConfigOptionVerdict(record, configId, value);
+  if (verdict.kind === "record" || verdict.reason !== "stale-advertisement") {
+    return verdict;
+  }
+  const ladder = await resolveSessionModelLadder(record, options);
+  if (ladder.levels?.includes(value)) {
+    return RECORD;
+  }
+  return {
+    kind: "live",
+    reason: `stale-advertisement; the pinned model's catalogue ladder ${
+      ladder.levels
+        ? `[${ladder.levels.join(", ")}] does not list it`
+        : `is unknown: ${ladder.note}`
+    }`,
+  };
 }
 
 /** The owner arm's own write for `set model` (session-control.ts), with provenance "explicit". */

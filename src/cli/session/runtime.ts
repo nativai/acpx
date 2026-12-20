@@ -148,7 +148,11 @@ import {
   applyRequestedModelIfAdvertised,
   modelServedOutOfBand,
 } from "../../session/model-application.js";
-import { enforceModelFloorPostServe } from "../../session/model-floor-enforce.js";
+import {
+  enforceModelFloorPostServe,
+  turnStartPins,
+  type TurnStartPins,
+} from "../../session/model-floor-enforce.js";
 import { captureServedState } from "../../session/model-floor.js";
 import { guardServedModel, stampModelGuardBreadcrumb } from "../../session/model-guard.js";
 import { reportOperatorDiagnostic } from "../../session/operator-diagnostic.js";
@@ -5185,6 +5189,8 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     }
   };
 
+  // brick e18c10a3 — what this turn was started with; a set accepted mid-turn is the NEXT turn's.
+  let pinsAtTurnStart: TurnStartPins | undefined;
   const savePromptSuccess = async (response: Awaited<ReturnType<typeof runPromptTurn>>) => {
     await flushPendingMessages(false);
     output.flush();
@@ -5226,6 +5232,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     // mutated; the catch block below surfaces the delivery-failed terminal.
     const floorVerdict = await enforceModelFloorPostServe(record, {
       servedModel,
+      pinsAtTurnStart,
       verbose: options.verbose,
       // A8/F2: this turn's writer is OPEN and holds the stream lock — the terminal error goes
       // through it (after the frames still buffered, to keep the stream's order), never through a
@@ -5376,6 +5383,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
           timeoutMs: options.timeoutMs,
         });
         acpxState = cloneSessionAcpxState(record.acpx);
+        pinsAtTurnStart = turnStartPins(record);
 
         output.setContext({
           sessionId: record.acpxRecordId,

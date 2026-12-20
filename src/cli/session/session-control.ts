@@ -45,6 +45,7 @@ import {
 } from "../../session/persistence.js";
 import type { SessionIndexEntry } from "../../session/persistence/index.js";
 import {
+  nextTurnConfigOptionVerdict,
   recordOnlyConfigOptionVerdict,
   recordOnlyModelVerdict,
   writeModelPin,
@@ -190,25 +191,6 @@ export async function setSessionMode(
   return { ...direct, validatedAgainst: "adapter" };
 }
 
-// CLI-verb recycle pre-check (the warm-revert fix). The deployed warm bug: the
-// queue owner binds sessionContext.reasoningEffort / the model at spawn and
-// re-asserts it every turn, reverting a live IPC set on the next warm turn (W12-19
-// only fixed the cold replay). The remedy mirrors `setSessionProfile`: refuse if a
-// turn is in flight, then (after the normal validated apply) terminate a live
-// owner so the next prompt cold-resumes WITH context (same CLAUDE_CONFIG_DIR → the
-// in-place transcript is reused — no transcript port) and replays the new value
-// (reconnect.ts), which then sticks. Unlike `set profile`, the normal apply is
-// KEPT (not dropped): it validates the value at set time (an invalid model is
-// ACP-rejected) and preserves the cold-respawn replay flow; the apply on a live
-// owner is simply mooted by the terminate that follows. Returns whether a live
-// owner exists, so the caller terminates it after the apply. A no-op when cold.
-async function refuseTurnInFlightForRecycle(
-  sessionId: string,
-  makeTurnInFlightError: () => Error,
-): Promise<boolean> {
-  return await refuseTurnInFlightForLiveOwner(sessionId, makeTurnInFlightError);
-}
-
 /**
  * brick ae547131 §8.4 — "alive" covers a local live owner AND a foreign one (rows L1, F1, F2), and an
  * UNKNOWN liveness counts as alive: such an owner is asked over its socket whether a turn is active
@@ -280,6 +262,81 @@ async function recycleLiveOwner(sessionId: string): Promise<OwnerRecycle> {
     : { ownerRestarted: false, ownerRestartSkipped: outcome.reason, reap: outcome.reap };
 }
 
+/**
+ * Is a live owner there, and is a turn running on it? The same probe the refusals use. Only the
+ * CLI-verb path (`recycleOwner`) probes; internal/replay callers get "no owner".
+ */
+async function readOwnerTurnState(
+  sessionId: string,
+  probe: boolean | undefined,
+): Promise<{ alive: boolean; turnActive: boolean }> {
+  if (!probe) {
+    return { alive: false, turnActive: false };
+  }
+  const alive = isOwnerPossiblyAlive(await readQueueOwnerLiveness(sessionId));
+  const turnActive = alive && (await tryQueryActiveTurnOnRunningOwner(sessionId)) === true;
+  return { alive, turnActive };
+}
+
+/**
+ * brick e18c10a3 — the model and thinking depth are accepted WHILE the session's turn runs, so an
+ * agent can set its own (it acts only inside its own turn). The pattern is `setSessionOutputStyle`'s:
+ * the record is written exactly as the idle path writes it, the owner is sent NOTHING, and its
+ * pre-turn rebind (`settingsBindingFingerprint`, brick 6e27669f) serves the value from the next
+ * turn on.
+ *
+ * ⚠️ DO NOT "APPLY IT LIVE TOO" (`trySetModelOnRunningOwner` / `trySetConfigOptionOnRunningOwner`
+ * here). That changes the model or depth INSIDE the running turn — the one thing the request rules
+ * out ("never inside the turn") — and the owner would then also re-bind the turn-own value
+ * (`bindTurnOwnWrites`), so the next turn would not rebind. Rows SS1/SS2 in
+ * test/self-set-next-turn.test.ts assert no set reaches the owner.
+ *
+ * The value is still checked: the pre-checks above ran (`assertLiveModelChangeRoutable`,
+ * `assertRecordModelSupported`), and the record must vouch for it — with no adapter to ask, a value
+ * it cannot vouch for keeps the old turn-in-flight refusal (rows SS3/SS4).
+ */
+async function acceptModelForNextTurn(
+  options: SessionSetModelOptions,
+  record: SessionRecord,
+): Promise<SessionSetModelResult> {
+  const verdict = recordOnlyModelVerdict(record);
+  if (verdict.kind !== "record") {
+    throw new ModelTurnInFlightError(verdict.reason);
+  }
+  writeModelPin(record, options.modelId);
+  await writeSessionRecord(record);
+  return { record, resumed: false, validatedAgainst: "record", ...PENDING_NEXT_TURN };
+}
+
+/** {@link acceptModelForNextTurn} for `effort` / `reasoning_effort`; every other option is refused. */
+async function acceptConfigOptionForNextTurn(
+  options: SessionSetConfigOptionOptions,
+): Promise<SessionSetConfigOptionResult> {
+  if (options.configId !== "effort" && options.configId !== "reasoning_effort") {
+    throw new ConfigOptionTurnInFlightError(options.configId);
+  }
+  const record = await resolveSessionRecord(options.sessionId);
+  const verdict = await nextTurnConfigOptionVerdict(record, options.configId, options.value);
+  if (verdict.kind !== "record") {
+    throw new ConfigOptionTurnInFlightError(options.configId, verdict.reason);
+  }
+  setDesiredConfigOption(record, options.configId, options.value);
+  await writeSessionRecord(record);
+  return {
+    record,
+    response: { configOptions: record.acpx?.config_options ?? [] },
+    resumed: false,
+    validatedAgainst: "record",
+    ...PENDING_NEXT_TURN,
+  };
+}
+
+const PENDING_NEXT_TURN = {
+  ownerRestarted: false,
+  ownerRebind: "next-turn",
+  pending: true,
+} as const;
+
 export async function setSessionModel(
   options: SessionSetModelOptions,
 ): Promise<SessionSetModelResult> {
@@ -298,12 +355,14 @@ export async function setSessionModel(
     context: "apply",
   });
 
-  // CLI-verb path: refuse if a turn is in flight, then recycle the owner after the
-  // apply below. Internal/replay callers leave recycleOwner off (multi-caller
-  // guard) — they already cold-reconnect and must not recycle.
-  const ownerToRecycle = options.recycleOwner
-    ? await refuseTurnInFlightForRecycle(options.sessionId, () => new ModelTurnInFlightError())
-    : false;
+  // CLI-verb path: a turn in flight takes the value for the NEXT turn (brick e18c10a3); an idle
+  // owner rebinds after the apply below. Internal/replay callers leave recycleOwner off
+  // (multi-caller guard) — they already cold-reconnect and must not recycle.
+  const owner = await readOwnerTurnState(options.sessionId, options.recycleOwner);
+  if (owner.turnActive) {
+    return await acceptModelForNextTurn(options, record);
+  }
+  const ownerToRecycle = owner.alive;
 
   let result: SessionSetModelResult;
   const submittedToOwner = await trySetModelOnRunningOwner(
@@ -389,16 +448,15 @@ export async function setSessionConfigOption(
 ): Promise<SessionSetConfigOptionResult> {
   // A-69 (3) / A-16: the wake guard also judges a lease acpx cannot parse; the no-owner fallbacks below never see it.
   await refuseWakeWhilePodNotGone(options.sessionId);
-  // CLI-verb path: refuse if a turn is in flight, then recycle the owner after the
-  // apply below (setDesiredConfigOption also syncs session_options.effort, which
-  // the fresh owner reads into sessionContext). Internal/replay callers leave
-  // recycleOwner off (multi-caller guard) — they already cold-reconnect.
-  const ownerToRecycle = options.recycleOwner
-    ? await refuseTurnInFlightForRecycle(
-        options.sessionId,
-        () => new ConfigOptionTurnInFlightError(options.configId),
-      )
-    : false;
+  // CLI-verb path: a depth change with a turn in flight is taken for the NEXT turn (brick
+  // e18c10a3), any other option is refused as before; an idle owner rebinds after the apply below
+  // (setDesiredConfigOption also syncs session_options.effort, which the owner reads into its
+  // context). Internal/replay callers leave recycleOwner off (multi-caller guard).
+  const owner = await readOwnerTurnState(options.sessionId, options.recycleOwner);
+  if (owner.turnActive) {
+    return await acceptConfigOptionForNextTurn(options);
+  }
+  const ownerToRecycle = owner.alive;
 
   let result: SessionSetConfigOptionResult;
   const ownerResponse = await trySetConfigOptionOnRunningOwner(
