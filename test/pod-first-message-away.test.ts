@@ -192,7 +192,8 @@ test("f8214c18 row 1: a person's create with a brief, atrium refused then back â
 test("f8214c18 row 2: an agent's create while atrium.json is gone â€” the sender stays the agent, and the owner options are persisted", async () => {
   const f = makeBox({ requestMib: 4000 });
   const identity = asAgent(f, { ACPX_SESSION_URL: AGENT_URL });
-  const { result, stub } = await awayThenBack(f, brief(f), {
+  const args = ["--model", "sonnet", ...brief(f)];
+  const { result, stub } = await awayThenBack(f, args, {
     ACPX_SESSION_URL: identity.ACPX_SESSION_URL,
     ACPX_SESSION_RECORD_ID: identity.ACPX_SESSION_RECORD_ID,
   });
@@ -273,12 +274,8 @@ test("f8214c18 row 4: the probe answers, the post meets a refused port and then 
   const f = makeBox({ requestMib: 4000 });
   const url = await refusedUrl();
   const port = Number(new URL(url).port);
-  let first: StubAtrium | undefined;
   // Answers the probe, then goes away before the post can connect.
-  first = await startStubAtrium(() => {
-    setImmediate(() => void first?.close());
-    return NOT_FOUND;
-  }, port);
+  await startStubAtrium(() => ({ ...NOT_FOUND, last: true }), port);
   const live = start(brief(f), podEnv(f, url), f.root);
   await live.saw(AWAY_LINE);
   assert.doesNotMatch(live.stderr(), NOTHING_YET, "the session exists: no such claim");

@@ -330,7 +330,14 @@ export type RecordedRequest = {
   body: unknown;
 };
 
-export type StubReply = { status: number; body?: unknown; delayMs?: number; never?: boolean };
+export type StubReply = {
+  status: number;
+  body?: unknown;
+  delayMs?: number;
+  never?: boolean;
+  /** Stop listening before answering: this reply goes out, the next connect is refused. */
+  last?: boolean;
+};
 
 export type StubAtrium = {
   url: string;
@@ -369,8 +376,14 @@ export async function startStubAtrium(
         open.add(res);
         return;
       }
+      if (answer.last) {
+        server.close();
+      }
       setTimeout(() => {
-        res.writeHead(answer.status, { "content-type": "application/json" });
+        res.writeHead(answer.status, {
+          "content-type": "application/json",
+          ...(answer.last ? { connection: "close" } : {}),
+        });
         res.end(answer.body === undefined ? "" : JSON.stringify(answer.body));
       }, answer.delayMs ?? 0);
     });

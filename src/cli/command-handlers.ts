@@ -182,6 +182,7 @@ import {
   resolveCreateCwd,
   resolveCreateCwdFromFlags,
 } from "./create-cwd.js";
+import { queueFirstMessage, waitForAtriumBeforeCreate } from "./first-message.js";
 import {
   hasExplicitPermissionModeFlag,
   parseHistoryLimit,
@@ -218,7 +219,6 @@ import {
   decideAgentPromptRoute,
   deliveredDirectlyLine,
   type MessageRouteAnswer,
-  readAtriumJson,
   CALL_HOME_WAIT_MODE_LINE,
   ROUTED_WAIT_MODE_LINE,
   routedPromptLine,
@@ -4212,6 +4212,11 @@ async function handleSessionsNewFromTemplate(
     command,
     config,
     true,
+    // A `spawn_key` reservation's publisher, or atrium, queues that spawn's first turn itself.
+    (source) =>
+      !firstMessageIsAtriums(flags) &&
+      flags.metadata?.spawn_key === undefined &&
+      resolveTemplateFirstTurn(flags, firstTurn, source) !== undefined,
   );
   const outcome = await queueTemplateFirstTurn(
     { created, source, fromTemplate, flags, firstTurn, copyModel },
@@ -4472,7 +4477,13 @@ export async function handleSessionsNew(
   }
 
   const { created, agentName, globalFlags, requestedCwd, createdModel } =
-    await createSessionFromNewFlags(explicitAgentName, flags, command, config);
+    await createSessionFromNewFlags(
+      explicitAgentName,
+      flags,
+      command,
+      config,
+      firstTurn !== undefined && !firstMessageIsAtriums(flags),
+    );
   const { printCreatedSessionBanner, printNewSessionByFormat } = await loadOutputRenderModule();
 
   printCreatedSessionBanner(created, agentName, globalFlags.format, globalFlags.jsonStrict);
@@ -4500,6 +4511,8 @@ async function createSessionFromNewFlags(
   flags: SessionsNewFlags,
   command: Command,
   config: ResolvedAcpxConfig,
+  /** acpx itself will queue a first message into the new session. */
+  queuesFirstMessage?: boolean,
 ): Promise<{
   created: SessionRecord;
   agentName: string;
@@ -4577,6 +4590,7 @@ async function createSessionFromNewFlags(
   // never gated; that is also the `sessions handover` successor, which comes through here.
   // A SLEEPING create allocates nothing, so it takes no ticket (UMQ K7, G6).
   const recordOnly = isRecordOnlyCreate();
+  await awaitAtriumForFirstMessage(recordOnly, queuesFirstMessage, globalFlags);
   const admission = await admitNewSessionCreate({
     flags,
     recordOnly,
@@ -4624,6 +4638,24 @@ async function createSessionFromNewFlags(
     requestedCwd: effectiveAgent.requestedCwd,
     createdModel: validatedModel,
   };
+}
+
+/**
+ * brick f8214c18 — a create that will queue a first message waits for atrium after every validation
+ * and BEFORE anything exists, so an atrium that stays away leaves no record and no seat (exit 75).
+ */
+async function awaitAtriumForFirstMessage(
+  recordOnly: boolean,
+  queuesFirstMessage: boolean | undefined,
+  globalFlags: GlobalFlags,
+): Promise<void> {
+  if (!recordOnly || !queuesFirstMessage) {
+    return;
+  }
+  await waitForAtriumBeforeCreate({
+    caller: resolveLedgerCaller(),
+    jsonStrict: globalFlags.jsonStrict,
+  });
 }
 
 /**
@@ -4709,6 +4741,8 @@ async function handleLiveSessionsCopy(
     command,
     config,
     false,
+    // A plain fork's notice is a first message; a by-the-way has one only with a prompt.
+    () => !flags.ephemeral || handoffPrompt !== undefined,
   );
   const { printCopiedSessionByFormat } = await loadOutputRenderModule();
   printCopiedSessionByFormat(
@@ -5112,15 +5146,10 @@ async function deliverHandoffPrompt(
 }
 
 /**
- * C1.3 — a record-only create's first message (brief, fork notice) into atrium's queue. An agent
- * caller goes through the ordinary agent-send route (its sender attribution and ledger, as every
- * routed prompt); a person — no agent identity — through the session message route the activation
- * notice uses. Never a direct fallback: atrium unreachable is a first message NOT queued (the record
- * stays), which the caller reports as `promptQueued: false`.
+ * C1.3 — a record-only create's first message (brief, fork notice) into atrium's queue
+ * (`first-message.ts`). Never a direct fallback: a first message NOT queued leaves the record, and
+ * the caller reports it as `promptQueued: false`.
  */
-/** The sender of a person's pod-mode first message — not the activation verb's tag (it is not one). */
-const FIRST_MESSAGE_SENDER = "acpx:first-message";
-
 async function postFirstMessageToAtrium(
   created: SessionRecord,
   prompt: PromptInput,
@@ -5130,45 +5159,22 @@ async function postFirstMessageToAtrium(
     permissionMode: ReturnType<typeof resolvePermissionMode>;
   },
 ): Promise<void> {
-  const caller = resolveLedgerCaller();
-  const atrium = readAtriumJson();
-  if (caller && atrium) {
-    const routed = await runRoutedPrompt({
-      route: { atrium, caller },
-      record: created,
-      addressedSeat: undefined,
-      prompt,
-      taskOptions: routedTaskOptions(ctx.command, ctx.globalFlags, ctx.permissionMode),
-      ownerInputs: {
-        sessionId: created.acpxRecordId,
-        permissionMode: ctx.permissionMode,
-        permissionModeExplicit: hasExplicitPermissionModeFlag(ctx.globalFlags),
-        nonInteractivePermissions: ctx.globalFlags.nonInteractivePermissions,
-        authPolicy: ctx.globalFlags.authPolicy,
-        terminal: ctx.globalFlags.terminal,
-      },
-    });
-    if (routed.kind === "sent") {
-      return;
-    }
-    throw new AcpxOperationalError(
-      `the first message for ${created.acpxRecordId} could not be queued in atrium (${routed.kind === "direct" ? routed.why : "away"}); ` +
-        "in pod mode nothing is delivered directly",
-      { outputCode: "RUNTIME", detailCode: "ATRIUM_AWAY", origin: "cli" },
-    );
-  }
-  const { deliverActivationNotice } = await import("./session/notice-delivery.js");
-  const delivery = await deliverActivationNotice({
-    successorId: created.acpxRecordId,
-    notice: promptToDisplayText(prompt),
-    from: FIRST_MESSAGE_SENDER,
+  await queueFirstMessage({
+    created,
+    prompt,
+    text: promptToDisplayText(prompt),
+    caller: resolveLedgerCaller(),
+    jsonStrict: ctx.globalFlags.jsonStrict,
+    taskOptions: routedTaskOptions(ctx.command, ctx.globalFlags, ctx.permissionMode),
+    ownerInputs: {
+      sessionId: created.acpxRecordId,
+      permissionMode: ctx.permissionMode,
+      permissionModeExplicit: hasExplicitPermissionModeFlag(ctx.globalFlags),
+      nonInteractivePermissions: ctx.globalFlags.nonInteractivePermissions,
+      authPolicy: ctx.globalFlags.authPolicy,
+      terminal: ctx.globalFlags.terminal,
+    },
   });
-  if (!delivery.delivered) {
-    throw new AcpxOperationalError(
-      `the first message for ${created.acpxRecordId} could not be queued in atrium: ${delivery.reason}`,
-      { outputCode: "RUNTIME", detailCode: "ATRIUM_AWAY", origin: "cli" },
-    );
-  }
 }
 
 // Shared core for `sessions copy`/`fork` and `sessions new --from-template`.
@@ -5180,6 +5186,8 @@ async function runSessionCopy(
   command: Command,
   config: ResolvedAcpxConfig,
   requireTemplate: boolean,
+  /** Whether acpx itself will queue a first message into the copy of this source. */
+  queuesFirstMessage?: (source: SessionRecord) => boolean,
 ): Promise<{
   created: Awaited<ReturnType<SessionModule["createSession"]>>;
   source: SessionRecord;
@@ -5234,6 +5242,7 @@ async function runSessionCopy(
   );
   // The create gate (§6.1 A2) — copy, fork, by-the-way and `--from-template` all come through
   // here; see `createSessionFromNewFlags` for why it sits after validation and before the create.
+  await awaitAtriumForFirstMessage(recordOnly, queuesFirstMessage?.(source), globalFlags);
   const admission = await admitCopyCreate(flags, recordOnly, requireTemplate, source);
 
   const [{ createSession }, { printCreatedSessionBanner }] = await Promise.all([

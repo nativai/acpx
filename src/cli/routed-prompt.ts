@@ -2,6 +2,7 @@ import { AcpxOperationalError, SessionClosedError } from "../errors.js";
 import {
   atriumAwayFailure,
   callHome,
+  type CallHomeOutcome,
   waitingLine,
   callHomeUnknownFailure,
   type CallHomeFailure,
@@ -56,8 +57,92 @@ type RoutedPromptParams = {
   ownerInputs: SendOwnerOptionInputs;
   /** `--json-strict`: stderr stays machine-clean, so a call-home wait prints no progress line. */
   jsonStrict?: boolean;
+  /** Call-home mode: the two lines around a wait ({@link announceWait}). Absent: neither. */
+  waitLines?: WaitLines;
   env?: NodeJS.ProcessEnv;
 };
+
+export type WaitLines = { away: string; back: string };
+
+/**
+ * A wait must not look like a hang (brick f8214c18): `away` on stderr as soon as the first try finds
+ * nobody (no answer or a 503), `back` once atrium has answered. No wait, or no lines: silent.
+ */
+export function announceWait(
+  send: () => Promise<AtriumExchange>,
+  lines: WaitLines | undefined,
+): { send: () => Promise<AtriumExchange>; answered: () => void } {
+  let announced = false;
+  return {
+    send: async () => {
+      const exchange = await send();
+      const gotAnswer = exchange.kind === "response" && exchange.status !== 503;
+      if (lines && !announced && !gotAnswer) {
+        announced = true;
+        process.stderr.write(`${lines.away}\n`);
+      }
+      return exchange;
+    },
+    answered: () => {
+      if (lines && announced) {
+        process.stderr.write(`${lines.back}\n`);
+      }
+    },
+  };
+}
+
+/**
+ * One message POST in the call-home loop. It is idempotent by `delivery_id`, so a send whose answer
+ * never came is settled by asking atrium for that id: known → its answer; unknown → send again.
+ */
+export async function callHomeMessage(params: {
+  base: string;
+  path: string;
+  sessionId: string;
+  deliveryId: string;
+  headers: Record<string, string>;
+  body: unknown;
+  env: NodeJS.ProcessEnv;
+  jsonStrict?: boolean;
+  waitLines?: WaitLines;
+}): Promise<CallHomeOutcome> {
+  const { base, env } = params;
+  const wait = announceWait(
+    () =>
+      atriumRequest({
+        method: "POST",
+        url: `${base}${params.path}`,
+        headers: params.headers,
+        body: params.body,
+        env,
+      }),
+    params.waitLines,
+  );
+  const outcome = await callHome({
+    send: wait.send,
+    settle: async () => {
+      const status = await atriumRequest({
+        method: "GET",
+        url: `${base}/api/sessions/${encodeURIComponent(params.sessionId)}/delivery/${encodeURIComponent(params.deliveryId)}`,
+        env,
+      });
+      return status.kind === "response" && status.status >= 200 && status.status < 300
+        ? { kind: "answered", status: status.status, body: status.body }
+        : { kind: "retry" };
+    },
+    env,
+    ...(params.jsonStrict === true
+      ? {}
+      : {
+          onWait: (info: Parameters<typeof waitingLine>[0]) =>
+            void process.stderr.write(`${waitingLine(info)}\n`),
+        }),
+  });
+  if (outcome.kind === "answered") {
+    wait.answered();
+  }
+  return outcome;
+}
 
 export async function runRoutedPrompt(params: RoutedPromptParams): Promise<RoutedPromptOutcome> {
   const { record, route } = params;
@@ -90,46 +175,27 @@ export async function runRoutedPrompt(params: RoutedPromptParams): Promise<Route
 
 /**
  * A prompt for another session from an agent pod (C6.1, C7.2): the same message route and the same
- * body, in the call-home loop. The send is idempotent by `delivery_id`, so a send whose answer never
- * came is settled by asking atrium for that id (`settle`): known → its answer; unknown → send again.
- * Never `direct`: after the budget the outcome is `failed` (`atrium_away`, nothing queued).
+ * body, in the call-home loop ({@link callHomeMessage}). Never `direct`: after the budget the outcome
+ * is `failed` (`atrium_away`, nothing queued).
  */
 async function runCallHomePrompt(
   params: RoutedPromptParams & { deliveryId: string; base: string; env: NodeJS.ProcessEnv },
 ): Promise<RoutedPromptOutcome> {
   const { record, env, base, deliveryId } = params;
-  const url = `${base}${messageRoutePath(record, params.addressedSeat)}`;
-  const body = buildMessageRouteBody({
-    prompt: params.prompt,
+  const outcome = await callHomeMessage({
+    base,
+    path: messageRoutePath(record, params.addressedSeat),
+    sessionId: record.acpxRecordId,
     deliveryId,
-    taskOptions: params.taskOptions,
-  });
-  const outcome = await callHome({
-    send: () =>
-      atriumRequest({
-        method: "POST",
-        url,
-        headers: { "x-source-session": env.ACPX_SESSION_URL?.trim() || "anonymous" },
-        body,
-        env,
-      }),
-    settle: async () => {
-      const status = await atriumRequest({
-        method: "GET",
-        url: `${base}/api/sessions/${encodeURIComponent(record.acpxRecordId)}/delivery/${encodeURIComponent(deliveryId)}`,
-        env,
-      });
-      return status.kind === "response" && status.status >= 200 && status.status < 300
-        ? { kind: "answered", status: status.status, body: status.body }
-        : { kind: "retry" };
-    },
+    headers: { "x-source-session": env.ACPX_SESSION_URL?.trim() || "anonymous" },
+    body: buildMessageRouteBody({
+      prompt: params.prompt,
+      deliveryId,
+      taskOptions: params.taskOptions,
+    }),
     env,
-    ...(params.jsonStrict === true
-      ? {}
-      : {
-          onWait: (info: Parameters<typeof waitingLine>[0]) =>
-            void process.stderr.write(`${waitingLine(info)}\n`),
-        }),
+    jsonStrict: params.jsonStrict,
+    waitLines: params.waitLines,
   });
   if (outcome.kind === "away") {
     return { kind: "failed", failure: atriumAwayFailure(outcome.waitedMs) };
@@ -269,7 +335,7 @@ function aheadOf(held: Record<string, unknown>): number {
 }
 
 /** atrium answered, and not with a 2xx: report it as the direct path would have, never fall back. */
-function refusalOf(status: number, body: unknown, record: SessionRecord): Error {
+export function refusalOf(status: number, body: unknown, record: SessionRecord): Error {
   const value = asObject(body);
   const code = stringField(value, "code");
   if (code === "SESSION_CLOSED") {
