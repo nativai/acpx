@@ -262,6 +262,36 @@ test("f8214c18 row 3: atrium never back — new, --from-template and copy exit 7
   }
 });
 
+test("f8214c18 row 3b: --from-template and copy, atrium refused then back — one new session each, holding its first message once", async () => {
+  for (const [verb, text] of [
+    [VERBS[1], /the stored auto-prompt/u],
+    [VERBS[2], /THE BRIEF/u],
+  ] as const) {
+    const f = makeBox({ requestMib: 4000 });
+    const source = await templateSource(f);
+    const url = await refusedUrl();
+    const args = [...verb.args(f, source), ...(verb === VERBS[2] ? ["--prompt", "THE BRIEF"] : [])];
+    const live = start(args, podEnv(f, url), f.root);
+    await live.saw(AWAY_LINE);
+    assert.deepEqual(createdRecordIds(f), [source], `${verb.name}: nothing exists while it waits`);
+    const stub = await startStubAtrium(atriumUp, Number(new URL(url).port));
+    try {
+      const result = await live.done;
+      assert.equal(result.code, 0, `${verb.name}: ${result.stderr}`);
+      const [made, ...more] = createdRecordIds(f).filter((id) => id !== source);
+      assert.deepEqual(more, [], verb.name);
+      assert.deepEqual(
+        posts(stub).map((r) => r.url),
+        [`/api/sessions/${made}/message`],
+        verb.name,
+      );
+      assert.match(String(bodyOf(posts(stub)[0]).text), text, verb.name);
+    } finally {
+      await stub.close();
+    }
+  }
+});
+
 test("f8214c18 row 8: 503 throughout — the same as never back", async () => {
   const stub = await startStubAtrium(() => AWAY);
   try {
