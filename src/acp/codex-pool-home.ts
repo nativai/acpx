@@ -244,8 +244,10 @@ async function runCodexOnce(home: string, start: CodexStart): Promise<void> {
     child.once("close", () => resolve());
   });
   const limit = setTimeout(() => {
-    if (child.pid !== undefined) {
-      process.kill(-child.pid, "SIGKILL");
+    try {
+      process.kill(-(child.pid ?? Number.NaN), "SIGKILL");
+    } catch {
+      // never started, or just ended by itself
     }
   }, start.limitMs ?? PREPARE_LIMIT_MS);
   child.stdin.on("error", () => {}); // it ended early: the databases below say so

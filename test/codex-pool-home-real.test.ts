@@ -270,7 +270,7 @@ test(
       );
       assert.equal(preparations(), 1);
       assert.equal(databases(pod).status, "complete");
-      assert.deepEqual(server.turns.map((turn) => turn.saw.join()).toSorted(), ["a", "b", "c"]);
+      assert.deepEqual(server.turns.map((turn) => turn.saw.join(" ")).toSorted(), ["a", "b", "c"]);
       assert.equal(rollouts(pod).length, 3);
     });
   },
