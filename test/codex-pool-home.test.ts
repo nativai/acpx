@@ -245,6 +245,13 @@ row(
   },
 );
 
+row("never deleted: a login somebody made in the pod while it was being prepared", async (pod) => {
+  fs.writeFileSync(pod.stateFile, "login");
+  await refusal(pod, "CODEX_HOME_UNPREPARED");
+  const login = path.join(pod.codexHome, "auth.json");
+  assert.equal(fs.readFileSync(login, "utf8"), "a login made meanwhile");
+});
+
 row(
   "another Codex home is left alone: HOME in a subscription folder under ~/.acpx, or a CODEX_HOME of its own; the pod's home named outright is prepared",
   async (pod) => {

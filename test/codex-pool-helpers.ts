@@ -10,7 +10,7 @@ export type CodexPod = {
   published: string;
   shared: string;
   adapter: string;
-  /** What the stand-in Codex leaves in its databases: complete | running | none | hang. */
+  /** What the stand-in Codex leaves in its databases: complete | running | none | hang | login. */
   stateFile: string;
   /** The pids of a stand-in that hangs, and of its child. */
   pidsFile: string;
@@ -66,11 +66,12 @@ if (state === "hang") {
   fs.writeFileSync(at("pids"), process.pid + "\\n" + child.pid + "\\n");
   setInterval(() => {}, 1000);
 } else {
+  if (state === "login") fs.writeFileSync(path.join(home, "auth.json"), "a login made meanwhile");
   if (state !== "none") {
     const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(path.join(home, "state_5.sqlite"));
     db.exec("CREATE TABLE IF NOT EXISTS backfill_state (id INTEGER PRIMARY KEY, status TEXT)");
-    db.prepare("INSERT OR REPLACE INTO backfill_state VALUES (1, ?)").run(state);
+    db.prepare("INSERT OR REPLACE INTO backfill_state VALUES (1, ?)").run(state === "login" ? "complete" : state);
     db.close();
   }
   process.stdin.once("data", () => process.stdout.write('{"id":1,"result":{}}\\n'));

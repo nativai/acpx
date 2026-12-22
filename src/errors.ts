@@ -71,8 +71,9 @@ export class SessionMaterialisationError extends AcpxOperationalError {
   readonly sessionId: string;
   /**
    * The error the wake failed with, kept as a plain field (NOT `cause`, see below) so the delivery terminal can
-   * tell a harness that was refused its start (`PiSessionStoreUnwritableError`, `CodexStartRefusedError`) apart: it
-   * ends on the same terminal at a first wake as on a later turn (`runtime.ts` `deliveryErrorFrom`). Every other wrapped error keeps this code.
+   * tell a harness that was refused its start (`PiSessionStoreUnwritableError`, `CodexStartRefusedError`) apart:
+   * it ends on the same terminal at a first wake as on a later turn (`runtime.ts` `deliveryErrorFrom`). Every
+   * other wrapped error keeps this code.
    */
   readonly wrapped: unknown;
 

@@ -58,8 +58,8 @@ let warnedUnknownPlacement = false;
 let warnedUnknownCodexState = false;
 
 /**
- * This box's facts, both read NOW: `codexOnPool` from atrium's `state.json`; `p1OnBox` is the P1 signal (see the header) read NOW, from the env or else the file. The
- * only other input is a test seam, honoured solely under `node --test` (`NODE_TEST_CONTEXT`, the precedent of
+ * This box's facts, both read NOW (see the header): `codexOnPool` from atrium's `state.json`, `p1OnBox` from the
+ * P1 signal, the env or else the file. The only other input is a test seam, honoured solely under `node --test` (`NODE_TEST_CONTEXT`, the precedent of
  * `ACPX_POD_TEST_HOME`): `ACPX_TEST_P1_ON_BOX=1`.
  *
  * ⚠️ AN UNKNOWN VALUE IS "NOT ON THE BOX", NEVER "POOL". A typo (`Pool`, `on`) fails toward the placement that

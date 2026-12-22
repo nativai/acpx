@@ -127,7 +127,9 @@ async function prepareHome(home: string, boxState: string, start: CodexStart): P
   if (await linked()) {
     return;
   }
-  await assertOwnEmptyLogin(home, links.login, start.mountTable ?? "/proc/self/mountinfo");
+  const assertOwn = async () =>
+    await assertOwnEmptyLogin(home, links.login, start.mountTable ?? "/proc/self/mountinfo");
+  await assertOwn();
   // Beside the home, not in it: nothing is written into a `~/.codex` before it has passed the check above.
   await withIdentityFileLock(`${home}.acpx-prepare.lock`, LOCK_POLICY, async () => {
     if (await linked()) {
@@ -144,7 +146,8 @@ async function prepareHome(home: string, boxState: string, start: CodexStart): P
     }
     await fs.mkdir(links.images, { recursive: true });
     await linkFolder(path.join(home, "generated_images"), links.images);
-    await fs.rm(path.join(home, "auth.json"), { force: true }); // absent or empty: checked above
+    await assertOwn(); // again: somebody may have logged in here since, and the next line removes the file
+    await fs.rm(path.join(home, "auth.json"), { force: true });
     await fs.symlink(links.login, path.join(home, "auth.json"));
   });
 }
