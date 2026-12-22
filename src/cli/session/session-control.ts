@@ -382,6 +382,29 @@ async function acceptConfigOptionForNextTurn(
   };
 }
 
+/**
+ * brick 7312b7d5 K2 / Amendment A-4 — a change taken mid-turn whose caller consented to end the live
+ * tasks (output style, or a model on another provider route): the owner keeps the consent in memory
+ * and binds when that turn ends (`appliesAt:"turn-end"`). Not a set sent to the owner: nothing is
+ * applied inside the turn.
+ */
+async function consentAtTurnEnd(
+  result: { pending?: boolean; ownerRebind?: string; backgroundTasks?: Record<string, unknown> },
+  options: { sessionId: string; backgroundTaskConsent?: SetterBackgroundTaskConsent },
+): Promise<void> {
+  if (options.backgroundTaskConsent) {
+    Object.assign(
+      result,
+      await bindSettingsChange(options.sessionId, options.backgroundTaskConsent),
+    );
+    if (result.backgroundTasks?.killed === true) {
+      // The turn ended before the consent arrived: the owner was idle and has bound already.
+      delete result.pending;
+      delete result.ownerRebind;
+    }
+  }
+}
+
 const PENDING_NEXT_TURN = {
   ownerRestarted: false,
   ownerRebind: "next-turn",
@@ -411,7 +434,9 @@ export async function setSessionModel(
   // (multi-caller guard) — they already cold-reconnect and must not recycle.
   const owner = await readOwnerTurnState(options.sessionId, options.recycleOwner);
   if (owner.turnActive) {
-    return await acceptModelForNextTurn(options, record);
+    const accepted = await acceptModelForNextTurn(options, record);
+    await consentAtTurnEnd(accepted, options);
+    return accepted;
   }
   const ownerToRecycle = owner.alive;
 
@@ -858,12 +883,7 @@ export async function setSessionOutputStyle(
     // brick 7312b7d5 K2 — except a person's consent to end the live tasks: the owner keeps it
     // in memory and binds at that turn's end (`appliesAt:"turn-end"`).
     result.pending = true;
-    if (options.backgroundTaskConsent) {
-      Object.assign(
-        result,
-        await bindSettingsChange(options.sessionId, options.backgroundTaskConsent),
-      );
-    }
+    await consentAtTurnEnd(result, options);
     return result;
   }
 

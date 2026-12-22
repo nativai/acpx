@@ -2914,10 +2914,25 @@ function printSetOutputStyleResultByFormat(
     return;
   }
   process.stdout.write(
-    pending
-      ? `output style set: ${outputStyle} (pending — the agent is mid-turn; it restarts at the end of this turn to pick it up, conversation preserved)\n`
-      : `output style set: ${outputStyle} (the agent restarts on your next message to pick this up; conversation preserved)\n`,
+    `output style set: ${outputStyle} (${outputStyleAppliesNote(pending, result.waitingFor, result.backgroundTasks)})\n`,
   );
+}
+
+/** When the new style is served — never "on your next message" for a change that waits (7312b7d5). */
+function outputStyleAppliesNote(
+  pending: boolean,
+  waitingFor: LiveBackgroundTask[] | undefined,
+  backgroundTasks: Record<string, unknown> | undefined,
+): string {
+  if (waitingFor) {
+    return "waits for the live background tasks to end; the agent keeps its current style until then";
+  }
+  if (backgroundTasks?.killed === true) {
+    return "the agent was restarted to pick this up; conversation preserved";
+  }
+  return pending
+    ? "pending — the agent is mid-turn; it restarts at the end of this turn to pick it up, conversation preserved"
+    : "the agent restarts on your next message to pick this up; conversation preserved";
 }
 
 export async function handleCancel(
@@ -2997,7 +3012,7 @@ export async function handleSetModel(
     explicitAgentName,
     set: { setting: "model", value: modelId },
     writtenValue: model,
-    gated: await modelRouteChangeIsGated(record, model),
+    gated: await modelRouteChangeIsGated(record, model, flags),
     flags,
     format: globalFlags.format,
   });

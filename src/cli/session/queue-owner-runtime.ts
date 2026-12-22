@@ -26,6 +26,7 @@ import {
   sessionOptionsFromRecord,
   type SessionAgentOptions,
 } from "../../runtime/engine/session-options.js";
+import { applyConfigOptionsToRecord } from "../../session/config-options.js";
 import { applyDepthAsMode } from "../../session/depth-application.js";
 import { SessionEventWriter } from "../../session/events.js";
 import { mergeLatestDurableAcpxPreferences } from "../../session/mode-preference.js";
@@ -102,6 +103,7 @@ import {
   reportBackgroundTasksEnded,
   settingsKillReason,
   type BackgroundTasksEndedReason,
+  type LiveSetting,
 } from "./owner-settings-binder.js";
 import {
   clearBackgroundTaskChip,
@@ -339,6 +341,36 @@ async function applyOnOwnerClient<T>(
   const value = await apply({ client, sessionId: record.acpSessionId, record });
   await writeSessionRecord(record);
   return { value };
+}
+
+// Between turns only, so an adapter that never answers delays one turn start, not the session.
+const LIVE_SETTING_TIMEOUT_MS = 30_000;
+
+/**
+ * brick 7312b7d5 Amendment A-4 — a model or effort taken mid-turn (e18c10a3), applied to the held
+ * session before the next prompt, through the SAME calls as an idle set. No stream writer is open at
+ * a turn start, so what the adapter re-advertises (the new model's effort ladder) is put on the record
+ * here, as a connect does.
+ */
+async function applyLiveSettingOnOwner(
+  sessionRecordId: string,
+  getSharedClient: () => AcpClient,
+  setting: LiveSetting,
+): Promise<boolean> {
+  const applied = await applyOnOwnerClient(sessionRecordId, getSharedClient, async (held) => {
+    const mark = held.client.markAdvertisement();
+    const timeoutMs = LIVE_SETTING_TIMEOUT_MS;
+    if (setting.kind === "model") {
+      await applySetModelToConnectedSession({ ...held, modelId: setting.value, timeoutMs });
+    } else {
+      const { configId, value } = setting;
+      await applySetConfigOptionToConnectedSession({ ...held, configId, value, timeoutMs });
+    }
+    applyConfigOptionsToRecord(held.record, {
+      configOptions: held.client.advertisedConfigOptionsSince(mark),
+    });
+  });
+  return applied !== undefined;
 }
 
 function createQueueOwnerTurnController(
@@ -1593,6 +1625,8 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     isRouted: async (model) =>
       (await resolveOpenRouterRouteModel({ agentCommand: sessionRecord.agentCommand, model })) !==
       undefined,
+    applyLive: async (setting) =>
+      await applyLiveSettingOnOwner(options.sessionId, () => sharedClient, setting),
   });
   // brick ad6ba1c2 v3 — admission reads the LIVE set at reap time; no remembered state (§5.4).
   const ownerTaskReaper = createOwnerTaskReaper({

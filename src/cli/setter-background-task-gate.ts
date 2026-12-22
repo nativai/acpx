@@ -78,11 +78,20 @@ export function accountChangeIsGated(
   return record.acpx?.session_options?.[slot] !== target;
 }
 
-/** K1 route class: the spawn's own decider, on the record's model and the requested one. */
+/**
+ * K1 route class: the spawn's own decider, on the record's model and the requested one. A route change
+ * that already WAITS is on the record, so the same value again reads as no change: with the kill flag it
+ * is gated anyway, or ⟦SETTING-PENDING⟧'s own "Apply now" command would do nothing. The owner decides
+ * what the consent is needed for; it ends no task for a value it already serves.
+ */
 export async function modelRouteChangeIsGated(
   record: SessionRecord,
   model: string,
+  flags: SetterGateFlags = {},
 ): Promise<boolean> {
+  if (flags.killBackgroundTasks === true && record.acpx?.session_options?.model === model) {
+    return true;
+  }
   return await modelRouteDiffers(
     record.acpx?.session_options?.model,
     model,

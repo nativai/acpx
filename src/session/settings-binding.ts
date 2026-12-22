@@ -1,5 +1,6 @@
 import type { SessionAgentOptions } from "../runtime/engine/session-options.js";
 import type { SessionRecord } from "../types.js";
+import { normalizeOutputStyle } from "./output-style.js";
 
 /**
  * brick 6e27669f — what a queue owner's shared client is BOUND to: exactly the record fields the
@@ -35,6 +36,10 @@ const BOUND_DESIRED_CONFIG_OPTIONS = ["effort", "reasoning_effort", "outputStyle
 
 type BindingSlots = Array<[slot: string, value: unknown]>;
 
+// ⚠️ brick 7312b7d5 Amendment A-5 — an UNSET output style and "default" are ONE value here, as they are to
+// `outputStyleChangePending`. Compared raw, cancelling a waiting style ("default" written over an unset
+// slot) read as a change, and the rebuild ended the very task the cancel was meant to keep (row N9).
+
 function settingsBindingSlots(record: SessionRecord): BindingSlots {
   const options = record.acpx?.session_options ?? {};
   const desired = record.acpx?.desired_config_options ?? {};
@@ -44,11 +49,11 @@ function settingsBindingSlots(record: SessionRecord): BindingSlots {
     ["metadata.principal_name", metadata.principal_name ?? null],
     ...BOUND_SESSION_OPTIONS.map((field): [string, unknown] => [
       `session_options.${field}`,
-      options[field] ?? null,
+      field === "output_style" ? normalizeOutputStyle(options[field]) : (options[field] ?? null),
     ]),
     ...BOUND_DESIRED_CONFIG_OPTIONS.map((id): [string, unknown] => [
       `desired_config_options.${id}`,
-      desired[id] ?? null,
+      id === "outputStyle" ? normalizeOutputStyle(desired[id]) : (desired[id] ?? null),
     ]),
   ];
 }

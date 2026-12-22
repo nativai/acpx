@@ -20,3 +20,21 @@ export function takeBackgroundTaskNotices(recordId: string | undefined): string 
   pending.delete(recordId);
   return lines && lines.length > 0 ? lines.join("\n") : undefined;
 }
+
+export const SETTING_PENDING_MARK = "⟦SETTING-PENDING⟧";
+
+/**
+ * Forgets an undelivered ⟦SETTING-PENDING⟧ line: a rebuild has bound the setting, or a new check decides
+ * again. Without it a lock switch at the same turn start told the agent both that its task is waited
+ * for and that it was ended (TE F-7).
+ */
+export function dropSettingPendingNotice(recordId: string): void {
+  const lines = (pending.get(recordId) ?? []).filter(
+    (line) => !line.startsWith(SETTING_PENDING_MARK),
+  );
+  if (lines.length > 0) {
+    pending.set(recordId, lines);
+  } else {
+    pending.delete(recordId);
+  }
+}

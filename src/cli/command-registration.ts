@@ -1282,6 +1282,13 @@ export function registerSharedAgentSubcommands(
   registerStatusCommand(parent, explicitAgentName, config, descriptions.status);
 }
 
+// brick 7312b7d5 — what a `set` does to the session's live background tasks (K1/K2).
+const SET_LIVE_TASKS_NOTE =
+  "While the session has live background tasks (Monitor, background Bash, background Agent), " +
+  "`model` and `effort` change without ending them; `outputStyle`, `subscription`, `profile` and a " +
+  "`model` on another provider route need a new agent process, so they are refused (exit 7) unless " +
+  "--kill-background-tasks or, for `outputStyle`, --when-tasks-end is given";
+
 export function registerAgentCommand(
   program: Command,
   agentName: string,
@@ -1307,7 +1314,8 @@ export function registerAgentCommand(
     cancel: "Cooperatively cancel current in-flight prompt",
     setMode: "Set session mode",
     setConfig:
-      "Set session config option (special keys: `model`, `subscription` <id> — switch the Claude subscription in place; `profile` <id> — move the session to a different credential profile, SDK sub1↔sub2; `outputStyle` <name> — set the Claude Code output style. `outputStyle`, `model` and `effort`|`reasoning_effort` are accepted even mid-turn (an agent may set its own) and bound when the turn ends; other options and modes are not deferred to the next turn)",
+      "Set session config option (special keys: `model`, `subscription` <id> — switch the Claude subscription in place; `profile` <id> — move the session to a different credential profile, SDK sub1↔sub2; `outputStyle` <name> — set the Claude Code output style. `outputStyle`, `model` and `effort`|`reasoning_effort` are accepted even mid-turn (an agent may set its own) and bound when the turn ends; other options and modes are not deferred to the next turn). " +
+      SET_LIVE_TASKS_NOTE,
     outputStyles:
       "List the output styles this agent offers (pass --session-id to read a session's own advertised list instead of opening a transient one)",
     modelCatalogue:
@@ -1348,7 +1356,7 @@ export function registerDefaultCommands(program: Command, config: ResolvedAcpxCo
     exec: `One-shot prompt using ${config.defaultAgent} by default`,
     cancel: `Cancel active prompt for ${config.defaultAgent} by default`,
     setMode: `Set session mode for ${config.defaultAgent} by default`,
-    setConfig: `Set session config option for ${config.defaultAgent} by default (special keys: \`model\`, \`subscription\` <id>, \`profile\` <id> — move the session's credential, SDK sub1↔sub2; \`outputStyle\` <name>)`,
+    setConfig: `Set session config option for ${config.defaultAgent} by default (special keys: \`model\`, \`subscription\` <id>, \`profile\` <id> — move the session's credential, SDK sub1↔sub2; \`outputStyle\` <name>). ${SET_LIVE_TASKS_NOTE}`,
     outputStyles: `List the output styles ${config.defaultAgent} offers`,
     modelCatalogue: `Print the model catalogue ${config.defaultAgent}'s adapter advertises`,
     status: `Show local status for ${config.defaultAgent} by default`,

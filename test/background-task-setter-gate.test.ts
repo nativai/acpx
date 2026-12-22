@@ -17,6 +17,9 @@
 //   T8     account race → rebuild, the late task named consented:false (unit)
 //   T11    an owner without bind_settings → consentDelivered:false + WARNING
 //   T12    cwd-missing with a task → the owner stays, nothing is killed
+//   N6-N8  Amendment A-4: a model/effort the agent sets itself MID-TURN (e18c10a3) is applied live at
+//          the next turn start; a refused apply defers; a route change stays gated mid-turn
+//   N9     Amendment A-5: cancelling a waiting style (default over an unset slot) ends nothing
 //   T13    set-owner with a task → no rebuild until it ends
 import "./install-owner-reaper.js";
 import assert from "node:assert/strict";
@@ -71,7 +74,7 @@ import { removeTempHome } from "./temp-home.js";
 const CLI_PATH = fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const MOCK_AGENT_PATH = fileURLToPath(new URL("./mock-agent.js", import.meta.url));
 const SRC_DIR = fileURLToPath(new URL("../../src/", import.meta.url));
-const WAIT_MS = 20_000;
+const WAIT_MS = 45_000;
 
 type Run = { code: number | null; stdout: string; stderr: string };
 type Rig = {
@@ -148,7 +151,7 @@ function run(file: string, args: string[], env: NodeJS.ProcessEnv, cwd: string):
   });
 }
 
-async function withRig(body: (rig: Rig) => Promise<void>): Promise<void> {
+async function withRig(body: (rig: Rig) => Promise<void>, mockFlags = ""): Promise<void> {
   const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-setter-gate-"));
   const { server, url } = await startProbeServer();
   try {
@@ -162,7 +165,7 @@ async function withRig(body: (rig: Rig) => Promise<void>): Promise<void> {
     const command =
       `node ${adapterPath} --claude-agent-acp --supports-load-session --advertise-models ` +
       `--advertise-config-options --advertise-output-style --log-config-option-ops ` +
-      `--operation-log ${ops}`;
+      `--operation-log ${ops} ${mockFlags}`;
     await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
     await fs.writeFile(
       path.join(homeDir, ".acpx", "config.json"),
@@ -237,7 +240,14 @@ async function readRecord(rig: Rig, id: string): Promise<RecordView> {
 }
 const ownerLog = async (rig: Rig, id: string) => await readText(sessionFile(rig, id, ".owner.log"));
 
-type Op = { method?: string; text?: string; turnContext?: string; modelId?: string };
+type Op = {
+  method?: string;
+  text?: string;
+  turnContext?: string;
+  modelId?: string;
+  configId?: string;
+  value?: unknown;
+};
 function readOps(rig: Rig): Op[] {
   try {
     return fss
@@ -585,7 +595,7 @@ test("T10 (TE floor 3): --when-tasks-end applies the style at the first turn aft
   await withRig(async (rig) => {
     const id = await newSession(rig);
     try {
-      await prompt(rig, id, "bg-task 8000 t10task");
+      await prompt(rig, id, "bg-task 20000 t10task");
       const set = await setJson(rig, id, ["outputStyle", "Explanatory", "--when-tasks-end"]);
       assert.equal(set.code, 0, `${set.stdout}\n${set.stderr}`);
       const bg = lastJson(set).backgroundTasks as { appliesAt?: string; killed?: boolean };
@@ -635,13 +645,8 @@ test("N3/T5: a consent given mid-turn binds at turn end; a task started after th
     try {
       await prompt(rig, id, "bg-task 120000 n3a");
       const adapter = (await readRecord(rig, id)).pid;
-      const spec = {
-        argv: ["sleep", "4"],
-        say: "turn two done",
-        bgTask: [120000, "n3b"],
-        holdMs: 300,
-      };
-      const turnText = `run-then-say ${Buffer.from(JSON.stringify(spec)).toString("base64url")}`;
+      const held = heldTurn(rig, "n3", [120000, "n3b"]);
+      const turnText = held.text;
       const turn = rig.cli(["--approve-all", "claude", "prompt", "--session-id", id, turnText]);
       await waitFor("turn two to start", () => promptOp(rig, turnText) !== undefined);
 
@@ -660,6 +665,7 @@ test("N3/T5: a consent given mid-turn binds at turn end; a task started after th
         "the consent names the gate's set only",
       );
 
+      await held.release();
       assert.equal((await turn).code, 0);
       await waitFor("the turn-end deferral", async () =>
         (await ownerLog(rig, id)).includes("deferred rebinding session"),
@@ -732,6 +738,234 @@ test("N5/T6/T7: a same-route set model and the policy flags with a live task end
   });
 });
 
+test("N9 (A-5, TE F-6): cancelling a waiting style writes default over an unset slot → no rebuild, no pending line, the task lives", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig);
+    try {
+      await prompt(rig, id, "bg-task 600000 n9task");
+      const { pid: adapter, acpx } = await readRecord(rig, id);
+      assert.equal(acpx?.session_options?.output_style, undefined, "the slot must start unset");
+      const wait = await setJson(rig, id, ["outputStyle", "Explanatory", "--when-tasks-end"]);
+      assert.equal(wait.code, 0, `${wait.stdout}\n${wait.stderr}`);
+      await prompt(rig, id, "echo waiting");
+      assert.match(promptOp(rig, "echo waiting")?.turnContext ?? "", /⟦SETTING-PENDING⟧/);
+
+      const cancel = await setJson(rig, id, ["outputStyle", "default"]);
+      assert.equal(cancel.code, 0, `${cancel.stdout}\n${cancel.stderr}`);
+      await prompt(rig, id, "echo cancelled");
+      assert.equal((await readRecord(rig, id)).pid, adapter, await diag(rig, id));
+      assert.doesNotMatch(await ownerLog(rig, id), /\(reason=settings\)/);
+      assert.doesNotMatch(
+        promptOp(rig, "echo cancelled")?.turnContext ?? "",
+        /⟦SETTING-PENDING⟧|⟦BACKGROUND-TASKS-ENDED⟧/,
+      );
+      assert.deepEqual(await liveTaskIds(rig, id), ["n9task"]);
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// N6 / N7 / N8 — Amendment A-4: composing with the mid-turn sets of brick e18c10a3
+// ---------------------------------------------------------------------------------------------
+
+const b64 = (spec: unknown) => Buffer.from(JSON.stringify(spec)).toString("base64url");
+
+/** A prompt whose agent runs `script` with sh INSIDE its own turn, as Claude Code's Bash tool does. */
+function agentRuns(rig: Rig, script: string, bgTask?: [number, string]): string {
+  const prelude = `export HOME='${rig.homeDir}' ACPX_STATE_HOME='${rig.homeDir}' ACPX_NO_CATALOGUE_WARM=1; PATH='${rig.bin}':"$PATH"; `;
+  return `run-then-say ${b64({ argv: ["sh", "-c", prelude + script], say: "turn done", ...(bgTask ? { bgTask } : {}) })}`;
+}
+
+/** A turn that stays open until `release()` — no sleep to race under load. */
+function heldTurn(rig: Rig, name: string, bgTask?: [number, string]) {
+  const gate = path.join(rig.homeDir, `${name}.go`);
+  return {
+    text: agentRuns(rig, `while [ ! -e '${gate}' ]; do sleep 0.1; done`, bgTask),
+    release: async () => await fs.writeFile(gate, ""),
+  };
+}
+
+const isSetOp = (op: Op) =>
+  op.method === "session/set_model" || op.method === "session/set_config_option";
+
+test("N6 (A-4): the agent sets its own model and effort mid-turn behind a live task → served from the next turn, same process, task alive, no consent asked", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig);
+    try {
+      await prompt(rig, id, "bg-task 600000 n6task");
+      const adapter = (await readRecord(rig, id)).pid;
+      const before = readOps(rig).length;
+      const selfSet = agentRuns(
+        rig,
+        `acpx --format json claude set effort low --session-id ${id} && acpx --format json claude set model smart-model --session-id ${id}`,
+      );
+      const turn = await prompt(rig, id, selfSet);
+      assert.equal(
+        turn.stdout.match(/"pending":true/g)?.length,
+        2,
+        `not taken mid-turn: ${turn.stdout}`,
+      );
+      assert.doesNotMatch(turn.stdout, /LIVE_BACKGROUND_TASKS|backgroundTasks/);
+      assert.deepEqual(readOps(rig).slice(before).filter(isSetOp), [], "applied inside the turn");
+
+      await prompt(rig, id, "echo served");
+      const after = readOps(rig).slice(before);
+      const sets = after
+        .filter(isSetOp)
+        .map((op) => op.modelId ?? `${op.configId}=${String(op.value)}`);
+      // Set effort-first, applied model-first: applying a model can clamp the adapter's effort.
+      assert.deepEqual(sets, ["smart-model", "effort=low"], await diag(rig, id));
+      assert.equal(promptOp(rig, "echo served")?.modelId, "smart-model", "served by the old model");
+      assert.equal((await readRecord(rig, id)).pid, adapter, "a new agent process");
+      const log = await ownerLog(rig, id);
+      assert.doesNotMatch(log, /\(reason=settings\)|deferred rebinding/);
+      assert.match(log, /bound session \S+ without a rebuild \(slots=[^)]*session_options\.model/);
+      assert.deepEqual(await acpxEvents(rig, id), []);
+      assert.deepEqual(await liveTaskIds(rig, id), ["n6task"]);
+
+      await prompt(rig, id, "echo settled");
+      assert.equal(
+        readOps(rig).slice(before).filter(isSetOp).length,
+        2,
+        "re-applied on every turn",
+      );
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+test("N7 (A-4): the live process refuses the self-set model → deferred, loud, the turn is served, the task lives", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig);
+    try {
+      await prompt(rig, id, "bg-task 600000 n7task");
+      const adapter = (await readRecord(rig, id)).pid;
+      await prompt(rig, id, agentRuns(rig, `acpx claude set model smart-model --session-id ${id}`));
+      await prompt(rig, id, "echo deferred");
+      const log = await ownerLog(rig, id);
+      assert.match(log, /could not apply model "smart-model" to the live session/);
+      assert.match(log, /deferred rebinding session \S+ \(slots=session_options\.model\)/);
+      assert.doesNotMatch(log, /\(reason=settings\)/);
+      const pending = (await acpxEvents(rig, id)).filter(
+        (event) => event.kind === "setting_pending",
+      );
+      assert.deepEqual(
+        pending.map((event) => [event.setting, event.value]),
+        [["model", "smart-model"]],
+      );
+      assert.match(
+        promptOp(rig, "echo deferred")?.turnContext ?? "",
+        /⟦SETTING-PENDING⟧ model "smart-model" waits for .*n7task/,
+      );
+      assert.equal((await readRecord(rig, id)).pid, adapter);
+      assert.deepEqual(await liveTaskIds(rig, id), ["n7task"]);
+    } finally {
+      await closeSession(rig, id);
+    }
+  }, "--set-session-model-fails");
+});
+
+/** Makes `smart-model` an OpenRouter-only id of this home: setting it changes the provider route. */
+async function routeSmartModelToOpenRouter(rig: Rig): Promise<void> {
+  await fs.writeFile(
+    path.join(rig.homeDir, ".acpx", "models-cache.json"),
+    JSON.stringify({
+      fetchedAt: new Date().toISOString(),
+      models: [{ id: "smart-model", name: "Smart" }],
+    }),
+  );
+}
+
+test("N8 (A-4): a route-changing model mid-turn with a live task is refused without the flag, and bound at the turn's end with it", async () => {
+  await withRig(async (rig) => {
+    await routeSmartModelToOpenRouter(rig);
+    const id = await newSession(rig);
+    try {
+      await prompt(rig, id, "bg-task 600000 n8task");
+      const { pid: adapter, acpx } = await readRecord(rig, id);
+      assert.ok(adapter);
+      const held = heldTurn(rig, "n8");
+      const turn = rig.cli(["--approve-all", "claude", "prompt", "--session-id", id, held.text]);
+      await waitFor("the turn to start", () => promptOp(rig, held.text) !== undefined);
+
+      const refused = await setJson(rig, id, ["model", "smart-model"]);
+      assert.equal(refused.code, 7, `${refused.stdout}\n${refused.stderr}`);
+      assert.equal(lastJson(refused).setting, "model");
+      assert.equal(lastJson(refused).whenTasksEndFlag, undefined);
+      assert.equal(
+        (await readRecord(rig, id)).acpx?.session_options?.model,
+        acpx?.session_options?.model,
+      );
+
+      const set = await setJson(rig, id, ["model", "smart-model", "--kill-background-tasks"]);
+      assert.equal(set.code, 0, `${set.stdout}\n${set.stderr}`);
+      const json = lastJson(set) as {
+        pending?: boolean;
+        backgroundTasks?: { appliesAt?: string; killed?: boolean };
+      };
+      assert.equal(json.pending, true);
+      assert.equal(json.backgroundTasks?.appliesAt, "turn-end", set.stdout);
+      assert.equal(json.backgroundTasks?.killed, false);
+      assert.equal(isProcessAlive(adapter), true, "ended inside the turn");
+
+      await held.release();
+      assert.equal((await turn).code, 0);
+      await waitFor("the turn-end bind", () => !isProcessAlive(adapter));
+      await waitFor("its entry", async () => (await acpxEvents(rig, id)).length > 0);
+      const [ended] = await acpxEvents(rig, id);
+      assert.deepEqual(
+        [ended?.kind, ended?.reason, ended?.setting, ended?.value],
+        ["background_tasks_ended", "setting-consented", "model", "smart-model"],
+      );
+      assert.equal(
+        readOps(rig).filter((op) => op.method === "session/set_model").length,
+        0,
+        "sent to the old process",
+      );
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+test("N8 race (A-4): a route change taken mid-turn with no task live, then a task starts in that turn → the kill point defers, loudly; its own Apply-now command binds it", async () => {
+  await withRig(async (rig) => {
+    await routeSmartModelToOpenRouter(rig);
+    const id = await newSession(rig);
+    try {
+      await prompt(rig, id, "echo warm");
+      const adapter = (await readRecord(rig, id)).pid;
+      assert.ok(adapter);
+      const held = heldTurn(rig, "n8race", [600000, "n8late"]);
+      const turn = rig.cli(["--approve-all", "claude", "prompt", "--session-id", id, held.text]);
+      await waitFor("the turn to start", () => promptOp(rig, held.text) !== undefined);
+      const set = await setJson(rig, id, ["model", "smart-model"]);
+      assert.equal(set.code, 0, `${set.stdout}\n${set.stderr}`);
+      assert.equal(lastJson(set).pending, true);
+      await held.release();
+      assert.equal((await turn).code, 0);
+
+      await prompt(rig, id, "echo deferred");
+      assert.equal((await readRecord(rig, id)).pid, adapter, await diag(rig, id));
+      const notice = promptOp(rig, "echo deferred")?.turnContext ?? "";
+      assert.match(notice, /⟦SETTING-PENDING⟧ model "smart-model" waits for .*n8late/);
+      assert.equal((await acpxEvents(rig, id))[0]?.kind, "setting_pending");
+      assert.deepEqual(await liveTaskIds(rig, id), ["n8late"]);
+      const applyNow = /Apply now: (acpx .*--kill-background-tasks)/.exec(notice)?.[1];
+      assert.ok(applyNow, notice);
+      const now = await rig.sh(applyNow);
+      assert.equal(now.code, 0, `${now.stdout}\n${now.stderr}`);
+      assert.match(now.stderr, /killed 1 live background task/);
+      await waitFor("the old adapter to exit", () => !isProcessAlive(adapter));
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 // T4 / N4 — automatic kills are never silent
 // ---------------------------------------------------------------------------------------------
@@ -743,6 +977,9 @@ test("T4/N4: a lock switch before a turn ends the task loudly — owner.log, acp
       await prompt(rig, id, "bg-task 120000 t4task");
       assert.equal((await readRecord(rig, id)).acpx?.session_options?.profile, "dflt");
       await writeTranscript(rig, id, "dflt");
+      // F-7: a style waits for the very task the switch is about to end.
+      const waiting = await setJson(rig, id, ["outputStyle", "Explanatory", "--when-tasks-end"]);
+      assert.equal(waiting.code, 0, `${waiting.stdout}\n${waiting.stderr}`);
       await writeRegistry(rig.subsDir, { dflt: true });
       await prompt(rig, id, "echo locked");
       const log = await ownerLog(rig, id);
@@ -764,6 +1001,11 @@ test("T4/N4: a lock switch before a turn ends the task loudly — owner.log, acp
       assert.match(
         promptOp(rig, "echo locked")?.turnContext ?? "",
         /⟦BACKGROUND-TASKS-ENDED⟧ .*the subscription .* is locked/,
+      );
+      assert.doesNotMatch(
+        promptOp(rig, "echo locked")?.turnContext ?? "",
+        /⟦SETTING-PENDING⟧/,
+        "one turn said the task is waited for AND ended",
       );
     } finally {
       await closeSession(rig, id);
@@ -1077,6 +1319,7 @@ test("T5/T8 unit: consent covers {A}; with B live a style waits, an account rebu
       initialRecord: base,
       liveTasks: () => live,
       isRouted: async () => false,
+      applyLive: async () => false,
     });
   const style = {
     ...base,
@@ -1125,6 +1368,49 @@ test("T5/T8 unit: consent covers {A}; with B live a style waits, an account rebu
   } finally {
     process.stderr.write = stderr;
     takeBackgroundTaskNotices("kp");
+  }
+});
+
+test("A-4 unit: model before effort; an unchanged effort is re-sent after a model move; the memo ends with each check", async () => {
+  const withModel = (model: string, effort?: string) =>
+    makeSessionRecord({
+      acpxRecordId: "a4",
+      acpSessionId: "a4",
+      agentCommand: "node /opt/claude-agent-acp/dist/index.js",
+      cwd: "/",
+      acpx: {
+        session_options: { model, ...(effort ? { effort } : {}) },
+        ...(effort ? { desired_config_options: { effort } } : {}),
+      },
+    });
+  const sent: string[] = [];
+  const binder = createOwnerSettingsBinder({
+    sessionId: "a4",
+    initialRecord: withModel("sonnet", "low"),
+    liveTasks: () => [{ taskId: "A", taskType: "local_bash", description: "watch" }],
+    isRouted: async () => false,
+    applyLive: async (setting) => {
+      sent.push(setting.value);
+      return true;
+    },
+  });
+  const stderr = process.stderr.write;
+  process.stderr.write = (() => true) as typeof process.stderr.write;
+  try {
+    assert.equal(await binder.check(withModel("opus", "high")), "folded");
+    assert.deepEqual(sent.splice(0), ["opus", "high"]);
+    assert.equal(await binder.check(withModel("haiku", "high")), "folded");
+    assert.deepEqual(sent.splice(0), ["haiku", "high"], "a model move can clamp the effort");
+
+    // An idle set applied opus live; a one-turn `--model sonnet` then moved the process away from it.
+    binder.noteLiveApplied("session_options.model", "opus");
+    assert.equal(await binder.check(withModel("opus", "high")), "folded");
+    sent.length = 0;
+    binder.setBound(settingsBindingFingerprint(withModel("sonnet", "high")));
+    assert.equal(await binder.check(withModel("opus", "high")), "folded");
+    assert.deepEqual(sent, ["opus", "high"], "a stale memo vouched for a model nobody sent");
+  } finally {
+    process.stderr.write = stderr;
   }
 });
 

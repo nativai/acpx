@@ -1,5 +1,10 @@
+import { formatErrorMessage } from "../../acp/error-normalization.js";
 import { publicReap, type ReapReport } from "../../process-tree-reap.js";
-import { armBackgroundTaskNotice } from "../../session/background-task-notices.js";
+import {
+  armBackgroundTaskNotice,
+  dropSettingPendingNotice,
+  SETTING_PENDING_MARK,
+} from "../../session/background-task-notices.js";
 import { mirrorAcpxEventToMessages } from "../../session/persist-terminal-error.js";
 import {
   boundSlotValue,
@@ -32,6 +37,16 @@ import type { LiveBackgroundTask } from "./background-task-tracker.js";
  */
 export type SettingsBindingCheck = "bound" | "folded" | "rebind";
 
+/**
+ * Amendment A-4 — a LIVE setting the owner applies to its OWN held session, with the calls the idle
+ * set path uses. Resolves false when there is no held session to apply it to; throws when the
+ * adapter refuses it.
+ */
+export type LiveSetting =
+  | { kind: "model"; value: string }
+  | { kind: "effort"; configId: "effort" | "reasoning_effort"; value: string };
+export type ApplyLiveSetting = (setting: LiveSetting) => Promise<boolean>;
+
 export type OwnerSettingsBinder = {
   /** The binding fingerprint (settings-binding.ts). */
   bound(): string;
@@ -56,6 +71,7 @@ export function createOwnerSettingsBinder(deps: {
   liveTasks: () => LiveBackgroundTask[];
   /** `resolveOpenRouterRouteModel(...) !== undefined` for this session's agent command. */
   isRouted: (model: string | undefined) => Promise<boolean>;
+  applyLive: ApplyLiveSetting;
 }): OwnerSettingsBinder {
   let bound = settingsBindingFingerprint(deps.initialRecord);
   const applied = new Map<string, unknown>();
@@ -76,9 +92,88 @@ export function createOwnerSettingsBinder(deps: {
     }
     const values = settingsBindingValues(record);
     const slots = consent.slots;
-    return left
-      .filter((slot) => settingsSlotClass(slot) === "style" || slot === MODEL_SLOT)
-      .every((slot) => Object.hasOwn(slots, slot) && Object.is(slots[slot], values.get(slot)));
+    const named = left.filter((slot) => settingsSlotClass(slot) === "style" || slot === MODEL_SLOT);
+    return (
+      named.length > 0 &&
+      named.every((slot) => Object.hasOwn(slots, slot) && Object.is(slots[slot], values.get(slot)))
+    );
+  };
+  const mustRebuild = (
+    record: SessionRecord,
+    left: string[],
+    tasks: LiveBackgroundTask[],
+  ): boolean => needsRebuildNow(left, consentCovers(record, left, tasks));
+
+  /**
+   * Amendment A-4 — serve the LIVE changes nobody applied yet: a model or effort set MID-TURN (brick
+   * e18c10a3) is only on the record. ⚠️ Do not let such a slot fall through to the deferral: behind a
+   * persistent Monitor it would wait forever, and the agent's own set would never be served (row N6).
+   * The model goes first: applying one can clamp the adapter's effort, so the record's effort is sent
+   * after ANY model move, changed or not. A failed apply leaves its slot differing, and it defers.
+   */
+  const applyLiveChanges = async (
+    record: SessionRecord,
+    left: string[],
+    modelMoved: boolean,
+  ): Promise<void> => {
+    for (const change of liveChanges(record, left, modelMoved)) {
+      if (await tryApplyLive(deps, change.setting)) {
+        for (const slot of change.slots) {
+          applied.set(slot, change.setting.value);
+        }
+      }
+    }
+  };
+
+  const decide = async (record: SessionRecord): Promise<SettingsBindingCheck> => {
+    dropSettingPendingNotice(deps.sessionId);
+    if (settingsBindingFingerprint(record) === bound) {
+      lastDeferral = undefined; // a cancelled wait is over; the same change again is a new one
+      return "bound";
+    }
+    const tasks = deps.liveTasks();
+    if (tasks.length === 0) {
+      return "rebind"; // K1: with 0 live tasks nothing changes
+    }
+    const modelRouteChanged = await modelRouteDiffers(
+      boundSlotValue(bound, MODEL_SLOT),
+      settingsBindingValues(record).get(MODEL_SLOT),
+      deps.isRouted,
+    );
+    const fold = (): string[] => {
+      bound = foldSettingsBinding({ bound, record, applied, modelRouteChanged });
+      return differingSlots(bound, record);
+    };
+    const before = differingSlots(bound, record);
+    const unapplied = fold();
+    // A rebuild that must happen anyway serves the live slots too: decide it before applying them.
+    const needProcess = unapplied.filter(
+      (slot) => settingsSlotClass(slot) !== "live" || (slot === MODEL_SLOT && modelRouteChanged),
+    );
+    if (mustRebuild(record, needProcess, tasks)) {
+      return "rebind";
+    }
+    await applyLiveChanges(
+      record,
+      unapplied.filter((slot) => !needProcess.includes(slot)),
+      before.includes(MODEL_SLOT) && !modelRouteChanged,
+    );
+    const left = fold();
+    logFold(deps.sessionId, before, left, tasks.length);
+    if (left.length === 0) {
+      lastDeferral = undefined;
+      return "folded";
+    }
+    if (mustRebuild(record, left, tasks)) {
+      return "rebind"; // a model the live process refused, under a consent that names it
+    }
+    reportDeferral({ sessionId: deps.sessionId, record, left, tasks, bound, consent });
+    const key = deferralKey(record, left, tasks);
+    if (key !== lastDeferral) {
+      lastDeferral = key;
+      await writePendingEvent(deps.sessionId, record, left, tasks);
+    }
+    return "folded";
   };
 
   return {
@@ -98,38 +193,17 @@ export function createOwnerSettingsBinder(deps: {
       consent = undefined;
     },
     check: async (record) => {
-      if (settingsBindingFingerprint(record) === bound) {
-        return "bound";
+      try {
+        return await decide(record);
+      } finally {
+        // ⚠️ The memo says what was applied SINCE THE LAST CHECK, no longer. Kept, it would vouch for a
+        // value the process has since left (a one-turn `--model`), and a mid-turn set back to it would
+        // fold without ever being sent (row "A-4 unit").
+        applied.clear();
       }
-      const tasks = deps.liveTasks();
-      if (tasks.length === 0) {
-        return "rebind"; // K1: with 0 live tasks nothing changes
-      }
-      const modelRouteChanged = await modelRouteDiffers(
-        boundSlotValue(bound, MODEL_SLOT),
-        settingsBindingValues(record).get(MODEL_SLOT),
-        deps.isRouted,
-      );
-      const before = differingSlots(bound, record);
-      bound = foldSettingsBinding({ bound, record, applied, modelRouteChanged });
-      const left = differingSlots(bound, record);
-      logFold(deps.sessionId, before, left, tasks.length);
-      if (left.length === 0) {
-        lastDeferral = undefined;
-        return "folded";
-      }
-      if (needsRebuildNow(left, consentCovers(record, left, tasks))) {
-        return "rebind";
-      }
-      reportDeferral({ sessionId: deps.sessionId, record, left, tasks, bound, consent });
-      const key = deferralKey(record, left, tasks);
-      if (key !== lastDeferral) {
-        lastDeferral = key;
-        await writePendingEvent(deps.sessionId, record, left, tasks);
-      }
-      return "folded";
     },
     rebuilt: (record) => {
+      dropSettingPendingNotice(deps.sessionId);
       bound = settingsBindingFingerprint(record);
       applied.clear();
       lastDeferral = undefined;
@@ -138,6 +212,56 @@ export function createOwnerSettingsBinder(deps: {
       return used;
     },
   };
+}
+
+/** The slots one `set_config_option` binds (`setDesiredConfigOption` writes both for `effort`). */
+const EFFORT_SLOTS = [
+  { configId: "effort", slots: ["desired_config_options.effort", "session_options.effort"] },
+  { configId: "reasoning_effort", slots: ["desired_config_options.reasoning_effort"] },
+] as const;
+
+type LiveChange = { setting: LiveSetting; slots: string[] };
+
+/** What to send to the held session, in order: model, then effort (Amendment A-4). */
+function liveChanges(record: SessionRecord, left: string[], modelMoved: boolean): LiveChange[] {
+  const values = settingsBindingValues(record);
+  const model = values.get(MODEL_SLOT);
+  const changes: LiveChange[] = [];
+  if (left.includes(MODEL_SLOT) && typeof model === "string") {
+    changes.push({ setting: { kind: "model", value: model }, slots: [MODEL_SLOT] });
+  }
+  for (const effort of EFFORT_SLOTS) {
+    const value = values.get(effort.slots[0]);
+    if (
+      typeof value === "string" &&
+      (modelMoved || effort.slots.some((slot) => left.includes(slot)))
+    ) {
+      changes.push({
+        setting: { kind: "effort", configId: effort.configId, value },
+        slots: [...effort.slots],
+      });
+    }
+  }
+  return changes;
+}
+
+async function tryApplyLive(
+  deps: { sessionId: string; applyLive: ApplyLiveSetting },
+  setting: LiveSetting,
+): Promise<boolean> {
+  let failure = "the owner holds no live session";
+  try {
+    if (await deps.applyLive(setting)) {
+      return true;
+    }
+  } catch (error) {
+    failure = formatErrorMessage(error);
+  }
+  process.stderr.write(
+    `[acpx] queue owner could not apply ${setting.kind} ${JSON.stringify(setting.value)} to the live ` +
+      `session ${deps.sessionId}: ${failure}\n`,
+  );
+  return false;
 }
 
 function logFold(sessionId: string, before: string[], left: string[], liveTasks: number): void {
@@ -216,7 +340,7 @@ function reportDeferral(params: {
   const applyNow = applyNowClause(pending, value, params.sessionId);
   armBackgroundTaskNotice(
     params.sessionId,
-    `⟦SETTING-PENDING⟧ ${pending.label} ${JSON.stringify(value)} waits for ` +
+    `${SETTING_PENDING_MARK} ${pending.label} ${JSON.stringify(value)} waits for ` +
       `${params.tasks.map(taskPhrase).join(", ")} to end; this turn runs with ` +
       `${JSON.stringify(running ?? "default")}.${applyNow}`,
   );
