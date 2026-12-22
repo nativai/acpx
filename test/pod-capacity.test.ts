@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { type BrokerAgentRequest, ensureAgentPod, getAgents } from "../src/pod/broker-client.js";
-import { isHomeOnlyHarness, readBoxFacts } from "../src/pod/home-only.js";
+import { codexStateFile, isHomeOnlyHarness, readBoxFacts } from "../src/pod/home-only.js";
 import { podCapacitySnapshot, podRoom, WAITING_LINE_FACTOR } from "../src/pod/pod-capacity.js";
 import { waitingLineRefusal, waitingLineRefusalError } from "../src/pod/waiting-line.js";
 import { serializeSessionRecordForDisk } from "../src/session/persistence/serialize.js";
@@ -958,6 +958,28 @@ test("P1: capacity and placement agree after a file flip — `placedAt.pi` follo
     assert.equal(await poll({ ACPX_PI_PLACEMENT: "home" }), "home", "the env wins over the file");
     fs.rmSync(file);
     assert.equal(await poll(), "home", "no file: home");
+  } finally {
+    await broker.close();
+  }
+});
+
+test("Codex: `acpx capacity` follows atrium's published state home → pool → home and names where a session of the same env is placed", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  const broker = await BROKER({ live: 3, cap: 10 });
+  const env = podEnv(f, broker.url);
+  const file = codexStateFile(env);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    const seen: unknown[] = [];
+    for (const placement of ["home", "pool", "home"]) {
+      fs.writeFileSync(file, JSON.stringify({ schema: 1, placement }));
+      const run = await runCli(["--format", "json", "capacity", "--agent", "codex"], env, f.root);
+      assert.equal(run.code, 0, run.stderr);
+      const placed = (lastJson(run.stdout).placedAt as Json).codex;
+      assert.equal(placed, isHomeOnlyHarness("codex", readBoxFacts(env)) ? "home" : "pool");
+      seen.push(placed);
+    }
+    assert.deepEqual(seen, ["home", "pool", "home"]);
   } finally {
     await broker.close();
   }

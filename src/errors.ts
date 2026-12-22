@@ -71,8 +71,8 @@ export class SessionMaterialisationError extends AcpxOperationalError {
   readonly sessionId: string;
   /**
    * The error the wake failed with, kept as a plain field (NOT `cause`, see below) so the delivery terminal can
-   * tell ONE case apart: P1's `PiSessionStoreUnwritableError` ends on the same terminal at a first wake as on a
-   * later turn (`runtime.ts` `deliveryErrorFrom`). Every other wrapped error keeps this code.
+   * tell a harness that was refused its start (`PiSessionStoreUnwritableError`, `CodexStartRefusedError`) apart: it
+   * ends on the same terminal at a first wake as on a later turn (`runtime.ts` `deliveryErrorFrom`). Every other wrapped error keeps this code.
    */
   readonly wrapped: unknown;
 
@@ -355,6 +355,41 @@ export class PiSessionStoreUnwritableError extends AcpxOperationalError {
       },
     );
     this.sessionDir = params.sessionDir;
+  }
+}
+
+/**
+ * Codex in a pool pod (brick c216661f, contract §4b-c): Codex is NOT started, because this pod has no usable
+ * copy of the box's login or could not prepare its own Codex home. Thrown from the launch plan, before any
+ * adapter is spawned, so a queued turn ends like {@link PiSessionStoreUnwritableError}'s: `QUEUE_TURN_START_FAILED`,
+ * never reached the model, resend-safe, sender told, the code in the message text.
+ * ⚠️ `why` must never quote the login file, nor an error made from its content (`JSON.parse` quotes its input).
+ * Rows: `test/codex-pool-home.test.ts`.
+ */
+export type CodexStartRefusalCode =
+  | "CODEX_LOGIN_UNAVAILABLE"
+  | "CODEX_LOGIN_EXPIRED"
+  | "CODEX_HOME_UNPREPARED";
+
+const CODEX_LOGIN_REMEDY =
+  "Atrium renews this copy on the control pod by itself. If this stays, run `codex login --device-auth` in " +
+  "the box's web terminal, then send the message again.";
+
+const CODEX_REFUSAL_REMEDY: Record<CodexStartRefusalCode, string> = {
+  CODEX_LOGIN_UNAVAILABLE: CODEX_LOGIN_REMEDY,
+  CODEX_LOGIN_EXPIRED: CODEX_LOGIN_REMEDY,
+  CODEX_HOME_UNPREPARED:
+    "Send the message again; if this stays, let this pod end (it does when idle) and send it again.",
+};
+
+export class CodexStartRefusedError extends AcpxOperationalError {
+  constructor(code: CodexStartRefusalCode, why: string) {
+    super(`${code}: ${why}; Codex was not started. ${CODEX_REFUSAL_REMEDY[code]}`, {
+      outputCode: "RUNTIME",
+      detailCode: code,
+      origin: "runtime",
+      retryable: false,
+    });
   }
 }
 

@@ -319,6 +319,39 @@ test("P1: a Pi session is placed `auto` with ACPX_PI_PLACEMENT=pool and `home` w
   }
 });
 
+// brick c216661f: atrium's published state through the real session branch.
+test("Codex: a session is placed `auto` while atrium publishes pool, `home` before and after; Pi and Claude do not move with it", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acpx-codex-routed-"));
+  const file = path.join(root, ".acpx", "control", "codex", "state.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const placementOf = async (kind: string) => {
+    const h = harness({
+      record: { acpxRecordId: SESSION, agentCommand: `node /opt/${kind}/dist/index.js` },
+      harnessOf: () => kind,
+      env: { PATH: "/usr/bin", ACPX_STATE_HOME: root, ACPX_PI_PLACEMENT: "home" },
+    });
+    await routedBranchHandlers(h.deps)["routed-ensure"](
+      decisionFor(["claude", "prompt", "--session-id", SESSION, "x"]),
+      ctx(),
+    );
+    return h.runs[0]?.target.placement;
+  };
+  try {
+    const seen: Array<Array<string | undefined>> = [];
+    for (const placement of ["home", "pool", "home"]) {
+      fs.writeFileSync(file, JSON.stringify({ schema: 1, placement }));
+      seen.push([await placementOf("codex"), await placementOf("pi"), await placementOf("claude")]);
+    }
+    assert.deepEqual(seen, [
+      ["home", "home", "auto"],
+      ["auto", "home", "auto"],
+      ["home", "home", "auto"],
+    ]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // ───────────────────────── stdin (the routed command has none) ─────────────────────────
 
 async function plan(argv: string[], over: { tty?: boolean } = {}) {
