@@ -421,3 +421,93 @@ test("the pre-turn gate is opt-in and scoped to agent_message_chunk", () => {
   );
   assert.deepEqual(acpxState.available_commands, ["compact"]);
 });
+
+// brick://f11dd9e7 — adapters stream separators ("\n\n", " ") as chunks of their own.
+type ChunkKind = "agent_message_chunk" | "agent_thought_chunk";
+
+function chunkUpdate(sessionUpdate: ChunkKind, text: string): SessionNotification {
+  return {
+    sessionId: "session-1",
+    update: { sessionUpdate, content: { type: "text", text } },
+  } as SessionNotification;
+}
+
+const TOOL_CALL_UPDATE = {
+  sessionId: "session-1",
+  update: { sessionUpdate: "tool_call", toolCallId: "call_1", title: "Run ls" },
+} as SessionNotification;
+
+function recordedAgentContent(updates: SessionNotification[]) {
+  const conversation = createSessionConversation("2026-02-27T10:00:00.000Z");
+  for (const update of updates) {
+    recordSessionUpdate(conversation, undefined, update, "2026-02-27T10:00:01.000Z");
+  }
+  const last = conversation.messages.at(-1);
+  if (!(typeof last === "object" && last !== null && "Agent" in last)) {
+    assert.fail("expected an agent message");
+  }
+  return last.Agent.content;
+}
+
+function recordedChunks(kind: ChunkKind, chunks: string[]) {
+  return recordedAgentContent(chunks.map((text) => chunkUpdate(kind, text)));
+}
+
+test("a space-only text chunk inside an open block is kept", () => {
+  assert.deepEqual(recordedChunks("agent_message_chunk", ["Part", " ", "1"]), [{ Text: "Part 1" }]);
+});
+
+test("newline-only text chunks inside an open block are kept", () => {
+  assert.deepEqual(recordedChunks("agent_message_chunk", ["a", "\n\n", "b"]), [{ Text: "a\n\nb" }]);
+  assert.deepEqual(recordedChunks("agent_message_chunk", ["a", "\n", "b"]), [{ Text: "a\nb" }]);
+});
+
+test("whitespace-only thought chunks inside an open block are kept", () => {
+  assert.deepEqual(recordedChunks("agent_thought_chunk", ["Part", " ", "1"]), [
+    { Thinking: { text: "Part 1", signature: null } },
+  ]);
+  assert.deepEqual(recordedChunks("agent_thought_chunk", ["a", "\n\n", "b"]), [
+    { Thinking: { text: "a\n\nb", signature: null } },
+  ]);
+});
+
+test("a leading whitespace-only chunk does not start a block", () => {
+  assert.deepEqual(recordedChunks("agent_message_chunk", ["\n\n", "Hello"]), [{ Text: "Hello" }]);
+  assert.deepEqual(recordedChunks("agent_thought_chunk", ["\n\n", "Hello"]), [
+    { Thinking: { text: "Hello", signature: null } },
+  ]);
+});
+
+test("a whitespace-only text chunk after a tool call or thinking adds no Text block", () => {
+  const afterTool = recordedAgentContent([
+    TOOL_CALL_UPDATE,
+    chunkUpdate("agent_message_chunk", "\n\n"),
+  ]);
+  assert.deepEqual(
+    afterTool.map((block) => Object.keys(block)),
+    [["ToolUse"]],
+  );
+
+  const afterThinking = recordedAgentContent([
+    chunkUpdate("agent_thought_chunk", "hm"),
+    chunkUpdate("agent_message_chunk", "\n\n"),
+  ]);
+  assert.deepEqual(afterThinking, [{ Thinking: { text: "hm", signature: null } }]);
+});
+
+test("a whitespace-only thought chunk after a tool call or text adds no Thinking block", () => {
+  const afterTool = recordedAgentContent([
+    TOOL_CALL_UPDATE,
+    chunkUpdate("agent_thought_chunk", "\n\n"),
+  ]);
+  assert.deepEqual(
+    afterTool.map((block) => Object.keys(block)),
+    [["ToolUse"]],
+  );
+
+  const afterText = recordedAgentContent([
+    chunkUpdate("agent_message_chunk", "hi"),
+    chunkUpdate("agent_thought_chunk", "\n\n"),
+  ]);
+  assert.deepEqual(afterText, [{ Text: "hi" }]);
+});

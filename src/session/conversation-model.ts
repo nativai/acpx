@@ -416,14 +416,16 @@ function ensureAgentMessage(conversation: SessionConversation): SessionAgentMess
   return created;
 }
 
+// Whitespace-only chunks are real content inside an open block (separators streamed
+// on their own); they only must not START a block (brick://f11dd9e7).
 function appendAgentText(agent: SessionAgentMessage, text: string): void {
-  if (!text.trim()) {
-    return;
-  }
-
   const last = agent.content.at(-1);
   if (last && isAgentTextContent(last)) {
     last.Text = trimRuntimeText(`${last.Text}${text}`, MAX_RUNTIME_AGENT_TEXT_CHARS);
+    return;
+  }
+
+  if (!text.trim()) {
     return;
   }
 
@@ -434,16 +436,16 @@ function appendAgentText(agent: SessionAgentMessage, text: string): void {
 }
 
 function appendAgentThinking(agent: SessionAgentMessage, text: string): void {
-  if (!text.trim()) {
-    return;
-  }
-
   const last = agent.content.at(-1);
   if (last && isAgentThinkingContent(last)) {
     last.Thinking.text = trimRuntimeText(
       `${last.Thinking.text}${text}`,
       MAX_RUNTIME_THINKING_CHARS,
     );
+    return;
+  }
+
+  if (!text.trim()) {
     return;
   }
 
