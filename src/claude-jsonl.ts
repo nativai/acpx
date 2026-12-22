@@ -35,6 +35,7 @@ interface RawJsonlEntry {
   message?: {
     role?: string;
     content?: string | RawContentBlock[];
+    stop_reason?: string | null;
   };
 }
 
@@ -217,8 +218,96 @@ function entriesToMessages(entries: RawJsonlEntry[]): SessionMessage[] {
 
 const POLL_INTERVAL_MS = 300;
 const FILE_APPEAR_TIMEOUT_MS = 30_000;
+const NEWLINE = 0x0a;
 
 export type JsonlTailerCallback = (newMessages: SessionMessage[]) => void;
+
+export interface SubagentTailer {
+  /** End now, after one last read. Does not wait out a poll sleep. */
+  stop: () => Promise<void>;
+  /**
+   * The sub-agent has reported its end, but Claude may still be writing its
+   * transcript (brick 99464f8c). Keep polling until the transcript is final and
+   * one further poll found nothing new, or until `graceMs` passes; then do the
+   * last read. A `stop()` meanwhile ends it at once.
+   */
+  finish: (graceMs: number) => Promise<void>;
+}
+
+/** Parses one transcript line. A blank, partial or malformed line is `undefined`. */
+function parseEntry(line: Buffer): RawJsonlEntry | undefined {
+  try {
+    const parsed: unknown = JSON.parse(line.toString("utf8"));
+    return parsed && typeof parsed === "object" ? (parsed as RawJsonlEntry) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Parses the terminated lines of `data`; `rest` is what follows the last
+ * newline. The very last read also takes a rest that already parses.
+ */
+function splitEntries(data: Buffer, lastRead: boolean): { entries: RawJsonlEntry[]; rest: Buffer } {
+  const lines: Buffer[] = [];
+  let start = 0;
+  for (let end = data.indexOf(NEWLINE); end !== -1; end = data.indexOf(NEWLINE, start)) {
+    lines.push(data.subarray(start, end));
+    start = end + 1;
+  }
+  let rest = data.subarray(start);
+  if (lastRead && parseEntry(rest)) {
+    lines.push(rest);
+    rest = Buffer.alloc(0);
+  }
+  return { entries: lines.map(parseEntry).filter((entry) => entry !== undefined), rest };
+}
+
+/**
+ * Does this entry end the sub-agent's turn: assistant text, with a stop reason
+ * that does not announce more to come? A thinking-only `end_turn` line is not
+ * final — Claude writes the text line of the same message after it.
+ */
+function isFinalEntry(entry: RawJsonlEntry): boolean {
+  const stopReason = entry.message?.stop_reason;
+  return (
+    entry.type === "assistant" &&
+    Boolean(stopReason) &&
+    stopReason !== "tool_use" &&
+    stopReason !== "pause_turn" &&
+    normalizeContentBlocks(entry.message?.content).some(
+      (block) => block.type === "text" && Boolean(block.text),
+    )
+  );
+}
+
+/** The bytes of `filePath` from `offset` to its current end; empty if unreadable. */
+async function readFrom(filePath: string, offset: number): Promise<Buffer> {
+  let handle: fs.FileHandle | undefined;
+  try {
+    handle = await fs.open(filePath, "r");
+    const { size } = await handle.stat();
+    const buffer = Buffer.alloc(Math.max(0, size - offset));
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        filled,
+        buffer.length - filled,
+        offset + filled,
+      );
+      if (bytesRead === 0) {
+        break;
+      }
+      filled += bytesRead;
+    }
+    return buffer.subarray(0, filled);
+  } catch {
+    return Buffer.alloc(0); // file doesn't exist yet or read error — try again next tick
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
 
 /**
  * Tails a Claude Code subagent JSONL file in near-real-time.
@@ -226,98 +315,95 @@ export type JsonlTailerCallback = (newMessages: SessionMessage[]) => void;
  * Starts polling after `teammate_spawned`. The file may not exist yet —
  * we wait up to FILE_APPEAR_TIMEOUT_MS for it to appear, then poll every
  * POLL_INTERVAL_MS for new lines. Each batch of new lines is parsed into
- * SessionMessages and delivered to the callback.
+ * SessionMessages and delivered to the callback. A line is parsed only once it
+ * is terminated; the split is on bytes, so a character written in two halves
+ * survives.
  *
- * Returns a `stop()` function; call it on task_completed/failed/stopped
- * to do a final drain and cease polling.
+ * Call `finish()` on task_completed/failed/stopped, `stop()` to cut it short.
  */
 export function tailClaudeSubagentJsonl(
   jsonlDir: string,
   rawAgentId: string,
   onNewMessages: JsonlTailerCallback,
-): { stop: () => Promise<void> } {
+): SubagentTailer {
   const filePath = path.join(jsonlDir, `agent-${rawAgentId}.jsonl`);
-  let stopped = false;
-  let bytesRead = 0;
-  let pendingLines: RawJsonlEntry[] = [];
+  let offset = 0;
+  let unterminated: Buffer = Buffer.alloc(0);
+  let transcriptFinal = false;
+  let stopRequested = false;
+  let finishDeadline: number | undefined;
+  let wake: (() => void) | undefined;
 
-  // eslint-disable-next-line complexity -- fork integration function; intentionally over budget, refactor would risk verified merge semantics
-  const readNewLines = async (): Promise<void> => {
-    let content: string;
-    try {
-      const buf = await fs.readFile(filePath);
-      // Only read bytes we haven't seen yet
-      const newBytes = buf.slice(bytesRead);
-      if (newBytes.length === 0) {
-        return;
-      }
-      bytesRead += newBytes.length;
-      content = newBytes.toString("utf8");
-    } catch {
-      return; // file doesn't exist yet or read error — try again next tick
-    }
+  /** Returns whether the file had grown. */
+  const readNewLines = async (lastRead = false): Promise<boolean> => {
+    const appended = await readFrom(filePath, offset);
+    offset += appended.length;
+    const { entries, rest } = splitEntries(Buffer.concat([unterminated, appended]), lastRead);
+    unterminated = rest;
 
-    const newLines = content
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-
-    for (const line of newLines) {
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (parsed && typeof parsed === "object") {
-          pendingLines.push(parsed as RawJsonlEntry);
-        }
-      } catch {
-        // skip malformed
+    for (const entry of entries) {
+      if (entry.type === "user" || entry.type === "assistant") {
+        transcriptFinal = isFinalEntry(entry);
       }
     }
-
-    if (pendingLines.length === 0) {
-      return;
-    }
-
-    const messages = entriesToMessages(pendingLines);
-    pendingLines = [];
+    const messages = entriesToMessages(entries);
     if (messages.length > 0) {
       onNewMessages(messages);
     }
+    return appended.length > 0;
+  };
+
+  const sleep = async (): Promise<void> => {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, POLL_INTERVAL_MS);
+      wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    wake = undefined;
+  };
+
+  /** Asked after each poll; `grew` says whether that poll found anything new. */
+  const nothingLeftToWaitFor = (grew: boolean, appearDeadline: number): boolean => {
+    if (finishDeadline === undefined) {
+      // Stop waiting for a file that never appeared.
+      return offset === 0 && Date.now() > appearDeadline;
+    }
+    const settled = transcriptFinal && !grew && unterminated.length === 0;
+    return settled || Date.now() >= finishDeadline;
   };
 
   // Poll loop
   const poll = async (): Promise<void> => {
-    const deadline = Date.now() + FILE_APPEAR_TIMEOUT_MS;
-    // eslint-disable-next-line no-unmodified-loop-condition -- false positive: `stopped` is mutated by the stop() closure below
-    while (!stopped) {
-      await readNewLines();
-      if (stopped) {
+    const appearDeadline = Date.now() + FILE_APPEAR_TIMEOUT_MS;
+    // eslint-disable-next-line no-unmodified-loop-condition -- false positive: `stopRequested` is mutated by the stop() closure below
+    while (!stopRequested) {
+      const grew = await readNewLines();
+      if (stopRequested || nothingLeftToWaitFor(grew, appearDeadline)) {
         break;
       }
-      // If file hasn't appeared yet and deadline passed, stop waiting
-      if (bytesRead === 0 && Date.now() > deadline) {
-        break;
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+      await sleep();
     }
+    await readNewLines(true);
   };
 
-  const pollPromise = poll();
+  const done = poll();
+  // Whoever calls stop()/finish() sees a failure; until then it must not count
+  // as an unhandled rejection, which would kill the queue owner.
+  done.catch(() => {});
 
-  const stop = async (): Promise<void> => {
-    stopped = true;
-    await pollPromise;
-    // Final drain — read anything written since last poll
-    await readNewLines();
-    if (pendingLines.length > 0) {
-      const messages = entriesToMessages(pendingLines);
-      pendingLines = [];
-      if (messages.length > 0) {
-        onNewMessages(messages);
-      }
-    }
+  return {
+    stop: async () => {
+      stopRequested = true;
+      wake?.();
+      await done;
+    },
+    finish: async (graceMs) => {
+      finishDeadline = Date.now() + graceMs;
+      await done;
+    },
   };
-
-  return { stop };
 }
 
 // ─── One-shot read helper ──────────────────────────────────────────────────────

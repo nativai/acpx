@@ -123,6 +123,7 @@ import {
   runQueuedTask,
   type SharedClientRebindReason,
 } from "./runtime.js";
+import { settleFinishingSubagents } from "./subagent-finish.js";
 import {
   releaseConfigDirOnTerminalClose,
   removeScratchOnTerminalClose,
@@ -481,7 +482,11 @@ export async function stopHeartbeatAndRelease(
   }
 }
 
-async function closeQueueOwnerRuntime(params: {
+/** How long a closing owner waits for finished sub-agents to be persisted. */
+const SUBAGENT_SETTLE_CAP_MS = 2_000;
+
+/** Exported for the sub-agent shutdown row (brick 99464f8c). */
+export async function closeQueueOwnerRuntime(params: {
   lease: QueueOwnerLease;
   owner: SessionQueueOwner | undefined;
   heartbeat: QueueOwnerHeartbeat;
@@ -530,6 +535,9 @@ async function closeQueueOwnerRuntime(params: {
   await params.sharedClient.close().catch(() => {
     // best effort while queue owner is shutting down
   });
+  // brick 99464f8c — sub-agents that reported their end may still be read; the
+  // adapter is gone now, so read what is on disk, persist and close them.
+  await settleFinishingSubagents({ capMs: SUBAGENT_SETTLE_CAP_MS });
   await reapOwnerExit();
   if (params.exitKind === "session-close") {
     // brick 9d34a178 — the deferred close's config-dir step, now that this owner's client has
