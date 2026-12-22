@@ -341,6 +341,8 @@ export type StubAtrium = {
 /** A stub atrium: records every request, answers per `reply`. `never` holds the connection open. */
 export async function startStubAtrium(
   reply: (request: RecordedRequest) => StubReply,
+  /** A fixed port: an atrium that comes BACK where a refused connection was. */
+  port = 0,
 ): Promise<StubAtrium> {
   const requests: RecordedRequest[] = [];
   const open = new Set<http.ServerResponse>();
@@ -373,10 +375,9 @@ export async function startStubAtrium(
       }, answer.delayMs ?? 0);
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
-    url: `http://127.0.0.1:${port}`,
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     requests,
     close: async () => {
       for (const res of open) {
