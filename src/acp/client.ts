@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
@@ -1355,6 +1356,20 @@ export class AcpClient {
 
   getPermissionStats(): PermissionStats {
     return { ...this.permissionStats };
+  }
+
+  /**
+   * The Claude config dir the adapter serving this session was spawned with —
+   * where that Claude writes its transcripts. Undefined before the first spawn.
+   * Read from the final spawn env, not re-derived from the profile: a failover
+   * substitution or a shim changes the applied dir (brick 99464f8c).
+   */
+  get claudeConfigDir(): string | undefined {
+    const env = this.agentSpawnEnv;
+    if (!env) {
+      return undefined;
+    }
+    return env.CLAUDE_CONFIG_DIR || path.join(env.HOME || os.homedir(), ".claude");
   }
 
   getEffectiveAccountMetadata(): EffectiveAccountMetadata | undefined {
