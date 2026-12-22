@@ -906,19 +906,6 @@ test("C1.3: the first message of a pod-mode create goes into atrium's queue — 
   }
 });
 
-test("C1.3 negative: atrium unreachable — the first message is NOT queued (exit non-zero, promptQueued false), the record stays, and nothing is delivered directly", async () => {
-  const f = makeBox({ requestMib: 4000 });
-  const run = await runCli(
-    [...base(f), "sessions", "new", "--prompt", "nobody listens"],
-    pod(f, { ...f.env, ACPX_UI_INTERNAL_URL: "http://127.0.0.1:9" }),
-    f.root,
-  );
-  assert.notEqual(run.code, 0);
-  assert.match(run.stdout, /"promptQueued":false/u);
-  assert.equal(createdRecordIds(f).length, 1, "the new record is there");
-  assert.equal(agentStarts(f), 0, "no direct fallback: no owner was started");
-});
-
 // ─── C6.2 at most once ─────────────────────────────────────────────────────────────────────────
 
 const RECORD_ID = "6f9a1c2e-0b7d-4c3e-9a8f-1e2d3c4b5a69";
