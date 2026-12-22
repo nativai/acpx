@@ -32,7 +32,14 @@ import {
   liveBackgroundTasksRefusalText,
   backgroundTasksRefusal,
 } from "../src/cli/background-task-gate.js";
-import { isProcessAlive, readQueueOwnerProcessIdentity } from "../src/cli/queue/lease-store.js";
+import {
+  isProcessAlive,
+  ownerSupportsSettingsDefer,
+  readQueueOwnerProcessIdentity,
+  readQueueOwnerRecord,
+  releaseQueueOwnerLease,
+  tryAcquireQueueOwnerLease,
+} from "../src/cli/queue/lease-store.js";
 import {
   createOwnerSettingsBinder,
   forcingSetting,
@@ -1235,6 +1242,180 @@ test("T11 text: the K2 refusal text, verbatim shape", () => {
       "",
     ].join("\n"),
   );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Amendment A-3 (TE F-5) — "waits" only where the owner can wait
+// ---------------------------------------------------------------------------------------------
+
+test("A-3: a new owner's lease lists bind_settings (ownerSupportsSettingsDefer); one without it does not", async () => {
+  await withTempHome(async () => {
+    const lease = await tryAcquireQueueOwnerLease("a3-new-owner");
+    assert(lease);
+    try {
+      const record = await readQueueOwnerRecord("a3-new-owner");
+      assert.ok(record?.protocolFeatures?.includes("bind_settings"), JSON.stringify(record));
+      assert.equal(ownerSupportsSettingsDefer(record), true);
+    } finally {
+      await releaseQueueOwnerLease(lease);
+    }
+    assert.equal(ownerSupportsSettingsDefer(undefined), false);
+    assert.equal(
+      ownerSupportsSettingsDefer({ protocolFeatures: ["submit_prompt_batch"] } as never),
+      false,
+    );
+  });
+});
+
+test("A-3 (F-5): owner lease WITHOUT bind_settings + a live task — --when-tasks-end refuses WHEN_TASKS_END_UNAVAILABLE and writes nothing; the plain refusal offers no wait; --kill-background-tasks is unchanged", async () => {
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-a3-old-owner-"));
+  const sessionId = "a3-old-owner";
+  const seen: string[] = [];
+  const server = createSingleRequestServer((socket, request) => {
+    seen.push(request.type);
+    if (request.type === "bind_settings") {
+      // What a pre-7312b7d5 owner answers an unknown verb.
+      socket.write(
+        `${JSON.stringify({ type: "error", requestId: "unknown", code: "RUNTIME", detailCode: "QUEUE_REQUEST_INVALID", origin: "queue", message: "Invalid queue request" })}\n`,
+      );
+      socket.end();
+      return;
+    }
+    socket.write(`${JSON.stringify({ type: "accepted", requestId: request.requestId })}\n`);
+    socket.write(
+      `${JSON.stringify(
+        request.type === "query_background_tasks"
+          ? {
+              type: "query_background_tasks_result",
+              requestId: request.requestId,
+              source: "adapter",
+              tasks: [
+                {
+                  taskId: "a3task",
+                  taskType: "local_bash",
+                  toolName: "Bash",
+                  description: "watch",
+                },
+              ],
+              monitorCommands: [],
+            }
+          : { type: "query_active_turn_result", requestId: request.requestId, active: false },
+      )}\n`,
+    );
+    socket.end();
+  });
+  const keeper = await startKeeperProcess();
+  try {
+    const record = makeSessionRecord({
+      acpxRecordId: sessionId,
+      acpSessionId: sessionId,
+      agentCommand: "node /opt/claude-agent-acp/dist/index.js",
+      cwd: homeDir,
+      acpx: {
+        applied_output_style: "default",
+        config_options: [
+          {
+            id: "outputStyle",
+            name: "Output style",
+            type: "select",
+            currentValue: "default",
+            options: [
+              { value: "default", name: "default" },
+              { value: "Explanatory", name: "Explanatory" },
+            ],
+          },
+        ] as never,
+      },
+    });
+    const file = path.join(homeDir, ".acpx", "sessions", `${sessionId}.json`);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, `${JSON.stringify(serializeSessionRecordForDisk(record), null, 2)}\n`);
+    const { lockPath, socketPath } = queuePaths(homeDir, sessionId);
+    await listenServer(server, socketPath);
+    const processIdentity = keeper.pid
+      ? await readQueueOwnerProcessIdentity(keeper.pid)
+      : undefined;
+    // A lease as a pre-7312b7d5 owner writes it: protocolFeatures without bind_settings.
+    await writeQueueOwnerLock({
+      lockPath,
+      pid: keeper.pid,
+      sessionId,
+      socketPath,
+      processIdentity,
+    });
+    const lease = JSON.parse(await fs.readFile(lockPath, "utf8")) as Record<string, unknown>;
+    await fs.writeFile(
+      lockPath,
+      `${JSON.stringify({ ...lease, protocolFeatures: ["submit_prompt_batch"] })}\n`,
+    );
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: homeDir };
+    for (const key of Object.keys(env)) {
+      if (
+        key.startsWith("ACPX_SESSION_") ||
+        key.startsWith("ACPX_PARENT_") ||
+        key === "ACPX_STATE_HOME" ||
+        key === "ACPX_BRICK" ||
+        key === "ACPX_SUBSCRIPTION"
+      ) {
+        delete env[key];
+      }
+    }
+    const cli = async (args: string[]) =>
+      await run(process.execPath, [CLI_PATH, "--format", "json", ...args], env, homeDir);
+    const styleOnDisk = async () =>
+      (JSON.parse(await fs.readFile(file, "utf8")) as { acpx?: SessionAcpxState }).acpx
+        ?.session_options?.output_style;
+
+    const wait = await cli([
+      "set",
+      "outputStyle",
+      "Explanatory",
+      "--when-tasks-end",
+      "--session-id",
+      sessionId,
+    ]);
+    assert.equal(wait.code, 7, `${wait.stdout}\n${wait.stderr}`);
+    const waitJson = lastJson(wait);
+    assert.equal(waitJson.code, "WHEN_TASKS_END_UNAVAILABLE");
+    assert.equal(waitJson.setting, "outputStyle");
+    assert.match(
+      String(waitJson.error),
+      /older acpx and cannot hold the change until its tasks end/,
+    );
+    assert.equal(await styleOnDisk(), undefined, "a refused --when-tasks-end wrote the style");
+    assert.ok(!seen.includes("bind_settings"));
+
+    const plain = await cli(["set", "outputStyle", "Explanatory", "--session-id", sessionId]);
+    assert.equal(plain.code, 7, `${plain.stdout}\n${plain.stderr}`);
+    const plainJson = lastJson(plain);
+    assert.equal(plainJson.code, "LIVE_BACKGROUND_TASKS");
+    assert.equal(
+      plainJson.whenTasksEndFlag,
+      undefined,
+      "a wait was offered on an owner that cannot wait",
+    );
+    assert.equal(plainJson.whenTasksEndCommand, undefined);
+    assert.doesNotMatch(String(plainJson.error), /--when-tasks-end/);
+    assert.equal(await styleOnDisk(), undefined);
+
+    const kill = await cli([
+      "set",
+      "outputStyle",
+      "Explanatory",
+      "--kill-background-tasks",
+      "--session-id",
+      sessionId,
+    ]);
+    assert.equal(kill.code, 0, `${kill.stdout}\n${kill.stderr}`);
+    const bg = lastJson(kill).backgroundTasks as { consentDelivered?: boolean } | undefined;
+    assert.equal(bg?.consentDelivered, false, kill.stdout);
+    assert.match(kill.stderr, /WARNING: the owner of a3-old-owner could not take the consent/);
+    assert.equal(await styleOnDisk(), "Explanatory");
+  } finally {
+    await closeServer(server);
+    stopProcess(keeper);
+    await removeTempHome(homeDir);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------

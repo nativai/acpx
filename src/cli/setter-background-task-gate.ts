@@ -5,12 +5,19 @@ import { OUTPUT_STYLE_CONFIG_ID, outputStyleChangePending } from "../session/out
 import { MODEL_SLOT, modelRouteDiffers } from "../session/settings-binding.js";
 import type { OutputFormat, SessionRecord } from "../types.js";
 import {
+  backgroundTasksRefusal,
   emitLiveBackgroundTasksRefusal,
   evaluateBackgroundTaskGate,
+  formatTaskLine,
+  KILL_BACKGROUND_TASKS_FLAG,
+  LIVE_BACKGROUND_TASKS_EXIT_CODE,
   WHEN_TASKS_END_FLAG,
   type GatedSet,
+  type LiveBackgroundTasksRefusal,
 } from "./background-task-gate.js";
+import { emitJsonResult } from "./output/json-output.js";
 import type { BackgroundTasksQuery } from "./queue/ipc.js";
+import { ownerSupportsSettingsDefer, readQueueOwnerRecord } from "./queue/lease-store.js";
 import type { LiveBackgroundTask } from "./session/background-task-tracker.js";
 import type { SetterBackgroundTaskConsent } from "./session/contracts.js";
 
@@ -112,6 +119,8 @@ export async function gateSetterChange(params: {
   flags: SetterGateFlags;
   format: OutputFormat;
   query?: (sessionId: string) => Promise<BackgroundTasksQuery>;
+  /** Amendment A-3: whether the session's live owner can hold a change back (its lease). */
+  ownerCanDefer?: (sessionId: string) => Promise<boolean>;
 }): Promise<SetterGateOutcome> {
   if (!params.gated) {
     return { refused: false };
@@ -125,20 +134,107 @@ export async function gateSetterChange(params: {
     set: params.set,
     query: params.query,
   });
-  if (refusal) {
-    emitLiveBackgroundTasksRefusal(refusal, params.format);
-    return { refused: true };
-  }
   if (gate.tasks.length === 0) {
     return { refused: false };
   }
-  if (waiting) {
-    return { refused: false, waitingFor: gate.tasks };
+  // A-3: "waits" is promised only where the owner can wait. Asked only with tasks live (and so a
+  // live owner), and only where a wait is on offer at all.
+  const canDefer =
+    params.set.setting !== "outputStyle" ||
+    (await (params.ownerCanDefer ?? leaseListsSettingsDefer)(params.record.acpxRecordId));
+  return decideWithLiveTasks(params, refusal, gate.tasks, canDefer);
+}
+
+/** The gate's outcome once ≥ 1 task is live: refuse (maybe without the wait), wait, or consent. */
+function decideWithLiveTasks(
+  params: {
+    record: SessionRecord;
+    explicitAgentName: string | undefined;
+    set: GatedSet;
+    writtenValue: string;
+    flags: SetterGateFlags;
+    format: OutputFormat;
+  },
+  refusal: LiveBackgroundTasksRefusal | undefined,
+  tasks: LiveBackgroundTask[],
+  canDefer: boolean,
+): SetterGateOutcome {
+  if (refusal) {
+    emitLiveBackgroundTasksRefusal(canDefer ? refusal : withoutWait(refusal), params.format);
+    return { refused: true };
   }
-  return {
-    refused: false,
-    consent: { tasks: gate.tasks, slots: consentSlotsFor(params.set, params.writtenValue) },
+  if (params.flags.whenTasksEnd !== true) {
+    return {
+      refused: false,
+      consent: { tasks, slots: consentSlotsFor(params.set, params.writtenValue) },
+    };
+  }
+  if (!canDefer) {
+    emitWhenTasksEndUnavailable(
+      withoutWait(backgroundTasksRefusalFor(params, tasks)),
+      params.format,
+    );
+    return { refused: true };
+  }
+  return { refused: false, waitingFor: tasks };
+}
+
+async function leaseListsSettingsDefer(sessionId: string): Promise<boolean> {
+  return ownerSupportsSettingsDefer(await readQueueOwnerRecord(sessionId).catch(() => undefined));
+}
+
+function backgroundTasksRefusalFor(
+  params: { record: SessionRecord; explicitAgentName: string | undefined; set: GatedSet },
+  tasks: LiveBackgroundTask[],
+): LiveBackgroundTasksRefusal {
+  return backgroundTasksRefusal({ ...params, verb: "set" }, tasks);
+}
+
+/** A-3: an owner that cannot wait is never offered a wait. */
+function withoutWait(refusal: LiveBackgroundTasksRefusal): LiveBackgroundTasksRefusal {
+  const { whenTasksEndCommand: _dropped, ...rest } = refusal;
+  return rest;
+}
+
+export const WHEN_TASKS_END_UNAVAILABLE_CODE = "WHEN_TASKS_END_UNAVAILABLE";
+
+const OLDER_OWNER_REASON =
+  "this session's agent process is from an older acpx and cannot hold the change until its tasks " +
+  "end; it would end them at its next turn";
+
+/**
+ * Amendment A-3 — `--when-tasks-end` on an owner whose lease lacks `bind_settings`: exit 7, nothing
+ * written. text → stderr block; json → one stdout line; quiet → nothing.
+ */
+function emitWhenTasksEndUnavailable(
+  refusal: LiveBackgroundTasksRefusal,
+  format: OutputFormat,
+  nowMs: number = Date.now(),
+): void {
+  const setting = refusal.set?.setting ?? "outputStyle";
+  const list = refusal.tasks.map((task) => formatTaskLine(task, nowMs));
+  const payload = {
+    ok: false,
+    code: WHEN_TASKS_END_UNAVAILABLE_CODE,
+    error: `refused: ${OLDER_OWNER_REASON}. Live: ${list.join(", ")}. Nothing was changed.`,
+    sessionId: refusal.sessionId,
+    setting,
+    liveBackgroundTasks: refusal.tasks,
+    forceFlag: KILL_BACKGROUND_TASKS_FLAG,
+    retryCommand: refusal.retryCommand,
   };
+  if (!emitJsonResult(format, payload) && format !== "quiet") {
+    process.stderr.write(
+      [
+        `set ${setting}: ${WHEN_TASKS_END_UNAVAILABLE_CODE}: refused: ${OLDER_OWNER_REASON}:`,
+        ...list.map((line) => `  - ${line}`),
+        "Nothing was changed. To change it now and end these tasks, run:",
+        `  ${refusal.retryCommand}`,
+        "",
+      ].join("\n"),
+    );
+  }
+  process.exitCode = LIVE_BACKGROUND_TASKS_EXIT_CODE;
 }
 
 type TaskLike = { taskId?: unknown; toolName?: unknown; taskType?: unknown; description?: unknown };

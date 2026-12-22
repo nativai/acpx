@@ -174,10 +174,10 @@ function refusalClause(refusal: LiveBackgroundTasksRefusal): { would: string; an
   if (refusal.set) {
     return {
       would: `that ${SETTER_ACTION[refusal.set.setting]} would end (it needs a new agent process)`,
-      anyway:
-        refusal.set.setting === "outputStyle"
-          ? `to change it now and end them, or with ${WHEN_TASKS_END_FLAG} to change it once they have ended`
-          : "to change it now and end them",
+      // Amendment A-3: the wait is offered only where the refusal carries its command.
+      anyway: refusal.whenTasksEndCommand
+        ? `to change it now and end them, or with ${WHEN_TASKS_END_FLAG} to change it once they have ended`
+        : "to change it now and end them",
     };
   }
   return refusal.verb === "close"

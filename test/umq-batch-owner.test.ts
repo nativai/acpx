@@ -136,7 +136,7 @@ async function waitFor<T>(read: () => Promise<T>, done: (value: T) => boolean): 
 test("C§1.4: this build's owners advertise submit_prompt_batch in their lease", async () => {
   await withOwner("umq-owner-lease-features", 16, async () => {
     const record = await readQueueOwnerRecord("umq-owner-lease-features");
-    assert.deepEqual(record?.protocolFeatures, ["submit_prompt_batch"]);
+    assert.deepEqual(record?.protocolFeatures, ["submit_prompt_batch", "bind_settings"]);
     assert.equal(ownerSupportsBatchSubmit(record), true);
   });
 });
