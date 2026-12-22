@@ -27,7 +27,7 @@ import { assertRequestedModelSupported } from "../../acp/model-support.js";
 import { explainTurnError, type RefusalProbeDeps } from "../../acp/openrouter-refusal-reason.js";
 import { explainPiTurnError } from "../../acp/pi-turn-error.js";
 import { InterruptedError, withInterrupt, withTimeout } from "../../async-control.js";
-import { tailClaudeSubagentJsonl } from "../../claude-jsonl.js";
+import { type SubagentTailer, tailClaudeSubagentJsonl } from "../../claude-jsonl.js";
 import { effectiveCreateCwd } from "../../config/session-root.js";
 import { transcriptCwdHash } from "../../config/subscription-transcript.js";
 import {
@@ -241,9 +241,25 @@ import { buildBatchPrompt } from "./batch-envelope.js";
 import type { RunOnceOptions, SessionSendOptions } from "./contracts.js";
 import { refuseWakeWhilePodNotGone } from "./pod-wake-guard.js";
 import { createSubagentBoundaryWriteEnqueuer } from "./subagent-boundary-write.js";
+import {
+  finishSubagent,
+  type FinishingSubagent,
+  settleFinishingSubagents,
+} from "./subagent-finish.js";
 
-function claudeSubagentDir(cwd: string, acpSessionId: string): string {
-  const configDir = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
+/**
+ * `adapterConfigDir` is the config dir of the adapter serving the session
+ * (`AcpClient.claudeConfigDir`). This process's own env is not that: an owner in
+ * an agent pod has no CLAUDE_CONFIG_DIR while its Claude runs on a
+ * subscription dir, and every sub-agent record stayed empty (brick 99464f8c).
+ */
+function claudeSubagentDir(
+  adapterConfigDir: string | undefined,
+  cwd: string,
+  acpSessionId: string,
+): string {
+  const configDir =
+    adapterConfigDir ?? process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
   // transcriptCwdHash is the single source of truth for the projects/<cwdHash>
   // layout (shared with subscription-transcript.ts's JSONL portability).
   //
@@ -4055,8 +4071,16 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
   const subagentRecordsById = new Map<string, SessionRecord>();
   // Subagent event writers: map from ACPX record id to event writer
   const subagentEventWriters = new Map<string, SessionEventWriter>();
-  // Subagent JSONL tailers: map from ACPX record id to stop function
-  const subagentTailers = new Map<string, { stop: () => Promise<void> }>();
+  // Subagent JSONL tailers of the children that have not reported an end
+  const subagentTailers = new Map<string, SubagentTailer>();
+  // Children that have, and whose transcript is still being read (brick 99464f8c):
+  // turn end neither waits for them nor closes their writers.
+  const finishingSubagents = new Map<string, FinishingSubagent>();
+  // One chain per child: its stream appends and writer close, in order and awaitable.
+  const subagentStreamWork = new Map<string, Promise<void>>();
+  // The record writes a spawn starts (the child, then the parent's `subagents[]`).
+  // Turn end awaits them; none rejects.
+  const subagentSpawnWrites: Promise<void>[] = [];
   // Shadow-record saves are coalesced per child (brick://5e7c2a85): the tailer
   // enqueues on every 300 ms batch, the writer saves at most once per interval,
   // and every path that ends a child or the turn flushes it.
@@ -4090,6 +4114,54 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     }
   };
 
+  const queueSubagentStreamWork = (
+    childAcpxRecordId: string,
+    work: () => Promise<void>,
+  ): Promise<void> => {
+    const next = (subagentStreamWork.get(childAcpxRecordId) ?? Promise.resolve())
+      .then(work)
+      .catch(() => {
+        // best effort, as every child stream write is
+      });
+    subagentStreamWork.set(childAcpxRecordId, next);
+    return next;
+  };
+
+  const appendToSubagentStream = (
+    childAcpxRecordId: string,
+    messages: AcpJsonRpcMessage[],
+  ): void => {
+    void queueSubagentStreamWork(childAcpxRecordId, async () => {
+      const writer = await getOrOpenSubagentEventWriter(childAcpxRecordId);
+      await writer?.appendMessages(messages);
+    });
+  };
+
+  const closeSubagentEventWriter = (childAcpxRecordId: string): Promise<void> =>
+    queueSubagentStreamWork(childAcpxRecordId, async () => {
+      const writer = subagentEventWriters.get(childAcpxRecordId);
+      subagentEventWriters.delete(childAcpxRecordId);
+      await writer?.close({ checkpoint: true });
+    });
+
+  // Runs once a finished child's transcript has been read to its end.
+  const persistFinishedSubagent = async (childAcpxRecordId: string): Promise<void> => {
+    await subagentStreamWork.get(childAcpxRecordId);
+    const childRecord = subagentRecordsById.get(childAcpxRecordId);
+    if (childRecord) {
+      childRecord.lastUsedAt = isoNow();
+      void subagentWrites.enqueue(childAcpxRecordId, childRecord).catch(() => {});
+    }
+    // The child is finished: persist its final state now, not after the
+    // coalescing interval.
+    await subagentWrites.flush(childAcpxRecordId);
+    const closed = closeSubagentEventWriter(childAcpxRecordId);
+    // Dropped before the await, so a turn end meanwhile closes whatever a late
+    // message of this child reopens.
+    finishingSubagents.delete(childAcpxRecordId);
+    await closed;
+  };
+
   const stopAllSubagentTailers = async (): Promise<void> => {
     const stops = [...subagentTailers.values()].map((t) => t.stop().catch(() => {}));
     await Promise.all(stops);
@@ -4100,13 +4172,10 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
   };
 
   const closeAllSubagentEventWriters = async (): Promise<void> => {
-    for (const [id, writer] of subagentEventWriters) {
-      try {
-        await writer.close({ checkpoint: true });
-      } catch {
-        // best effort
+    for (const id of subagentStreamWork.keys()) {
+      if (!finishingSubagents.has(id)) {
+        await closeSubagentEventWriter(id);
       }
-      subagentEventWriters.delete(id);
     }
   };
 
@@ -4141,7 +4210,12 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
       return;
     }
     eventWriterClosed = true;
+    await Promise.all(subagentSpawnWrites);
     await stopAllSubagentTailers();
+    // An owned adapter has just died with the turn, and its sub-agents with it.
+    if (ownClient) {
+      await settleFinishingSubagents({ children: finishingSubagents.values() });
+    }
     await closeAllSubagentEventWriters();
     await eventWriter.close({ checkpoint });
   };
@@ -4285,12 +4359,9 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
         if (typeof subagentId === "string") {
           const childAcpxRecordId = subagentIdToAcpxRecordId.get(subagentId);
           if (childAcpxRecordId) {
-            void getOrOpenSubagentEventWriter(childAcpxRecordId).then((writer) => {
-              if (writer) {
-                void writer.appendMessage(message).catch(() => {});
-              }
-            });
-            // On task completion/failure/stop: drain the tailer and persist final messages
+            appendToSubagentStream(childAcpxRecordId, [message]);
+            // On task completion/failure/stop: let the tailer read the rest of the
+            // transcript, which Claude may still be writing, then persist.
             const status = claudeCodeMeta.status;
             if (
               status === "task_completed" ||
@@ -4300,27 +4371,13 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
               const tailer = subagentTailers.get(childAcpxRecordId);
               if (tailer) {
                 subagentTailers.delete(childAcpxRecordId);
-                // Same detached-rejection class as `newPendingSave` in
-                // subagent-boundary-write.ts: `tailer.stop()` can reject (every other stop site
-                // `.catch`es it), and the `.then()`-derived promise is discarded
-                // by `void` with no handler — a fatal unhandled rejection.
-                void tailer
-                  .stop()
-                  .then(() => {
-                    const childRecord = subagentRecordsById.get(childAcpxRecordId);
-                    if (childRecord) {
-                      childRecord.lastUsedAt = isoNow();
-                      void subagentWrites.enqueue(childAcpxRecordId, childRecord).catch(() => {});
-                    }
-                    // The child is finished: persist its final state now, not
-                    // after the coalescing interval.
-                    return subagentWrites.flush(childAcpxRecordId);
-                  })
-                  .catch(() => {
-                    // Draining a finished sub-agent's tailer is best-effort; the
-                    // write failure it guards is already logged by the
-                    // `onWriteError` of `subagentWrites`.
-                  });
+                finishingSubagents.set(
+                  childAcpxRecordId,
+                  finishSubagent({
+                    tailer,
+                    persist: () => persistFinishedSubagent(childAcpxRecordId),
+                  }),
+                );
               }
             }
           }
@@ -4429,10 +4486,14 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
               name: childName ?? agentId,
               color: typeof color === "string" ? color : undefined,
               spawnedAt,
-              claudeJsonlPath: claudeSubagentDir(record.cwd, record.acpSessionId),
+              claudeJsonlPath: claudeSubagentDir(
+                client.claudeConfigDir,
+                record.cwd,
+                record.acpSessionId,
+              ),
             };
 
-            void (async () => {
+            const spawnWrite = (async () => {
               try {
                 await writeSessionRecord(childRecord);
                 // CREATION PATH 3 MINTS ITS SEAT ROW (§14/D13) — but **RECORD FIRST, THEN
@@ -4533,42 +4594,41 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
                 // best effort
               }
             })();
+            subagentSpawnWrites.push(spawnWrite);
 
             // Start tailing the subagent JSONL file in real-time
             const rawAgentId = agentId.split("@")[0];
-            const jsonlDir = claudeSubagentDir(record.cwd, record.acpSessionId);
+            const jsonlDir = claudeSubagentDir(
+              client.claudeConfigDir,
+              record.cwd,
+              record.acpSessionId,
+            );
             const tailer = tailClaudeSubagentJsonl(jsonlDir, rawAgentId, (newMessages) => {
               childRecord.messages.push(...newMessages);
               childRecord.lastUsedAt = isoNow();
-              void getOrOpenSubagentEventWriter(childAcpxRecordId).then((writer) => {
-                if (!writer) {
-                  return;
-                }
-                for (const msg of newMessages) {
-                  void writer
-                    .appendMessage({
-                      jsonrpc: "2.0",
-                      method: "session/update",
-                      params: {
-                        sessionId: record.acpSessionId,
-                        update: {
-                          _meta: {
-                            claudeCode: {
-                              toolName: "Agent",
-                              status: "subagent_message",
-                              subagentId: agentId,
-                              subagentName: childName ?? agentId,
-                            },
-                          },
-                          sessionUpdate: "tool_call_update",
-                          toolCallId: childAcpxRecordId,
-                          message: msg,
+              appendToSubagentStream(
+                childAcpxRecordId,
+                newMessages.map((msg) => ({
+                  jsonrpc: "2.0",
+                  method: "session/update",
+                  params: {
+                    sessionId: record.acpSessionId,
+                    update: {
+                      _meta: {
+                        claudeCode: {
+                          toolName: "Agent",
+                          status: "subagent_message",
+                          subagentId: agentId,
+                          subagentName: childName ?? agentId,
                         },
                       },
-                    })
-                    .catch(() => {});
-                }
-              });
+                      sessionUpdate: "tool_call_update",
+                      toolCallId: childAcpxRecordId,
+                      message: msg,
+                    },
+                  },
+                })),
+              );
               void subagentWrites.enqueue(childAcpxRecordId, childRecord).catch(() => {});
             });
             subagentTailers.set(childAcpxRecordId, tailer);
