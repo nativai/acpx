@@ -4,8 +4,11 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { startFakeBroker } from "./pod-kit/fake-broker.js";
+import { KIT_TOKEN } from "./pod-kit/two-pods.js";
 import {
   agentStarts,
+  admissionDir,
   asAgent,
   CLI_PATH,
   createdRecordIds,
@@ -425,6 +428,70 @@ test("f8214c18 row 10: the first line comes before the first retry, the second w
     assert.equal(strict.code, 75, strict.stdout);
     assert.equal(strict.stderr, "");
     assert.match(strict.stdout, /"reason":"atrium_away"/u);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("f8214c18: a full waiting line with atrium away — the LINE's refusal at once, exit 75, not one request to atrium", async () => {
+  const f = makeBox({ requestMib: 2048 });
+  const broker = await startFakeBroker({
+    status: { live: 3, cap: 10 },
+  });
+  const stub = await startStubAtrium(() => AWAY);
+  try {
+    const dir = path.join(admissionDir(f), "waiting");
+    fs.mkdirSync(dir, { recursive: true });
+    const since = new Date().toISOString();
+    const items = Array.from({ length: 21 }, (_, i) => ({
+      key: `delivery:${i}`,
+      kind: "delivery",
+      ref: String(i),
+      label: "",
+      harness: "claude",
+      since,
+    }));
+    fs.writeFileSync(
+      path.join(dir, "atrium.json"),
+      JSON.stringify({ schema: 1, writer: "atrium-test", writtenAt: since, items }),
+    );
+    const env = podEnv(f, stub.url, { NV_AGENT_BROKER_URL: broker.url });
+    fs.writeFileSync(path.join(env.ACPX_POD_SA_DIR as string, "token"), `${KIT_TOKEN}\n`);
+    const result = await run(brief(f), env, f);
+    assert.equal(result.code, 75, result.stderr);
+    assert.match(result.stderr, /reason=agent_cap .*why=waiting-line/u);
+    assert.doesNotMatch(result.stderr, AWAY_LINE);
+    assert.equal(stub.requests.length, 0);
+    assert.deepEqual(createdRecordIds(f), []);
+  } finally {
+    await stub.close();
+    await broker.close();
+  }
+});
+
+test("f8214c18 F1: the post's answer is lost and the status says `unknown` (cannot tell) — sent again with the same delivery_id", async () => {
+  const f = makeBox({ requestMib: 4000 });
+  let lose = true;
+  const stub = await startStubAtrium((request) => {
+    if (request.method === "POST") {
+      const lost = lose;
+      lose = false;
+      return lost ? { status: 202, never: true } : ACCEPTED;
+    }
+    return request.url.includes("/delivery/00000000-")
+      ? NOT_FOUND
+      : { status: 200, body: { state: "unknown" } };
+  });
+  try {
+    const result = await run(
+      brief(f),
+      podEnv(f, stub.url, { ACPX_ROUTED_PROMPT_ANSWER_TIMEOUT_MS: "500" }),
+      f,
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(answerOf(result).promptQueued, true, result.stdout);
+    assert.equal(posts(stub).length, 2);
+    assert.equal(new Set(posts(stub).map((r) => bodyOf(r).delivery_id)).size, 1);
   } finally {
     await stub.close();
   }

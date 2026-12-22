@@ -4412,8 +4412,9 @@ function assertSameRequest(
 
 /**
  * A create whose first message atrium queues itself (C1.3, C6.2): an automated start (`--sleeping`)
- * or a pass-through (`--created-by-call`). acpx returns the fork notice in its answer and posts
- * nothing; a `--prompt` on such a create is refused — atrium has taken the message out of the command.
+ * or a pass-through (`--created-by-call`). For a copy acpx returns the fork notice in its answer and
+ * posts nothing, and refuses a `--prompt`. ⚠️ `sessions new --sleeping --prompt` in pod mode is
+ * different: acpx still posts that prompt itself.
  */
 function firstMessageIsAtriums(flags: { sleeping?: boolean; createdByCall?: string }): boolean {
   return flags.sleeping === true || flags.createdByCall !== undefined;
@@ -4482,7 +4483,7 @@ export async function handleSessionsNew(
       flags,
       command,
       config,
-      firstTurn !== undefined && !firstMessageIsAtriums(flags),
+      firstTurn !== undefined,
     );
   const { printCreatedSessionBanner, printNewSessionByFormat } = await loadOutputRenderModule();
 
@@ -4590,13 +4591,13 @@ async function createSessionFromNewFlags(
   // never gated; that is also the `sessions handover` successor, which comes through here.
   // A SLEEPING create allocates nothing, so it takes no ticket (UMQ K7, G6).
   const recordOnly = isRecordOnlyCreate();
-  await awaitAtriumForFirstMessage(recordOnly, queuesFirstMessage, globalFlags);
   const admission = await admitNewSessionCreate({
     flags,
     recordOnly,
     agentCommand: effectiveAgent.agentCommand,
     successorOf: from?.acpxRecordId,
   });
+  await awaitAtriumForFirstMessage(recordOnly, queuesFirstMessage, globalFlags);
   // brick://7a2d5c60 — a cold or stale cache makes the validation above stand
   // aside, which is why it was a production no-op on a box nobody had run
   // `acpx models` on. This kicks a refresh off and RETURNS IMMEDIATELY (detached
@@ -4642,7 +4643,8 @@ async function createSessionFromNewFlags(
 
 /**
  * brick f8214c18 — a create that will queue a first message waits for atrium after every validation
- * and BEFORE anything exists, so an atrium that stays away leaves no record and no seat (exit 75).
+ * and the create gate (a full waiting line refuses at once), and BEFORE anything exists, so an atrium
+ * that stays away leaves no record and no seat (exit 75).
  */
 async function awaitAtriumForFirstMessage(
   recordOnly: boolean,
@@ -5242,8 +5244,8 @@ async function runSessionCopy(
   );
   // The create gate (§6.1 A2) — copy, fork, by-the-way and `--from-template` all come through
   // here; see `createSessionFromNewFlags` for why it sits after validation and before the create.
-  await awaitAtriumForFirstMessage(recordOnly, queuesFirstMessage?.(source), globalFlags);
   const admission = await admitCopyCreate(flags, recordOnly, requireTemplate, source);
+  await awaitAtriumForFirstMessage(recordOnly, queuesFirstMessage?.(source), globalFlags);
 
   const [{ createSession }, { printCreatedSessionBanner }] = await Promise.all([
     loadSessionModule(),

@@ -126,7 +126,11 @@ export async function callHomeMessage(params: {
         url: `${base}/api/sessions/${encodeURIComponent(params.sessionId)}/delivery/${encodeURIComponent(params.deliveryId)}`,
         env,
       });
-      return status.kind === "response" && status.status >= 200 && status.status < 300
+      // A 2xx `state: "unknown"` is atrium saying it cannot tell (degraded audit store), not "accepted".
+      return status.kind === "response" &&
+        status.status >= 200 &&
+        status.status < 300 &&
+        asObject(status.body).state !== "unknown"
         ? { kind: "answered", status: status.status, body: status.body }
         : { kind: "retry" };
     },
