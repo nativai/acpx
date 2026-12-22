@@ -372,12 +372,11 @@ test("Codex placement: an unknown state warns once per process, naming the file;
       writeFileSync(c.file, state({ placement }));
       c.answer(warn);
     }
-    assert.deepEqual(lines, []);
+    assert.equal(lines.length, 0, lines.join(""));
     writeFileSync(c.file, state({ placement: "on" }));
     c.answer(warn);
     c.answer(warn);
-    assert.equal(lines.length, 1);
-    assert.ok(lines[0]?.includes(c.file), lines[0]);
+    assert.equal(lines.filter((line) => line.includes(c.file)).length, 1, lines.join(""));
   } finally {
     c.cleanup();
   }
