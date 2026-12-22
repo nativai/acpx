@@ -88,10 +88,15 @@ function seedCatalogue(f: Fixture): void {
 
 function acceptingAtrium(): Promise<StubAtrium> {
   return startStubAtrium((request: RecordedRequest) => {
-    const body = request.body as { delivery_id?: string };
+    const body = request.body as { delivery_id?: string } | undefined; // none on the GET probe
     return {
       status: 202,
-      body: { delivery_id: body.delivery_id, from: SESSION_URL, to: "recipient", status: "queued" },
+      body: {
+        delivery_id: body?.delivery_id,
+        from: SESSION_URL,
+        to: "recipient",
+        status: "queued",
+      },
     };
   });
 }

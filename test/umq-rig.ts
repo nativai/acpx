@@ -330,7 +330,14 @@ export type RecordedRequest = {
   body: unknown;
 };
 
-export type StubReply = { status: number; body?: unknown; delayMs?: number; never?: boolean };
+export type StubReply = {
+  status: number;
+  body?: unknown;
+  delayMs?: number;
+  never?: boolean;
+  /** Stop listening before answering: this reply goes out, the next connect is refused. */
+  last?: boolean;
+};
 
 export type StubAtrium = {
   url: string;
@@ -341,6 +348,8 @@ export type StubAtrium = {
 /** A stub atrium: records every request, answers per `reply`. `never` holds the connection open. */
 export async function startStubAtrium(
   reply: (request: RecordedRequest) => StubReply,
+  /** A fixed port: an atrium that comes BACK where a refused connection was. */
+  port = 0,
 ): Promise<StubAtrium> {
   const requests: RecordedRequest[] = [];
   const open = new Set<http.ServerResponse>();
@@ -367,16 +376,21 @@ export async function startStubAtrium(
         open.add(res);
         return;
       }
+      if (answer.last) {
+        server.close();
+      }
       setTimeout(() => {
-        res.writeHead(answer.status, { "content-type": "application/json" });
+        res.writeHead(answer.status, {
+          "content-type": "application/json",
+          ...(answer.last ? { connection: "close" } : {}),
+        });
         res.end(answer.body === undefined ? "" : JSON.stringify(answer.body));
       }, answer.delayMs ?? 0);
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
-    url: `http://127.0.0.1:${port}`,
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     requests,
     close: async () => {
       for (const res of open) {

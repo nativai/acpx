@@ -26,6 +26,7 @@ import {
 import { createOutputFormatter, getTextErrorRemediationHints } from "./cli/output/output.js";
 import { runQueueOwnerFromEnv } from "./cli/queue/owner-env.js";
 import { flushPerfMetricsCapture, installPerfMetricsCapture } from "./perf-metrics-capture.js";
+import { type CallHomeFailure, emitCallHomeFailure } from "./pod/call-home.js";
 import { OwnerOutsidePodError } from "./pod/owner-pod.js";
 import { setSessionIndexRebuildLogSuppressed } from "./session/persistence/index.js";
 import { EXIT_CODES, OUTPUT_FORMATS, type OutputFormat, type OutputPolicy } from "./types.js";
@@ -639,6 +640,22 @@ function routeSubcommandUsageErrors(program: Command): void {
   visit(program);
 }
 
+// A failure that carries its own C7.2 words and exit code (`atrium_away` before a create, f8214c18).
+function exitOnCallHomeFailure(error: unknown, outputPolicy: OutputPolicy): void {
+  const failure = (error as { callHomeFailure?: CallHomeFailure } | null)?.callHomeFailure;
+  if (!failure) {
+    return;
+  }
+  const { format, jsonStrict } = outputPolicy;
+  emitCallHomeFailure(
+    failure,
+    format === "json" ? (jsonStrict ? "json-strict" : "json") : "text",
+    (line) => void process.stderr.write(`${line}\n`),
+    (line) => void process.stdout.write(`${line}\n`),
+  );
+  process.exit(failure.exitCode);
+}
+
 async function handleProgramParseError(
   error: unknown,
   requestedOutputPolicy: OutputPolicy,
@@ -659,6 +676,8 @@ async function handleProgramParseError(
   if (error instanceof InterruptedError) {
     process.exit(EXIT_CODES.INTERRUPTED);
   }
+
+  exitOnCallHomeFailure(error, requestedOutputPolicy);
 
   const normalized = normalizeOutputError(error, {
     origin: "cli",
