@@ -494,3 +494,20 @@ test("a whitespace-only text chunk after a tool call or thinking adds no Text bl
   ]);
   assert.deepEqual(afterThinking, [{ Thinking: { text: "hm", signature: null } }]);
 });
+
+test("a whitespace-only thought chunk after a tool call or text adds no Thinking block", () => {
+  const afterTool = recordedAgentContent([
+    TOOL_CALL_UPDATE,
+    chunkUpdate("agent_thought_chunk", "\n\n"),
+  ]);
+  assert.deepEqual(
+    afterTool.map((block) => Object.keys(block)),
+    [["ToolUse"]],
+  );
+
+  const afterText = recordedAgentContent([
+    chunkUpdate("agent_message_chunk", "hi"),
+    chunkUpdate("agent_thought_chunk", "\n\n"),
+  ]);
+  assert.deepEqual(afterText, [{ Text: "hi" }]);
+});
