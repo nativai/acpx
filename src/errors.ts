@@ -999,14 +999,20 @@ export class ProfileTurnInFlightError extends AcpxOperationalError {
   }
 }
 
-// A manual `set model` (CLI verb, recycle path) was requested while a turn is in
-// flight on the live queue owner. Refused (not queued) — recycling the owner
-// would SIGKILL the live turn. Shares the "TURN_IN_FLIGHT" detailCode with the
-// subscription/profile paths so acpx-ui maps it to the same 409.
+/** brick e18c10a3 — why a mid-turn set could not be accepted for the next turn. */
+function unvouchedSuffix(reason: string | undefined): string {
+  return reason ? ` and the session record cannot vouch for the value (${reason})` : "";
+}
+
+// A manual `set model` (CLI verb) was requested while a turn is in flight on the
+// live queue owner AND the session record cannot vouch for the value (brick
+// e18c10a3: a value the record vouches for is accepted for the next turn instead —
+// `reason` names why this one is not). Shares the "TURN_IN_FLIGHT" detailCode with
+// the subscription/profile paths so acpx-ui maps it to the same 409.
 export class ModelTurnInFlightError extends AcpxOperationalError {
-  constructor() {
+  constructor(reason?: string) {
     super(
-      `Cannot change the model while a turn is in flight on this session; wait for the current turn to finish (turn-in-flight).`,
+      `Cannot change the model while a turn is in flight on this session${unvouchedSuffix(reason)}; wait for the current turn to finish (turn-in-flight).`,
       {
         outputCode: "USAGE",
         detailCode: "TURN_IN_FLIGHT",
@@ -1020,9 +1026,9 @@ export class ModelTurnInFlightError extends AcpxOperationalError {
 // `set effort`) was requested while a turn is in flight on the live queue owner.
 // Refused for the same reason as ModelTurnInFlightError; same 409 contract.
 export class ConfigOptionTurnInFlightError extends AcpxOperationalError {
-  constructor(configId: string) {
+  constructor(configId: string, reason?: string) {
     super(
-      `Cannot change config option "${configId}" while a turn is in flight on this session; wait for the current turn to finish (turn-in-flight).`,
+      `Cannot change config option "${configId}" while a turn is in flight on this session${unvouchedSuffix(reason)}; wait for the current turn to finish (turn-in-flight).`,
       {
         outputCode: "USAGE",
         detailCode: "TURN_IN_FLIGHT",

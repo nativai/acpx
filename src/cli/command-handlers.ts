@@ -2780,6 +2780,7 @@ function printSetModelResultByFormat(
     reap?: ReapReport;
     validatedAgainst?: SetValidatedAgainst;
     backgroundTasks?: Record<string, unknown>;
+    pending?: true;
   },
   format: OutputFormat,
 ): void {
@@ -2791,6 +2792,7 @@ function printSetModelResultByFormat(
       ...validatedAgainstField(result.validatedAgainst),
       ownerRestarted: result.ownerRestarted ?? false,
       ...ownerRecycleDetailFields(result),
+      ...(result.pending ? { pending: true } : {}),
       ...reportOwnerRecycleReap(result.record.acpxRecordId, result.reap, format),
       ...reportSetterBackgroundTasks(
         result.record.acpxRecordId,
@@ -2805,7 +2807,16 @@ function printSetModelResultByFormat(
   ) {
     return;
   }
-  process.stdout.write(format === "quiet" ? `${modelId}\n` : `model set: ${modelId}\n`);
+  process.stdout.write(
+    format === "quiet" ? `${modelId}\n` : `model set: ${modelId}${pendingNote(result.pending)}\n`,
+  );
+}
+
+/** brick e18c10a3 — a set taken while the turn runs is not in force yet; say so. */
+function pendingNote(pending: true | undefined): string {
+  return pending
+    ? " (pending — the session is mid-turn; this turn keeps its current setting, the next turn is served with the new one)"
+    : "";
 }
 
 function printSetConfigOptionResultByFormat(
@@ -2820,6 +2831,7 @@ function printSetConfigOptionResultByFormat(
     ownerRebind?: "next-turn";
     reap?: ReapReport;
     validatedAgainst?: SetValidatedAgainst;
+    pending?: true;
   },
   format: OutputFormat,
 ): void {
@@ -2832,6 +2844,7 @@ function printSetConfigOptionResultByFormat(
       ...validatedAgainstField(result.validatedAgainst),
       ownerRestarted: result.ownerRestarted ?? false,
       ...ownerRecycleDetailFields(result),
+      ...(result.pending ? { pending: true } : {}),
       ...reportOwnerRecycleReap(result.record.acpxRecordId, result.reap, format),
       configOptions: result.response.configOptions,
       acpxRecordId: result.record.acpxRecordId,
@@ -2844,7 +2857,7 @@ function printSetConfigOptionResultByFormat(
   process.stdout.write(
     format === "quiet"
       ? `${value}\n`
-      : `config set: ${configId}=${value} (${result.response.configOptions.length} options)\n`,
+      : `config set: ${configId}=${value} (${result.response.configOptions.length} options)${pendingNote(result.pending)}\n`,
   );
 }
 

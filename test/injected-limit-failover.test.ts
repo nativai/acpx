@@ -34,6 +34,19 @@ const WAIT_MS = 20_000;
 const WEEKLY_LIMIT_MESSAGE =
   "Internal error: You've hit your weekly limit · resets Oct 14, 7pm (UTC)";
 
+// The `failed` terminal unfixed code (bfbcce79) writes for a MAIN turn refused by the limit with failover
+// off, and for a plain -32603 failure — read off the stream of these rows run on that sha (brick 744f5d4e
+// verification/red-run-bfbcce79.log). The fix must keep both byte-identical.
+const MAIN_LIMIT_FAILED_ERROR = {
+  code: -32603,
+  message: WEEKLY_LIMIT_MESSAGE,
+  detailCode: "",
+};
+const MAIN_NON_LIMIT_FAILED_ERROR = { code: -32603, message: "Internal error", detailCode: "" };
+// A true failure after failover, for one message id: the refused turn's `accepted`, the retry's
+// `accepted`, then the ONE `failed` (bfbcce79 wrote `accepted, failed, accepted, failed`).
+const TRUE_FAILURE_PHASES = ["accepted", "accepted", "failed"];
+
 type CliRunResult = { code: number | null; stdout: string; stderr: string };
 
 // Per-subscription answer of the usage probe failover consults before picking a sibling.
@@ -47,6 +60,12 @@ const HEALTHY_TARGET: ProbeTable = {
 const EXHAUSTED: ProbeTable = {
   "token-dflt": { status: 200, fiveHour: "1" },
   "token-target": { status: 401 },
+};
+
+// Every sibling maxed, with a reset in its usage window: the exhaustion's statuses then name that reset.
+const EXHAUSTED_WITH_RESET: ProbeTable = {
+  "token-dflt": { status: 200, fiveHour: "0.95" },
+  "token-target": { status: 200, fiveHour: "1" },
 };
 
 type Rig = {
@@ -134,7 +153,11 @@ async function runCli(
   });
 }
 
-async function withRig(table: ProbeTable, run: (rig: Rig) => Promise<void>): Promise<void> {
+async function withRig(
+  table: ProbeTable,
+  run: (rig: Rig) => Promise<void>,
+  subscriptionIds: string[] = ["dflt", "target"],
+): Promise<void> {
   const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-injected-limit-"));
   const { server, url } = await startProbeServer(table);
   try {
@@ -151,7 +174,7 @@ async function withRig(table: ProbeTable, run: (rig: Rig) => Promise<void>): Pro
       `${JSON.stringify({ agents: { claude: { command } } }, null, 2)}\n`,
     );
     const subsDir = path.join(homeDir, ".acpx", "subscriptions");
-    for (const id of ["dflt", "target"]) {
+    for (const id of subscriptionIds) {
       await fs.mkdir(path.join(subsDir, id), { recursive: true });
       await fs.writeFile(
         path.join(subsDir, id, ".credentials.json"),
@@ -163,7 +186,7 @@ async function withRig(table: ProbeTable, run: (rig: Rig) => Promise<void>): Pro
       JSON.stringify({
         version: 3,
         default: "dflt",
-        profiles: ["dflt", "target"].map((id) => ({
+        profiles: subscriptionIds.map((id) => ({
           id,
           label: id,
           authMode: "subscription",
@@ -666,6 +689,299 @@ test("CONTROL: a non-limit error on an injected prompt is terminalized as before
       const record = await readRecord(rig, id);
       assert.equal(record.acpx?.session_options?.profile, "dflt");
       assert.doesNotMatch(await readText(sessionFile(rig, id, ".owner.log")), /deferring it/u);
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+// brick 744f5d4e — the same one-terminal rule for a MAIN turn (not an injection). The turn's own
+// prompt is refused by the limit; the queue owner's failover re-runs it on a sibling. Before the fix
+// the refused turn wrote `failed` for the message and the retry then wrote `accepted` + `done`, so
+// atrium read `accepted, failed, accepted, done` for one message id (19 on devbox in 7 days) and could
+// re-drive a message the retry had already delivered. Each row drives the message through a waiting
+// CLI prompt carrying `--message-id`, exactly as a delivery reaches a session.
+async function runMainTurn(
+  rig: Rig,
+  id: string,
+  text: string,
+  messageId: string,
+): Promise<CliRunResult> {
+  return await rig.cli([
+    "--approve-all",
+    "claude",
+    "prompt",
+    "--session-id",
+    id,
+    "--message-id",
+    messageId,
+    text,
+  ]);
+}
+
+test("a weekly limit on a MAIN turn fails over and writes ONE terminal, done — never failed first", async () => {
+  await withRig(HEALTHY_TARGET, async (rig) => {
+    const id = await newSessionOnDefault(rig);
+    try {
+      const messageId = randomUUID();
+      const text = "weekly-limited-on /dflt";
+      const main = await runMainTurn(rig, id, text, messageId);
+      assert.equal(main.code, 0, `the failed-over turn was served: ${main.stderr}`);
+      assert.match(main.stdout, /served on another subscription: weekly-limited-on/u);
+
+      const phases = await settledDeliveryPhases(rig, id, messageId);
+      const frames = await readFrames(rig, id);
+      const diagnosis = await diagnose(rig, id);
+      assert.ok(
+        !phases.includes("failed"),
+        `the delivery is never written failed: ${JSON.stringify(phases)}\n${diagnosis}`,
+      );
+      assert.deepEqual(phases.filter(isTerminalPhase), ["done"], diagnosis);
+      assert.ok(
+        frames.some((frame) => frame.error?.message === WEEKLY_LIMIT_MESSAGE),
+        "the adapter refused the main prompt with the weekly-limit error",
+      );
+      // Sent twice: the refused prompt, then ONE retry — on target.
+      assert.equal(promptFramesWithText(frames, text).length, 2, diagnosis);
+      const record = await readRecord(rig, id);
+      assert.equal(record.acpx?.session_options?.profile, "target", "failover switched");
+      assert.equal(record.acpx?.session_options?.account_switch?.reason, "failover");
+      assert.equal(await userRowsFor(rig, id, messageId), 1, "one User row for the message");
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+test("a MAIN turn whose first sibling is limited too still writes ONE terminal, done", async () => {
+  // `weekly-limited-on dflt` is refused on every adapter whose config dir ends in `dflt`: the
+  // session's own `dflt` and the sibling `mid-dflt` failover picks first (most headroom). Only
+  // `target` serves it, so the chain is dflt → mid-dflt (limited again) → target.
+  const table: ProbeTable = {
+    "token-dflt": { status: 200, fiveHour: "0.95" },
+    "token-mid-dflt": { status: 200, fiveHour: "0.05" },
+    "token-target": { status: 200, fiveHour: "0.3" },
+  };
+  await withRig(
+    table,
+    async (rig) => {
+      const id = await newSessionOnDefault(rig);
+      try {
+        const messageId = randomUUID();
+        const text = "weekly-limited-on dflt";
+        const main = await runMainTurn(rig, id, text, messageId);
+        assert.equal(main.code, 0, `served after two switches: ${main.stderr}`);
+
+        const phases = await settledDeliveryPhases(rig, id, messageId);
+        const frames = await readFrames(rig, id);
+        const diagnosis = await diagnose(rig, id);
+        assert.ok(!phases.includes("failed"), `${JSON.stringify(phases)}\n${diagnosis}`);
+        assert.deepEqual(phases.filter(isTerminalPhase), ["done"], diagnosis);
+        // dflt, mid-dflt, target: three sends, the first two refused.
+        assert.equal(promptFramesWithText(frames, text).length, 3, diagnosis);
+        const activeSubscriptions = frames
+          .filter((frame) => frame.method === "acpx/turn" && frame.params?.phase === "active")
+          .map((frame) => frame.params?.subscription);
+        assert.deepEqual(
+          activeSubscriptions.slice(-3),
+          ["dflt", "mid-dflt", "target"],
+          `the chain ran dflt → mid-dflt → target\n${diagnosis}`,
+        );
+        const record = await readRecord(rig, id);
+        assert.equal(record.acpx?.session_options?.profile, "target");
+        assert.equal(await userRowsFor(rig, id, messageId), 1, "one User row for the message");
+      } finally {
+        await closeSession(rig, id);
+      }
+    },
+    ["dflt", "mid-dflt", "target"],
+  );
+});
+
+test("NEGATIVE: a MAIN turn with every sibling exhausted writes exactly ONE failed, carrying the exhaustion", async (t) => {
+  await withRig(EXHAUSTED, async (rig) => {
+    const id = await newSessionOnDefault(rig);
+    try {
+      const messageId = randomUUID();
+      const text = "weekly-limited-on /dflt";
+      const main = await runMainTurn(rig, id, text, messageId);
+      assert.notEqual(main.code, 0, "the caller is told the turn failed");
+
+      const phases = await settledDeliveryPhases(rig, id, messageId);
+      const frames = await readFrames(rig, id);
+      const diagnosis = await diagnose(rig, id);
+      assert.deepEqual(phases.filter(isTerminalPhase), ["failed"], diagnosis);
+      const terminal = deliveryFrames(frames, messageId).at(-1);
+      // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
+      t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
+      const error = terminal?.error as
+        | { code?: unknown; detailCode?: unknown; message?: unknown }
+        | undefined;
+      assert.equal(error?.detailCode, "all-subscriptions-exhausted", diagnosis);
+      // -32603: atrium classifies a failed delivery as re-queueable only on that code (acpx-ui
+      // delivery-runner.ts isTransientTurnFailure); these statuses name no reset, so there it is terminal.
+      assert.equal(error?.code, -32603, diagnosis);
+      assert.match(
+        String(error?.message),
+        /^All subscriptions are exhausted or unavailable\. target-account \(target\): authentication failed/u,
+        diagnosis,
+      );
+      assert.doesNotMatch(String(error?.message), /resets/u);
+      assert.equal(promptFramesWithText(frames, text).length, 1, "no retry was sent anywhere");
+      const record = await readRecord(rig, id);
+      assert.equal(record.acpx?.session_options?.profile, "dflt", "selection left unchanged");
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+test("CONTROL: failover disabled — a limit-refused MAIN turn writes ONE failed with the original error, no switch", async () => {
+  await withRig(HEALTHY_TARGET, async (rig) => {
+    const id = await newSessionOnDefault(rig, { autoFailover: false });
+    try {
+      const messageId = randomUUID();
+      const text = "weekly-limited-on /dflt";
+      const main = await runMainTurn(rig, id, text, messageId);
+      assert.notEqual(main.code, 0);
+
+      const phases = await settledDeliveryPhases(rig, id, messageId);
+      const frames = await readFrames(rig, id);
+      const diagnosis = await diagnose(rig, id);
+      assert.deepEqual(phases.filter(isTerminalPhase), ["failed"], diagnosis);
+      const terminal = deliveryFrames(frames, messageId).at(-1);
+      // Byte-parity with the terminal unfixed code writes (recorded on bfbcce79).
+      assert.deepEqual(terminal?.error, MAIN_LIMIT_FAILED_ERROR, diagnosis);
+      assert.equal(promptFramesWithText(frames, text).length, 1, "never re-sent");
+      const record = await readRecord(rig, id);
+      assert.equal(record.acpx?.session_options?.profile, "dflt", "no switch");
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+test("CONTROL: a non-limit error on a MAIN turn writes ONE failed, as before, no failover", async () => {
+  await withRig(HEALTHY_TARGET, async (rig) => {
+    const id = await newSessionOnDefault(rig);
+    try {
+      const messageId = randomUUID();
+      const text = "partial-retryable-error";
+      const main = await runMainTurn(rig, id, text, messageId);
+      assert.notEqual(main.code, 0);
+
+      const phases = await settledDeliveryPhases(rig, id, messageId);
+      const frames = await readFrames(rig, id);
+      const diagnosis = await diagnose(rig, id);
+      assert.deepEqual(phases.filter(isTerminalPhase), ["failed"], diagnosis);
+      const terminal = deliveryFrames(frames, messageId).at(-1);
+      assert.deepEqual(terminal?.error, MAIN_NON_LIMIT_FAILED_ERROR, diagnosis);
+      assert.equal(promptFramesWithText(frames, text).length, 1);
+      const record = await readRecord(rig, id);
+      assert.equal(record.acpx?.session_options?.profile, "dflt");
+      assert.doesNotMatch(await readText(sessionFile(rig, id, ".owner.log")), /deferring it/u);
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+// brick 744f5d4e — the other side of the fix: removing the FALSE `failed` must not swallow a TRUE one.
+// Failover runs, the retry ALSO fails, and the message really is not delivered: exactly one `failed`,
+// written after the last retry's `accepted`, carrying the final error, and no `done`.
+test("TRUE FAILURE: the failed-over retry fails with a non-limit error — ONE failed after the retry's accepted, carrying it", async (t) => {
+  await withRig(HEALTHY_TARGET, async (rig) => {
+    const id = await newSessionOnDefault(rig);
+    try {
+      const messageId = randomUUID();
+      const text = "limited-then-error-on /dflt";
+      const main = await runMainTurn(rig, id, text, messageId);
+      assert.notEqual(main.code, 0, "the caller is told the message failed");
+
+      const phases = await settledDeliveryPhases(rig, id, messageId);
+      const frames = await readFrames(rig, id);
+      const diagnosis = await diagnose(rig, id);
+      assert.ok(!phases.includes("done"), `${JSON.stringify(phases)}\n${diagnosis}`);
+      assert.deepEqual(phases, TRUE_FAILURE_PHASES, diagnosis);
+      const terminal = deliveryFrames(frames, messageId).at(-1);
+      // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
+      t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
+      assert.deepEqual(
+        terminal?.error,
+        MAIN_NON_LIMIT_FAILED_ERROR,
+        `the retry's own error\n${diagnosis}`,
+      );
+      assert.equal(
+        promptFramesWithText(frames, text).length,
+        2,
+        "refused on dflt, failed on target",
+      );
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+test("TRUE FAILURE: the retry hits the limit too and no sibling is left — ONE failed after the retry's accepted, carrying the exhaustion", async (t) => {
+  // `weekly-limited-on t` is refused on both `dflt` and `target` (both end in `t`): failover switches
+  // to target, target refuses it too, and nothing is left to try.
+  await withRig(HEALTHY_TARGET, async (rig) => {
+    const id = await newSessionOnDefault(rig);
+    try {
+      const messageId = randomUUID();
+      const text = "weekly-limited-on t";
+      const main = await runMainTurn(rig, id, text, messageId);
+      assert.notEqual(main.code, 0, "the caller is told the message failed");
+
+      const phases = await settledDeliveryPhases(rig, id, messageId);
+      const frames = await readFrames(rig, id);
+      const diagnosis = await diagnose(rig, id);
+      assert.ok(!phases.includes("done"), `${JSON.stringify(phases)}\n${diagnosis}`);
+      assert.deepEqual(phases, TRUE_FAILURE_PHASES, diagnosis);
+      const terminal = deliveryFrames(frames, messageId).at(-1);
+      // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
+      t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
+      const error = terminal?.error as
+        | { code?: unknown; detailCode?: unknown; message?: unknown }
+        | undefined;
+      assert.equal(error?.detailCode, "all-subscriptions-exhausted", diagnosis);
+      assert.equal(error?.code, -32603, diagnosis);
+      assert.match(String(error?.message), /^All subscriptions are exhausted or unavailable\./u);
+      assert.equal(promptFramesWithText(frames, text).length, 2, "refused on dflt, then on target");
+    } finally {
+      await closeSession(rig, id);
+    }
+  });
+});
+
+test("NEGATIVE: a MAIN turn exhausted on siblings whose window names a reset — ONE failed, -32603, the reset in its statuses", async (t) => {
+  await withRig(EXHAUSTED_WITH_RESET, async (rig) => {
+    const id = await newSessionOnDefault(rig);
+    try {
+      const messageId = randomUUID();
+      const text = "weekly-limited-on /dflt";
+      const main = await runMainTurn(rig, id, text, messageId);
+      assert.notEqual(main.code, 0, "the caller is told the turn failed");
+
+      const phases = await settledDeliveryPhases(rig, id, messageId);
+      const frames = await readFrames(rig, id);
+      const diagnosis = await diagnose(rig, id);
+      assert.deepEqual(phases, ["accepted", "failed"], diagnosis);
+      const terminal = deliveryFrames(frames, messageId).at(-1);
+      // The exact frame atrium reads, for the cross-repo fixtures (acpx-ui delivery-store.test.ts).
+      t.diagnostic(`terminal ${JSON.stringify(terminal)}`);
+      const error = terminal?.error as
+        | { code?: unknown; detailCode?: unknown; message?: unknown }
+        | undefined;
+      assert.equal(error?.detailCode, "all-subscriptions-exhausted", diagnosis);
+      assert.equal(error?.code, -32603, diagnosis);
+      // The statuses renderer (failover.ts describeUsage / formatReset): `<account> (<id>): N% used, resets HH:MMZ`.
+      assert.match(
+        String(error?.message),
+        /^All subscriptions are exhausted or unavailable\. .*target-account \(target\): 100% used, resets \d{2}:\d{2}Z/u,
+        diagnosis,
+      );
+      assert.equal(promptFramesWithText(frames, text).length, 1, "no retry was sent anywhere");
     } finally {
       await closeSession(rig, id);
     }

@@ -149,7 +149,11 @@ import {
   modelServedOutOfBand,
 } from "../../session/model-application.js";
 import { enforceModelFloorPostServe } from "../../session/model-floor-enforce.js";
-import { captureServedState } from "../../session/model-floor.js";
+import {
+  captureServedState,
+  turnStartPins,
+  type TurnStartPins,
+} from "../../session/model-floor.js";
 import { guardServedModel, stampModelGuardBreadcrumb } from "../../session/model-guard.js";
 import { reportOperatorDiagnostic } from "../../session/operator-diagnostic.js";
 import {
@@ -323,7 +327,15 @@ type DeferredInjectedPrompt = {
 // the failover driver until the retry settles, so a failover-classified failure writes NONE: a
 // `failed` followed by the next sibling's `done` would let acpx-ui re-drive a limit-failed message
 // the retry already delivered. `written` reports whether a turn wrote the terminal after all.
-type HeldDeliveryTerminal = { written: boolean };
+// brick 744f5d4e — every MAIN turn of the queue owner carries one too (`runQueuedTurnPart`), shared by
+// the turn and each failover retry of it, so a chain writes ONE terminal per member.
+type HeldDeliveryTerminal = {
+  written: boolean;
+  /** brick 744f5d4e — the first `failed` a turn of the chain held back, exactly as it would have written it. */
+  suppressed?: DeliveryEventError;
+  /** brick 744f5d4e — failover took the chain (`runQueuedTaskFailover` found it eligible). */
+  failoverRan?: boolean;
+};
 
 /**
  * UMQ §22.1 — a batch turn of N >= 2 members failed because the recipient's context could not hold
@@ -2140,18 +2152,24 @@ async function runQueuedTurnPart(
   split: BatchSplitPart | undefined,
 ): Promise<SessionSendResult> {
   const turnStart: TurnStartProgress = { turnOwnsTerminal: false };
+  // brick 744f5d4e — this part's delivery terminal belongs to THIS driver across the whole failover
+  // chain: the turn and every retry of it hold back a failover-classified `failed`
+  // (`appendMainFailedTerminal`), so a message the retry delivers reads `accepted, accepted, done`,
+  // never `accepted, failed, accepted, done` — a `failed` atrium could re-drive.
+  const held: HeldDeliveryTerminal = { written: false };
+  const chainOptions: QueuedTaskRuntimeOptions = { ...options, heldDeliveryTerminal: held };
   try {
     try {
       const lockPolicy = await applyQueuedTaskSubscriptionLockPolicy(
         sessionRecordId,
-        options,
+        chainOptions,
         part,
       );
       return await runSessionPrompt({
         ...buildQueuedTaskRunOptions(
           sessionRecordId,
           part,
-          turnRuntimeOptions(options, lockPolicy),
+          turnRuntimeOptions(chainOptions, lockPolicy),
           outputFormatter,
           turnStart,
           split,
@@ -2165,7 +2183,7 @@ async function runQueuedTurnPart(
       return await runQueuedTaskFailover(
         sessionRecordId,
         part,
-        options,
+        chainOptions,
         outputFormatter,
         error,
         turnStart,
@@ -2180,9 +2198,49 @@ async function runQueuedTurnPart(
         // After the two above, so a task they already terminalized is skipped here.
         terminalizeTurnThatNeverStarted(sessionRecordId, task, error, turnStart);
       }
+      // Last, so every member a writer above terminalized is skipped.
+      writeHeldFailedTerminal(sessionRecordId, part, held, error);
     }
     throw error;
   }
+}
+
+// brick 744f5d4e — the ONE `failed` of a failover chain no turn of which wrote a terminal. Written only
+// when a turn held its `failed` back (`suppressed`): every other failure keeps whatever terminal it got
+// before. Its content: the turn's own held-back error if failover never ran (byte-identical to what the
+// turn would have written), else the error the chain ended on (`AllSubscriptionsExhaustedError`, a
+// lock block, a retry that never started …), its message and detailCode verbatim, its code -32603.
+// ⚠️ DO NOT DROP THE `suppressed` GATE to "make sure every failure gets a terminal": a pre-submit refusal
+// (`isPreSubmitTerminalError`) deliberately writes none, and this would invent one for it.
+function writeHeldFailedTerminal(
+  sessionRecordId: string,
+  part: QueueTask[],
+  held: HeldDeliveryTerminal,
+  error: unknown,
+): void {
+  if (held.written || held.suppressed === undefined) {
+    return;
+  }
+  const terminalError = held.failoverRan ? failoverEndedDeliveryError(error) : held.suppressed;
+  for (const task of part) {
+    if (task.terminalWritten) {
+      continue;
+    }
+    task.terminalWritten = true;
+    appendDeliveryStreamEventSync(sessionRecordId, task, "failed", terminalError);
+  }
+}
+
+// brick 744f5d4e (HoD decision, 2026-12-13) — a failover-ended main-turn `failed` carries code -32603, for EVERY
+// error the chain can end on. Before this fix each of them reached atrium as the refused turn's -32603 limit
+// `failed`, and atrium re-queues a failed delivery only on -32603 (acpx-ui `delivery-store.ts` limitFailoverRetry,
+// `delivery-runner.ts` isTransientTurnFailure). With it, a true exhaustion behaves there as before: held until the
+// reset when its statuses name one, terminal (sender told) when they do not.
+// ⚠️ DO NOT "ALIGN" THIS WITH `retryDeferredInjectedPrompt`, which writes `deliveryErrorFrom` as is (code 0 for
+// the exhaustion): changing that changes atrium's behaviour for injected messages, which is its own brick.
+// Rows: test/injected-limit-failover.test.ts, the exhausted MAIN-turn rows (code -32603 pinned).
+function failoverEndedDeliveryError(error: unknown): DeliveryEventError {
+  return { ...deliveryErrorFrom(error), code: -32603 };
 }
 
 /**
@@ -2588,6 +2646,9 @@ async function runQueuedTaskFailover(
   if (!record) {
     await mirrorUnrecoveredTerminalTurnError(sessionRecordId, error);
     throw error;
+  }
+  if (options.heldDeliveryTerminal) {
+    options.heldDeliveryTerminal.failoverRan = true;
   }
   let outcome: { result: SessionSendResult; switchedTo: string };
   try {
@@ -3370,11 +3431,21 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
   // The main delivery's `failed` terminal for a turn that failed. brick 901ecf75 — except on a
   // deferred message's retry turn, where a failover-classified failure is the failover driver's to
   // terminalize (`HeldDeliveryTerminal`): the next sibling may still deliver it.
+  // brick 744f5d4e — held back only when failover will take the error (the same gates as
+  // `resolveFailoverRecord`): with failover off the turn writes its own `failed`, byte-identical to
+  // before. `suppressed` keeps the first one held back for the driver, should failover not run after all.
   const appendMainFailedTerminal = async (
     error: unknown,
     deliveryError: DeliveryEventError,
   ): Promise<void> => {
-    if (options.heldDeliveryTerminal !== undefined && classifyFailover(error) !== null) {
+    const held = options.heldDeliveryTerminal;
+    if (
+      held !== undefined &&
+      classifyFailover(error) !== null &&
+      failoverEnabled() &&
+      failoverEnabledForRecord(record)
+    ) {
+      held.suppressed ??= deliveryError;
       return;
     }
     // UMQ §22.1 — the splitter re-runs these members: this attempt terminalizes none of them.
@@ -5140,6 +5211,8 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     }
   };
 
+  // brick e18c10a3 — what this turn was started with; a set accepted mid-turn is the NEXT turn's.
+  let pinsAtTurnStart: TurnStartPins | undefined;
   const savePromptSuccess = async (response: Awaited<ReturnType<typeof runPromptTurn>>) => {
     await flushPendingMessages(false);
     output.flush();
@@ -5173,7 +5246,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     // LIVE `acpx.served` block — never the desired pin. Best-effort; no-op for
     // non-Claude adapters. Re-sync acpxState so the finally re-merge (which bases
     // off acpxState) preserves the served block through to the persisted write.
-    const servedModel = await captureServedState(record).catch(() => undefined);
+    const servedModel = await captureServedState(record, pinsAtTurnStart).catch(() => undefined);
     acpxState = cloneSessionAcpxState(record.acpx);
     // Post-serve floor check (single path, both modes). Non-hard: warn + breadcrumb
     // + ACCEPT. --floor-hard + below floor: throw a loud terminal so the served-down
@@ -5181,6 +5254,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     // mutated; the catch block below surfaces the delivery-failed terminal.
     const floorVerdict = await enforceModelFloorPostServe(record, {
       servedModel,
+      pinsAtTurnStart,
       verbose: options.verbose,
       // A8/F2: this turn's writer is OPEN and holds the stream lock — the terminal error goes
       // through it (after the frames still buffered, to keep the stream's order), never through a
@@ -5331,6 +5405,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
           timeoutMs: options.timeoutMs,
         });
         acpxState = cloneSessionAcpxState(record.acpx);
+        pinsAtTurnStart = turnStartPins(record);
 
         output.setContext({
           sessionId: record.acpxRecordId,

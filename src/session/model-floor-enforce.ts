@@ -6,10 +6,10 @@ import {
   evaluateModelFloor,
   floorHardEnabled,
   type ModelFloorEvaluation,
-  pinnedEffortFloor,
-  pinnedModelFloor,
   setFloorParked,
   stampServedBelowFloor,
+  turnStartPins,
+  type TurnStartPins,
 } from "./model-floor.js";
 import {
   mirrorTerminalTurnErrorToMessages,
@@ -49,16 +49,25 @@ export async function enforceModelFloorPostServe(
     verbose?: boolean;
     /** The turn's OPEN stream writer (A8/F2): the terminal error is appended through it, never a second writer. */
     appendToStream?: (message: AcpJsonRpcMessage) => Promise<void>;
+    /**
+     * brick e18c10a3 — the pins this turn STARTED under ({@link turnStartPins}). The record has by
+     * now merged the latest pins from disk, and a `set model` / `set effort` accepted while the turn
+     * ran (an agent setting its own) is for the NEXT turn: judged against it, this turn's correctly
+     * served model reads "below floor" — a warning in the conversation, and under `--floor-hard`
+     * the agent's own turn refused. Absent ⇒ the record's pins (callers outside a turn).
+     */
+    pinsAtTurnStart?: TurnStartPins;
   },
 ): Promise<ModelFloorVerdict> {
-  const pinnedModel = pinnedModelFloor(record);
+  const pins = params.pinsAtTurnStart ?? turnStartPins(record);
+  const pinnedModel = pins.model;
   if (!pinnedModel) {
     return { accept: true };
   }
 
   const evaluation = evaluateModelFloor({
     pinnedModel,
-    pinnedEffort: pinnedEffortFloor(record),
+    pinnedEffort: pins.effort,
     servedModel: params.servedModel,
   });
 

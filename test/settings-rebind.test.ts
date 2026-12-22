@@ -13,6 +13,7 @@
 //   NA3 GA2      the pre-turn policy asks for the rebind exactly when the binding differs
 //   NA4 GA1+GA2  real owner + mock adapter: `set effort` / `set model` → the SAME owner rebinds
 //   NA5 GA1      a pending output style keeps a prompt queued behind the turn alive
+//   SS-E2E       brick e18c10a3: model + effort set mid-turn are served from the NEXT turn only
 //   NA6 GA1      a record-only set talks to no owner at all
 //   NA7 guard    every lease this build writes carries `settingsRebind:1` (rollback guard, never read)
 import "./install-owner-reaper.js";
@@ -753,6 +754,73 @@ test("NA5 GA1: a mid-turn output-style change keeps the prompt queued behind the
   }
 });
 
+test("SS-E2E brick e18c10a3: set effort + set model WHILE the turn runs (an agent setting itself) — accepted, not applied in that turn, served from the next on the same owner", async () => {
+  const rig = await makeRig(
+    "--claude-agent-acp --supports-resume-session --advertise-models --advertise-config-options --log-config-option-ops",
+  );
+  try {
+    const warm = await cli(rig, ["prompt", "--session-id", rig.id, "echo warm"]);
+    assert.equal(warm.code, 0, warm.stderr);
+    const owner = ownerPidOf(rig);
+
+    const long = cli(rig, ["prompt", "--session-id", rig.id, "sleep 20000"]);
+    await waitFor("turn 1 running", 30_000, () => promptIndex(readOps(rig), "sleep 20000") >= 0);
+
+    for (const args of [
+      ["set", "effort", "low"],
+      ["set", "model", "smart-model"],
+    ]) {
+      const set = await cli(rig, [...args, "--session-id", rig.id]);
+      assert.equal(set.code, 0, `${args.join(" ")}: ${set.stdout}\n${set.stderr}`);
+      const result = lastJson(set);
+      assert.equal(result.pending, true, `${args.join(" ")} was not taken for the next turn`);
+      assert.equal(result.ownerRebind, "next-turn", JSON.stringify(result));
+    }
+    const isSet = (op: Op) =>
+      op.method === "session/set_model" || op.method === "session/set_config_option";
+    const sinceTurnOne = () => readOps(rig).slice(promptIndex(readOps(rig), "sleep 20000") + 1);
+    assert.deepEqual(sinceTurnOne().filter(isSet), [], "a set was applied inside the turn");
+
+    assert.equal((await long).code, 0, "turn 1 failed");
+    assert.deepEqual(sinceTurnOne().filter(isSet), [], "a set was applied as turn 1 ended");
+    // (c) through a real owner: turn 1's own record writes kept both values.
+    const afterTurnOne = recordOf(rig).acpx;
+    assert.equal(afterTurnOne?.session_options?.model, "smart-model", "turn 1 put the model back");
+    assert.equal(afterTurnOne?.desired_config_options?.effort, "low", "turn 1 put the effort back");
+
+    const next = await cli(rig, ["prompt", "--session-id", rig.id, "echo turn-two"]);
+    assert.equal(next.code, 0, next.stderr);
+    const ops = readOps(rig);
+    const between = ops.slice(
+      promptIndex(ops, "sleep 20000") + 1,
+      promptIndex(ops, "echo turn-two"),
+    );
+    assert.ok(
+      between.some((op) => op.method === "session/set_model" && op.modelId === "smart-model"),
+      `the model was not served from the next turn: ${JSON.stringify(between)}`,
+    );
+    assert.ok(
+      between.some(
+        (op) =>
+          op.method === "session/set_config_option" &&
+          op.configId === "effort" &&
+          op.value === "low",
+      ),
+      `the effort was not served from the next turn: ${JSON.stringify(between)}`,
+    );
+    assert.equal(ownerPidOf(rig), owner, "the owner changed");
+    assert.match(ownerLogOf(rig), /queue owner rebound session .* \(reason=settings\)/);
+    const kept = recordOf(rig).acpx;
+    assert.equal(kept?.session_options?.model, "smart-model");
+    assert.equal(kept?.desired_config_options?.effort, "low");
+  } finally {
+    await runCli(rig, ["--agent", rig.agent, "sessions", "close", "--session-id", rig.id]).catch(
+      () => undefined,
+    );
+    fs.rmSync(rig.root, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
 // NA6 — the record-only set and a late owner (round-1 N5, rewritten)
 // ---------------------------------------------------------------------------------------------
@@ -763,14 +831,27 @@ test("NA6 GA1: the record-only arms never talk to an owner; the instrument flags
     const body = functionBody(text, name);
     return text.slice(body.start, body.end).match(/\btry\w+OnRunningOwner\(/);
   };
-  for (const name of ["setSessionModelOnRecord", "setSessionConfigOptionOnRecord"]) {
+  // brick e18c10a3: the mid-turn arms too — a set reaching the owner there applies INSIDE the turn.
+  for (const name of [
+    "setSessionModelOnRecord",
+    "setSessionConfigOptionOnRecord",
+    "acceptModelForNextTurn",
+    "acceptConfigOptionForNextTurn",
+  ]) {
     assert.equal(ownerCalls(source, name), null, `${name} sends the set to an owner`);
   }
-  // The instrument bites: the call is flagged without being registered anywhere.
-  const planted = source.replace(
-    "writeModelPin(record, options.modelId);",
-    "writeModelPin(record, options.modelId);\n  await trySetModelOnRunningOwner(options.sessionId, options.modelId);",
-  );
+  // The instrument bites: the call is flagged without being registered anywhere. Planted inside
+  // `setSessionModelOnRecord`'s own body (the anchor also occurs in `acceptModelForNextTurn`).
+  const body = functionBody(source, "setSessionModelOnRecord");
+  const planted =
+    source.slice(0, body.start) +
+    source
+      .slice(body.start, body.end)
+      .replace(
+        "writeModelPin(record, options.modelId);",
+        "writeModelPin(record, options.modelId);\n  await trySetModelOnRunningOwner(options.sessionId, options.modelId);",
+      ) +
+    source.slice(body.end);
   assert.notEqual(planted, source, "the planting anchor moved");
   assert.ok(
     ownerCalls(planted, "setSessionModelOnRecord"),

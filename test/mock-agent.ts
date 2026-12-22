@@ -1703,6 +1703,22 @@ class MockAgent implements Agent {
       throw weeklyLimitError(limited[1] === "weekly-limited-on");
     }
 
+    // brick 744f5d4e — `limited-then-error-on <dir>`: refused by the weekly limit on the adapter whose
+    // CLAUDE_CONFIG_DIR ends with `<dir>`, and failed with a plain (not failover-classified) -32603 on
+    // every other one: failover runs, and its retry really fails.
+    const limitedThenError = /^limited-then-error-on (\S+)/u.exec(text);
+    if (limitedThenError) {
+      if (session.pendingPrompt === promptAbort) {
+        session.pendingPrompt = undefined;
+      }
+      if ((process.env.CLAUDE_CONFIG_DIR ?? "").endsWith(limitedThenError[1] ?? "")) {
+        throw weeklyLimitError(true);
+      }
+      throw new RequestError(-32603, "Internal error", {
+        details: "the sibling failed the retry",
+      });
+    }
+
     // A-60 TE (brick f67e0ff1) — `stream-then-limit-on <dir> <text>`: on the adapter whose
     // CLAUDE_CONFIG_DIR ends with `<dir>`, stream `<text>` (the live checkpoint publishes it inline),
     // wait until `<text>` is in the session's record file (`$A60_RECORD_FILE`, when set), then fail
