@@ -14,6 +14,7 @@ import {
 } from "../acp/model-support.js";
 import { withTimeout } from "../async-control.js";
 import type { SessionRecord } from "../types.js";
+import { codexDefaultSource, servedCodexDefault } from "./default-model.js";
 import { guardServedModel } from "./model-guard.js";
 
 /**
@@ -158,7 +159,9 @@ function requestedModelForApply(
     projectAdvertisedComposedModels(params.models).length > 0
   ) {
     return resolveAdvertisedComposedModel({
-      requestedModel: rawRequested,
+      requestedModel: codexDefaultSource(params.agentCommand, params.modelSource)
+        ? servedCodexDefault(rawRequested, params.models)
+        : rawRequested,
       reasoningEffort: params.reasoningEffort,
       models: params.models,
     });

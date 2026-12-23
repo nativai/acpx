@@ -133,6 +133,16 @@ test("resolveSpawnModelSource: explicit > inherited > default", () => {
   assert.equal(resolveSpawnModelSource(undefined, "fable"), "inherited");
   assert.equal(resolveSpawnModelSource(undefined, undefined), "default");
   assert.equal(resolveSpawnModelSource("  ", undefined), "default"); // whitespace-only is not explicit
+  // c476e539: a Codex pin nobody named stays one through a child, a copy and a handover.
+  assert.equal(resolveSpawnModelSource(undefined, "gpt-x[low]", undefined, "default"), "default");
+  assert.equal(
+    resolveSpawnModelSource(undefined, "gpt-x[low]", { modelSource: "default" }, "default"),
+    "default",
+  );
+  assert.equal(
+    resolveSpawnModelSource("gpt-y[low]", "gpt-x[low]", undefined, "default"),
+    "explicit",
+  );
 });
 
 // ---------------------------------------------------------------------------

@@ -17,7 +17,11 @@ import {
   recordSessionUpdate,
   trimConversationForRuntime,
 } from "../../session/conversation-model.js";
-import { withDefaultModelForNewSession } from "../../session/default-model.js";
+import {
+  codexDefaultSource,
+  withAppliedDefault,
+  withDefaultModelForNewSession,
+} from "../../session/default-model.js";
 import { defaultSessionEventLog } from "../../session/event-log.js";
 import { LiveSessionCheckpoint } from "../../session/live-checkpoint.js";
 import {
@@ -731,19 +735,25 @@ export class AcpRuntimeManager {
     // DECLARATION, so every read below is already filtered rather than only the
     // ones that happen to sit after a strip. A style the agent cannot honour
     // must not reach the record from ANY entry point.
-    const effectiveSessionOptions = withSupportedOutputStyleOnly(
+    const requestedSessionOptions = withSupportedOutputStyleOnly(
       sessionOptionsForCreatedRuntimeSession(agentCommand, input.sessionOptions, session),
       session.sessionResult.configOptions,
     );
     const modelApply = await applyRequestedModelIfAdvertised({
       client,
       sessionId: session.sessionId,
-      requestedModel: effectiveSessionOptions?.model,
+      requestedModel: requestedSessionOptions?.model,
+      modelSource: codexDefaultSource(agentCommand, requestedSessionOptions?.modelSource),
       models: session.sessionResult.models,
       advertisedConfigOptions: session.sessionResult.configOptions,
       agentCommand,
       timeoutMs: this.options.timeoutMs,
     });
+    const effectiveSessionOptions = withAppliedDefault(
+      agentCommand,
+      requestedSessionOptions,
+      modelApply.effectiveModelId,
+    );
     // The post-model re-read, same rule as the CLI creation path
     // (src/cli/session/session-management.ts): a config-option harness answers
     // `session/set_config_option` with a REFRESHED advertisement, and a

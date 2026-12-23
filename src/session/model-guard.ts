@@ -65,11 +65,13 @@ export function resolveSpawnModelSource(
   explicitModel: string | undefined,
   inheritedModel: string | undefined,
   successionOf?: { modelSource: string | undefined },
+  /** brick c476e539: "default" for a Codex pin nobody named — it stays one through a child, copy or handover. */
+  inheritedDefault?: "default",
 ): ModelSource {
   if (explicitModel?.trim()) {
     return "explicit";
   }
-  if (!inheritedModel?.trim()) {
+  if (!inheritedModel?.trim() || inheritedDefault) {
     return "default";
   }
   const servedAsIs =

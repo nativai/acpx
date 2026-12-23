@@ -69,7 +69,7 @@ Examples:
   acpx codex exec "what does this repo do"
   acpx codex cancel --session-id <id>
   acpx codex set-mode plan --session-id <id>
-  acpx codex set model 'gpt-5.6-sol[high]' --session-id <id>
+  acpx codex set model 'gpt-6.1-sol[high]' --session-id <id>
   acpx codex sessions
   acpx codex sessions new --name backend
   acpx codex sessions close --session-id <id>

@@ -2896,6 +2896,43 @@ test("AcpRuntimeManager applies the built-in codex default model on fresh create
   assert.equal(record.acpx?.current_model_id, DEFAULT_CODEX_MODEL);
 });
 
+for (const [name, model, served] of [
+  ["no model named: the one Codex names as current", undefined, "gpt-now[low]"],
+  ["a named model that is not served: refused", "gpt-gone[medium]", undefined],
+] as const) {
+  test(`AcpRuntimeManager, the codex default is not offered — ${name}`, async () => {
+    const manager = new AcpRuntimeManager(
+      createRuntimeOptions({
+        cwd: "/tmp",
+        sessionStore: new InMemorySessionStore(),
+        agentRegistry: { resolve: () => AGENT_REGISTRY.codex, list: () => ["codex"] },
+      }),
+      {
+        clientFactory: createModelsClientFactory({
+          models: {
+            currentModelId: "gpt-now[low]",
+            availableModels: [{ modelId: "gpt-now[low]", name: "now" }],
+          },
+          onSetSessionModel: () => {},
+        }) as never,
+      },
+    );
+    const created = manager.ensureSession({
+      sessionKey: "runtime-codex-default-gone",
+      agent: "codex",
+      mode: "persistent",
+      ...(model ? { sessionOptions: { model } } : {}),
+    });
+    if (served === undefined) {
+      await assert.rejects(created, /did not advertise that model/u);
+      return;
+    }
+    const record = await created;
+    assert.equal(record.acpx?.session_options?.model, served);
+    assert.equal(record.acpx?.current_model_id, served);
+  });
+}
+
 test("AcpRuntimeManager forwards sessionOptions to createClient on fresh session", async () => {
   const store = new InMemorySessionStore();
   const factoryCalls: Array<Record<string, unknown>> = [];

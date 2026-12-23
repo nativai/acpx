@@ -42,12 +42,14 @@ import { isRecordedPidPossiblyAlive } from "../../process-identity.js";
 import { normalizeEffortLevelForModel } from "../../session/config-option-application.js";
 import { applyConfigOptionsToRecord } from "../../session/config-options.js";
 import { resolveContextWindowHint } from "../../session/conversation-model.js";
+import { codexDefaultPin } from "../../session/default-model.js";
 import { applyDepthAsMode, applyDepthOutcomeToRecord } from "../../session/depth-application.js";
 import {
   getDesiredConfigOptions,
   getDesiredModeId,
   getDesiredModelId,
   setDesiredConfigOption,
+  setDesiredModelId,
   setCurrentModelId,
   setDesiredModelSource,
   syncAdvertisedModelState,
@@ -219,6 +221,22 @@ function guardReplayDesiredModel(record: SessionRecord, desiredModelId: string):
   return guarded.model ?? desiredModelId;
 }
 
+function pinServedDefault(record: SessionRecord, served: string | undefined): string | undefined {
+  setDesiredModelId(record, served);
+  return served;
+}
+
+/** The turn's checkpoints overlay the model stored on disk, so a moved default must be there first. */
+async function persistMovedDefault(
+  record: SessionRecord,
+  before: string | undefined,
+  now: string | undefined,
+): Promise<void> {
+  if (now !== undefined && now !== before) {
+    await writeSessionRecordAtBoundaryNow(record);
+  }
+}
+
 async function replayDesiredModel(params: {
   client: AcpClient;
   sessionId: string;
@@ -228,12 +246,14 @@ async function replayDesiredModel(params: {
   models: import("../../acp/client.js").SessionLoadResult["models"] | undefined;
   timeoutMs?: number;
   verbose?: boolean;
-}): Promise<boolean> {
+}): Promise<string | undefined> {
   if (!params.desiredModelId) {
-    return false;
+    return undefined;
   }
 
   const desiredModelId = guardReplayDesiredModel(params.record, params.desiredModelId);
+  // brick c476e539: a pin nobody named follows what Codex serves; a named one is refused below.
+  const modelSource = codexDefaultPin(params.record);
 
   try {
     // ⚠️ THE SAME DISPATCHER THE APPLY PATH USES — not a second implementation.
@@ -253,6 +273,7 @@ async function replayDesiredModel(params: {
       client: params.client,
       sessionId: params.sessionId,
       requestedModel: desiredModelId,
+      modelSource,
       models: params.models,
       advertisedConfigOptions: params.record.acpx?.config_options,
       agentCommand: params.record.agentCommand,
@@ -260,14 +281,16 @@ async function replayDesiredModel(params: {
       context: "replay",
     });
     if (!outcome.applied) {
-      return false;
+      return undefined;
     }
     if (params.verbose) {
       process.stderr.write(
         `[acpx] replayed desired model ${desiredModelId} on reconnected ACP session ${params.sessionId} (previous ${params.previousSessionId})\n`,
       );
     }
-    return true;
+    return modelSource
+      ? pinServedDefault(params.record, outcome.effectiveModelId)
+      : params.desiredModelId;
   } catch (error) {
     throw toModelReplayError(error, {
       desiredModelId: params.desiredModelId,
@@ -700,14 +723,10 @@ async function connectAndLoadSessionInner(
     replayResult.declinedConfigOptions,
   );
 
-  applyReconnectedModelState(
-    record,
-    sessionModels,
-    replayResult.desiredModelRestored,
-    desiredModelId,
-  );
+  applyReconnectedModelState(record, sessionModels, replayResult.restoredModelId);
 
   await finishSleepingMaterialisation(record, loadState.sleepingFork);
+  await persistMovedDefault(record, desiredModelId, replayResult.restoredModelId);
 
   options.onSessionIdResolved?.(sessionId);
 
@@ -784,12 +803,11 @@ async function applyFirstWakeDepth(params: {
 function applyReconnectedModelState(
   record: SessionRecord,
   sessionModels: import("../../acp/client.js").SessionLoadResult["models"],
-  desiredModelRestored: boolean,
-  desiredModelId: string | undefined,
+  restoredModelId: string | undefined,
 ): void {
   syncAdvertisedModelState(record, sessionModels);
-  if (desiredModelRestored && desiredModelId && sessionModels) {
-    setCurrentModelId(record, desiredModelId);
+  if (restoredModelId && sessionModels) {
+    setCurrentModelId(record, restoredModelId);
   }
 }
 
@@ -816,7 +834,8 @@ function logReconnectAttempt(
 }
 
 type PreferenceReplayResult = {
-  desiredModelRestored: boolean;
+  /** The model now in effect: the replayed pin, or what a default pin became. */
+  restoredModelId: string | undefined;
   /** Config option ids the agent DECLINED on this (re)connect. brick://874fee67 F6:
    *  the record must reflect the outcome, not the request. */
   declinedConfigOptions: string[];
@@ -838,10 +857,10 @@ async function replayReconnectedSessionPreferences(params: {
   verbose?: boolean;
 }): Promise<PreferenceReplayResult> {
   if (!params.shouldReplayPreferences) {
-    return { desiredModelRestored: false, declinedConfigOptions: [] };
+    return { restoredModelId: undefined, declinedConfigOptions: [] };
   }
 
-  let desiredModelRestored = false;
+  let restoredModelId: string | undefined;
   let declinedConfigOptions: string[] = [];
   try {
     await replayDesiredMode({
@@ -852,7 +871,7 @@ async function replayReconnectedSessionPreferences(params: {
       timeoutMs: params.timeoutMs,
       verbose: params.verbose,
     });
-    desiredModelRestored = await replayDesiredModel({
+    restoredModelId = await replayDesiredModel({
       client: params.client,
       sessionId: params.sessionId,
       desiredModelId: params.desiredModelId,
@@ -886,7 +905,7 @@ async function replayReconnectedSessionPreferences(params: {
 
   params.record.acpSessionId = params.sessionId;
   reconcileAgentSessionId(params.record, params.pendingAgentSessionId);
-  return { desiredModelRestored, declinedConfigOptions };
+  return { restoredModelId, declinedConfigOptions };
 }
 
 type RuntimeSessionLoadState = {

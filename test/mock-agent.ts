@@ -684,6 +684,20 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
       continue;
     }
 
+    // brick c476e539 — the whole list and the current model from a file (`{current, models}`), read at
+    // every start, so a row can retire a model between two starts of the same session.
+    if (token === "--model-list") {
+      const list = JSON.parse(readFileSync(parseOptionValue(argv, index + 1, token), "utf8")) as {
+        current: string;
+        models: string[];
+      };
+      AVAILABLE_MODELS.splice(0, AVAILABLE_MODELS.length, ...list.models);
+      DEFAULT_MODEL_ID = list.current;
+      advertiseModels = true;
+      index += 1;
+      continue;
+    }
+
     // brick c005f028 — extra ids appended to the advertised model list (comma-separated), so a
     // pi-classified mock can advertise pi's real `openrouter/<slug>` form and a row can read WHICH
     // id reached `session/set_model`.
@@ -956,11 +970,12 @@ function parseMockAgentOptions(argv: string[]): MockAgentOptions {
   };
 }
 
-const DEFAULT_MODEL_ID = "default-model";
+let DEFAULT_MODEL_ID = "default-model";
 const AVAILABLE_MODELS = [
   "default-model",
   "fast-model",
   "smart-model",
+  "gpt-6.1-sol[medium]",
   "gpt-5.6-sol[medium]",
   "gpt-5.5[xhigh]",
   "gpt-5.3-codex-spark[medium]",

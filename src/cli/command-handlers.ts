@@ -92,6 +92,7 @@ import {
   handoverBelowAlarmNote,
   readSeatContextAlarmLevel,
 } from "../session/context-alarm-detector.js";
+import { codexDefaultSource, isCodexDefaultRequest } from "../session/default-model.js";
 import { exportSession } from "../session/export.js";
 import { importSession } from "../session/import.js";
 import { getDesiredConfigOptions } from "../session/mode-preference.js";
@@ -1453,6 +1454,7 @@ function guardedSpawnModel(
       explicitModel,
       inheritedModel,
       succession ? { modelSource: parent?.modelSource } : undefined,
+      codexDefaultSource(parent?.agentCommand, parent?.modelSource),
     ),
   });
 }
@@ -1476,9 +1478,12 @@ function inheritedSpawnSessionOptions(
     model: guarded.model,
     modelSource: guarded.source,
     ...(guarded.forced ? { modelGuardBlocked: guarded.blocked } : {}),
+    // `--model default` names the default as it is, so the parent lends no depth either.
     reasoningEffort: withInheritedReasoningEffort(
       globalFlags.reasoningEffort,
-      sameAgentAsParent ? parent?.effort : undefined,
+      sameAgentAsParent && !isCodexDefaultRequest(agentCommand, globalFlags.model)
+        ? parent?.effort
+        : undefined,
     ),
     // brick://874fee67: same-agent gated exactly like model/effort — a Claude
     // style must never reach a Codex child. An explicit --output-style always wins.
@@ -1804,6 +1809,7 @@ function applyGuardedCopyModel(
   globalFlags: GlobalFlags,
   baseModel: string | undefined,
   templateCopy: boolean,
+  sourceDefault: "default" | undefined,
 ): void {
   const explicitModel = globalFlags.model;
   if (!templateCopy && !explicitModel?.trim()) {
@@ -1819,7 +1825,7 @@ function applyGuardedCopyModel(
   const guarded = guardImplicitFable({
     resolvedModel: withInheritedModel(explicitModel, baseModel),
     explicitModel,
-    source: resolveSpawnModelSource(explicitModel, baseModel),
+    source: resolveSpawnModelSource(explicitModel, baseModel, undefined, sourceDefault),
   });
   applyCopyModelOverrides(
     merged,
@@ -1850,7 +1856,13 @@ function copySessionOptionsWithOverride(
   // `template` block at all counts, as it does for `withoutTemplateCredential`.
   const templateCopy =
     isTemplateCopy(copy.flags, source, copy.requireTemplate) || source.template !== undefined;
-  applyGuardedCopyModel(merged, globalFlags, base?.model, templateCopy);
+  applyGuardedCopyModel(
+    merged,
+    globalFlags,
+    base?.model,
+    templateCopy,
+    codexDefaultSource(source.agentCommand, base?.modelSource),
+  );
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
@@ -5179,7 +5191,15 @@ function ledgerTargetOf(created: SessionRecord): { session: string; seat: string
  * (`undefined`: raw `--agent`, a cold cache, an unenumerated harness) the flag was written as typed
  * and the first turn carries it as typed.
  */
-function firstTurnGlobalFlags(globalFlags: GlobalFlags, createdModel: string | undefined) {
+function firstTurnGlobalFlags(
+  created: SessionRecord,
+  globalFlags: GlobalFlags,
+  createdModel: string | undefined,
+) {
+  if (isCodexDefaultRequest(created.agentCommand, globalFlags.model)) {
+    // `--model default` named no model, so the first turn carries none and takes the record's.
+    return { ...globalFlags, model: undefined };
+  }
   return createdModel === undefined ? globalFlags : { ...globalFlags, model: createdModel };
 }
 
@@ -5191,7 +5211,11 @@ async function deliverHandoffPrompt(
   config: ResolvedAcpxConfig,
   createdModel?: string,
 ): Promise<void> {
-  const globalFlags = firstTurnGlobalFlags(resolveGlobalFlags(command, config), createdModel);
+  const globalFlags = firstTurnGlobalFlags(
+    created,
+    resolveGlobalFlags(command, config),
+    createdModel,
+  );
   validateExplicitCredentialFlags(globalFlags);
   const permissionMode = resolvePermissionMode(globalFlags, config.defaultPermissions);
   const permissionPolicy = await resolvePermissionPolicyFromFlags(globalFlags);

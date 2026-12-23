@@ -117,7 +117,11 @@ import {
   stampSteerBoundaryUuid,
   trimConversationForRuntime,
 } from "../../session/conversation-model.js";
-import { withDefaultModelForNewSession } from "../../session/default-model.js";
+import {
+  codexDefaultSource,
+  requestedTurnModel,
+  withDefaultModelForNewSession,
+} from "../../session/default-model.js";
 import { CONSUMED_BEFORE_CUT, ConsumptionTracker } from "../../session/delivery-consumption.js";
 import {
   buildDeliveryEvent,
@@ -5479,7 +5483,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
         await applyPromptModelIfAdvertised({
           client,
           sessionId: activeSessionId,
-          requestedModel: sessionOptions?.model,
+          requestedModel: requestedTurnModel(record, sessionOptions),
           requestedModelSource: sessionOptions?.modelSource,
           record,
           verbose: options.verbose,
@@ -5735,6 +5739,10 @@ export async function runOnce(runOptions: RunOnceOptions): Promise<RunPromptResu
           client,
           sessionId,
           requestedModel: effectiveSessionOptions?.model,
+          modelSource: codexDefaultSource(
+            options.agentCommand,
+            effectiveSessionOptions?.modelSource,
+          ),
           models: createdSession.models,
           advertisedConfigOptions: createdSession.configOptions,
           agentCommand: options.agentCommand,
@@ -5752,7 +5760,7 @@ export async function runOnce(runOptions: RunOnceOptions): Promise<RunPromptResu
           advertised: advertisedAfterModelApply(execModelApply, createdSession.configOptions),
           modes: createdSession.modes,
           agentCommand: options.agentCommand,
-          modelId: effectiveSessionOptions?.model,
+          modelId: execModelApply.effectiveModelId ?? effectiveSessionOptions?.model,
           timeoutMs: options.timeoutMs,
           verbose: options.verbose,
         });
