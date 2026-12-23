@@ -144,6 +144,13 @@ import {
   writeTerminalCloseRecord,
 } from "./terminal-close.js";
 import { createSendWakeGate, type SendWakeGate } from "./wake-gate.js";
+import {
+  appendStopLines,
+  appendStopLinesSync,
+  claudeStateOf,
+  createWorkbenchStop,
+  recordStopLines,
+} from "./workbench-stop.js";
 
 // Wall-clock budget for a cold-respawn owner startup, shared across all re-spawn
 // attempts. It is a TIME bound, not a poll count: once the owner's lease exists a
@@ -800,8 +807,11 @@ export function installQueueOwnerFatalShutdown(params: {
   lease?: QueueOwnerLease;
   /** brick ad6ba1c2 §5.2 G — a getter like `getOwner`: the reaper exists only once the client does. */
   getTaskReaper?: () => OwnerTaskReaper | undefined;
+  /** brick be6af6a4 — a Stop's check that is still open gets its outcome line. Synchronous, never throws. */
+  writeStopLines?: () => void;
 }): QueueOwnerFatalShutdown {
   const getOwner = params.getOwner ?? (() => params.owner);
+  const writeStopLines = params.writeStopLines ?? (() => {});
   let handling = false;
   // Resolved ONCE, here, not inside the signal path: `ownerIsGroupLeader()`
   // reads /proc and, if that fails, shells out to `ps` — and the handler must do
@@ -829,6 +839,7 @@ export function installQueueOwnerFatalShutdown(params: {
     // is also why every write in the sweep is synchronous. Anything moved below
     // the reap becomes dead code silently.
     sweepCustodyOnSignal(params.sessionId, owner, signal);
+    writeStopLines();
 
     // brick ae547131 §7.3 — release OUR OWN lease before the group reap (anything after the reap is
     // dead code). Synchronous compare-and-unlink: our generation only, our socket inode only. A
@@ -1530,6 +1541,15 @@ function sharedClientRebuildFailedLine(
         `switch to ${reason.profile}; this turn runs on a fresh client: ${formatErrorMessage(error)}\n`;
 }
 
+type IdleStreamDrain = {
+  stop: () => Promise<void>;
+  /**
+   * brick be6af6a4 — writes a Stop's outcome lines into the stream and the conversation. Does nothing (false)
+   * once the drain has stopped: then a turn is about to take them, or the owner's exit writes them.
+   */
+  writeStopLines: (take: () => string[]) => Promise<boolean>;
+};
+
 // eslint-disable-next-line complexity -- fork integration function; intentionally over budget, refactor would risk verified merge semantics
 export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): Promise<void> {
   // C1.1 / K4: the owner entry refuses unless it is in the session's own pod (pod mode); first, so
@@ -1546,11 +1566,13 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
   // openclaw/acpx bad3e934). Both used to start only after `listen`.
   let owner: SessionQueueOwner | undefined;
   let taskReaper: OwnerTaskReaper | undefined;
+  let stopLinesOnSignal: (() => void) | undefined;
   const fatalShutdown = installQueueOwnerFatalShutdown({
     sessionId: options.sessionId,
     getOwner: () => owner,
     lease,
     getTaskReaper: () => taskReaper,
+    writeStopLines: () => stopLinesOnSignal?.(),
   });
   const heartbeat = createQueueOwnerHeartbeat({
     lease,
@@ -1589,7 +1611,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
   const midTurnInjectionSupported = supportsMidTurnPromptInjection(sessionRecord.agentCommand);
   let socketContinuityTimer: NodeJS.Timeout | undefined;
   let socketContinuityCheck: Promise<void> | undefined;
-  let idleDrain: { stop: () => Promise<void> } | undefined;
+  let idleDrain: IdleStreamDrain | undefined;
   // Set when a turn auto-failed-over to a new subscription. The shared client is
   // pinned to the OLD CLAUDE_CONFIG_DIR for the owner's lifetime, so we recycle
   // the owner (exit the loop, release the lease) after the current turn; the
@@ -1645,6 +1667,13 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     getAcpSessionId: () => backgroundTasks.acpSessionId() ?? sessionRecord.acpSessionId,
   });
   taskReaper = ownerTaskReaper;
+  const workbenchStop = createWorkbenchStop({
+    recordId: sessionRecord.acpxRecordId,
+    backgroundPids: () => new Set(ownerTaskReaper.snapshot().members.map(({ pid }) => pid)),
+    onLine: () => void idleDrain?.writeStopLines(workbenchStop.takeLines),
+  });
+  stopLinesOnSignal = () =>
+    appendStopLinesSync(sessionRecord.acpxRecordId, sessionRecord, workbenchStop.abandon());
   const observeBackgroundTasks = (message: unknown) => backgroundTasks.observe("inbound", message);
   let stopObservingBackgroundTasks = sharedClient.observeInbound(observeBackgroundTasks);
   let recycleReason: string | undefined;
@@ -1822,6 +1851,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
       return await run();
     } finally {
       turnController.endTurn();
+      workbenchStop.release();
     }
   };
 
@@ -1885,14 +1915,24 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
       lease,
       {
         cancelPrompt: async () => {
+          // brick be6af6a4 — a person's Stop, and nothing else, also ends the command the agent waits for in
+          // its workbench. Noted before the cancel goes out: after it the clients are gone.
+          if (turnController.hasActiveTurn()) {
+            workbenchStop.press();
+          }
           const accepted = await turnController.requestCancel();
           if (!accepted) {
+            workbenchStop.release();
             return false;
           }
           await applyPendingCancel();
           return true;
         },
-        closeSession: async (timeoutMs?: number) => await closeActiveBackendSession(timeoutMs),
+        closeSession: async (timeoutMs?: number) => {
+          // brick be6af6a4 — the closer's SIGTERM follows, and nothing asynchronous runs after that.
+          await idleDrain?.writeStopLines(workbenchStop.abandon).catch(() => false);
+          return await closeActiveBackendSession(timeoutMs);
+        },
         setSessionMode: async (modeId: string, timeoutMs?: number) => {
           await turnController.setSessionMode(modeId, timeoutMs);
         },
@@ -1972,8 +2012,10 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
 
     // Idle stream drain: captures inter-turn teammate activity (session/update
     // notifications sent by the adapter background reader between prompts).
-    const startIdleStreamDrain = async (): Promise<{ stop: () => Promise<void> }> => {
+    const startIdleStreamDrain = async (): Promise<IdleStreamDrain> => {
       let active = true;
+      // The agent said since the last turn that it runs again, on its own.
+      let agentWorks = false;
       const pendingIdle: AcpJsonRpcMessage[] = [];
       const pendingSubagent = new Map<string, AcpJsonRpcMessage[]>();
       const subagentWriters = new Map<string, SessionEventWriter>();
@@ -2054,6 +2096,10 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
             lastIdleDrainActivityAt = Date.now();
           }
           pendingIdle.push(message);
+          const claudeState = claudeStateOf(message);
+          if (claudeState !== undefined) {
+            agentWorks = claudeState === "running";
+          }
 
           const msg = message as Record<string, unknown>;
           if (msg.method === "session/update") {
@@ -2087,7 +2133,42 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         },
       });
 
+      // ⚠️ `idleRecord` WAS READ WHEN THE OWNER WENT IDLE, and a checkpoint writes it back.
+      // Everything an `acpx set-mode` / `set <config option>` stored on disk in between
+      // (`desired_mode_id`, `desired_config_options`, …) is newer than it, so writing it as-is
+      // erased the very fields a respawned owner replays — a read-only session silently became
+      // writable at the next owner restart (brick 54643cac). Overlay the disk's durable
+      // preferences first, as the turn's live checkpoint does.
+      const overlayDurablePreferences = async () => {
+        const persisted = await readPersistedLifecycle(options.sessionId).catch(() => undefined);
+        idleRecord.acpx = withPersistedSessionOptions(
+          mergeLatestDurableAcpxPreferences(idleRecord.acpx, persisted?.acpx),
+          persisted?.acpx,
+        );
+      };
+
+      // brick be6af6a4 — the outcome of a Stop that was not confirmed at the turn's end. No turn runs, so it
+      // goes out here; while one runs its lines wait for `settleTurn`. Not agent activity: no idle clock moves.
+      const writeStopLines = async (take: () => string[]): Promise<boolean> => {
+        if (!active) {
+          return false;
+        }
+        const lines = take();
+        if (lines.length === 0) {
+          return true;
+        }
+        pendingIdle.push(...recordStopLines(idleRecord, lines, agentWorks));
+        await flushIdlePending();
+        await overlayDurablePreferences();
+        if (active) {
+          await writeSessionRecordAtBoundary(idleRecord).catch(() => {}); // otherwise `stop` writes it
+        }
+        return true;
+      };
+      void writeStopLines(workbenchStop.takeLines);
+
       return {
+        writeStopLines,
         stop: async () => {
           if (!active) {
             return;
@@ -2096,17 +2177,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
           clearInterval(flushTimer);
           sharedClient.clearEventHandlers();
           await flushIdlePending();
-          // ⚠️ `idleRecord` WAS READ WHEN THE OWNER WENT IDLE, and `close` below writes it
-          // back. Everything an `acpx set-mode` / `set <config option>` stored on disk in
-          // between (`desired_mode_id`, `desired_config_options`, …) is newer than it, so
-          // writing it as-is erased the very fields a respawned owner replays — a read-only
-          // session silently became writable at the next owner restart (brick 54643cac).
-          // Overlay the disk's durable preferences first, as the turn's live checkpoint does.
-          const persisted = await readPersistedLifecycle(options.sessionId).catch(() => undefined);
-          idleRecord.acpx = withPersistedSessionOptions(
-            mergeLatestDurableAcpxPreferences(idleRecord.acpx, persisted?.acpx),
-            persisted?.acpx,
-          );
+          await overlayDurablePreferences();
           await idleWriter.close({ checkpoint: true }).catch(() => {});
           for (const writer of subagentWriters.values()) {
             await writer.close({ checkpoint: true }).catch(() => {});
@@ -2359,6 +2430,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
               settingsBindingDiffers: async (record) => await preTurnSettingsCheck(record),
               onClientAvailable: setActiveController,
               onClientClosed: clearActiveController,
+              settleStoppedCommands: workbenchStop.settleTurn,
               onPromptActive: async () => {
                 turnController.markPromptActive();
                 await applyPendingCancel();
@@ -2573,6 +2645,8 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     // The handlers stay live until the release settles (bad3e934): closeQueueOwnerRuntime releases
     // the lease, and only then are they removed.
     await idleDrain?.stop().catch(() => {});
+    // brick be6af6a4 — a Stop's check that is still open ends here: the person gets its outcome line.
+    await appendStopLines(options.sessionId, workbenchStop.abandon()).catch(() => {});
     await closeQueueOwnerRuntime({
       lease,
       owner,

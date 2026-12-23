@@ -1,0 +1,180 @@
+/**
+ * brick be6af6a4 — the ENDING STEP of a Stop: a Python 3 script run INSIDE the workbench, through the
+ * stopped client's own `workbench-exec`. Python because the workbench image guarantees it (its idle loop
+ * uses it).
+ *
+ *   python3 -c <script> <record id> <window start> <time of the Stop> <owner's clock now> [<pid>:<start ticks> …]
+ *
+ * It ends the calls of ONE session whose caller is gone, and prints one JSON line:
+ *   {"v":1,"ended":<calls>,"left":<processes>,"unknown":<calls>,"stuck":["<pid>:<start ticks>", …]}
+ * `stuck` names the processes in `left`; the next attempt gets them as arguments, because once their
+ * root is gone nothing else tells them from a server a finished call left behind.
+ *
+ * A CALL SOMEBODY WAITS FOR has a root process: a child of sshd, pid = session id, with
+ * `NV_WB_FD7=pipe:[N]` in its environ and fd 7 still that pipe. EOF on the pipe = the caller is gone
+ * (contract: `wb_clients_gone` in `/usr/local/bin/workbench-idle`; same test here).
+ * ⚠️ DO NOT DROP THE sshd-PARENT CHECK. A process the command started with `setsid` is also its own
+ * session leader and INHERITS the variable, the pipe and its EOF: only the parent tells it from the
+ * root. Rows "setsid child" and "server left behind" in test/workbench-end-script.test.ts.
+ *
+ * THE CLOCKS. The window is measured on the owner's clock, a call's start on this pod's. This script starts
+ * 0 to 5 s after the owner sent its clock, so a difference outside −0.5 to 5 s is a wrong clock and moves the
+ * window. Without it a cut command falls outside the window and "nothing found" reads as "ended".
+ *
+ * WHEN THE CONNECTION ITSELF BROKE the cut root sits under pid 1, like such a server. The step sees that
+ * case by its own sshd, which is then younger than the Stop. Only then it looks under pid 1 too: a leader
+ * whose output is a pipe nobody outside its session holds is the cut command (a finished call's server
+ * cannot hold one: its caller would still be waiting). Any other one is `unknown`, never "nothing found".
+ *
+ * ⚠️ DO NOT DROP THE FREEZE. TERM alone lets a shell whose `sleep` died first run its next command,
+ * which can be the next deletion. Row "freeze".
+ *
+ * 🛑 environ and argv are match-only: nothing of them is printed.
+ */
+
+/** Marks an ending step's own processes, so another attempt skips them. */
+export const ENDING_STEP_ENV = "ACPX_WORKBENCH_ENDING_STEP";
+
+export const WORKBENCH_END_SCRIPT = String.raw`
+import fcntl, json, os, signal, struct, sys, termios, time
+
+RECORD, LO, STOP = os.fsencode(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+skew = time.time() - float(sys.argv[4])
+if not -0.5 <= skew <= 5: LO, STOP = LO + skew, STOP + skew
+HI = STOP + 10
+STUCK = dict(a.split(":") for a in sys.argv[5:])
+STARTING_S, SETTLE_S, TERM_S, KILL_S = 3.0, 0.3, 2.0, 1.0 # SETTLE_S: a hang-up that is still on its way
+TICKS = os.sysconf("SC_CLK_TCK")
+
+def read(path):
+    with open(path, "rb") as f: return f.read()
+
+BOOT = time.time() - float(read("/proc/uptime").split()[0])
+
+class Proc:
+    def __init__(self, pid):
+        head, tail = read("/proc/%d/stat" % pid).decode("utf8", "replace").rsplit(")", 1)
+        f = tail.split()
+        self.pid, self.comm = pid, head.split("(", 1)[1]
+        self.state, self.ppid, self.sid, self.start = f[0], int(f[1]), int(f[3]), f[19]
+
+def look(pid):
+    try: p = Proc(pid)
+    except (OSError, ValueError, IndexError): return None
+    return None if p.state in "ZXx" else p
+
+def scan():
+    return {p.pid: p for p in (look(int(n)) for n in os.listdir("/proc") if n.isdigit()) if p}
+
+def same(p):
+    q = look(p.pid)
+    return q is not None and q.start == p.start and q.sid == p.sid
+
+def send(p, sig):
+    if p.pid > 1 and same(p):
+        try: os.kill(p.pid, sig)
+        except OSError: pass
+
+def value(env, name):
+    return next((v[len(name) + 1:] for v in env if v.startswith(name + b"=")), None)
+
+def judge(p):
+    # "end", "starting", "unknown", "waited" (ours, its caller lives), or None: not ours
+    try:
+        env = read("/proc/%d/environ" % p.pid).split(b"\0")
+        argv = read("/proc/%d/cmdline" % p.pid).split(b"\0")[:-1]
+    except OSError: return "unknown" if same(p) else None
+    record, pipe = value(env, b"ACPX_SESSION_RECORD_ID"), value(env, b"NV_WB_FD7")
+    if value(env, b"${ENDING_STEP_ENV}") is not None: return None
+    if pipe is None:
+        prelude = p.comm == "bash" and (argv[-2:] == [b"bash", b"-s"] or argv[-1:] == [b"bash -s"])
+        return "starting" if record is None and prelude else None
+    if record != RECORD: return None
+    path = "/proc/%d/fd/7" % p.pid
+    try:
+        if os.fsencode(os.readlink(path)) != pipe or not pipe.startswith(b"pipe:"): return "unknown"
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError: return "unknown" if same(p) else None
+    try:
+        empty = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0] == 0
+        return "end" if empty and os.read(fd, 1) == b"" else "waited"
+    except OSError: return "waited" # EAGAIN: the pipe has a writer
+    finally: os.close(fd)
+
+def born(p): return BOOT + int(p.start) / TICKS
+
+def is_sshd(p): return p is not None and p.comm.startswith("sshd")
+
+MINE = look(os.getppid())
+RECONNECTED = is_sshd(MINE) and born(MINE) >= STOP - 1
+
+def may_be_call(p, table):
+    return (p.pid == p.sid and p.sid != os.getsid(0) and not is_sshd(p) and LO <= born(p) <= HI
+            and (is_sshd(table.get(p.ppid)) or RECONNECTED and p.ppid == 1))
+
+def pipes(pid, fds=None):
+    found = set()
+    try:
+        for fd in fds or os.listdir("/proc/%d/fd" % pid):
+            try: found.add(os.readlink("/proc/%d/fd/%s" % (pid, fd)))
+            except OSError: pass
+    except OSError: pass
+    return {name for name in found if name.startswith("pipe:")}
+
+def owns_output(p, table):
+    mine = pipes(p.pid, ["1", "2"])
+    for q in table.values():
+        if mine and q.sid != p.sid: mine -= pipes(q.pid)
+    return bool(mine)
+
+class Call:
+    def __init__(self, root):
+        self.root = root
+        members = self.freeze()
+        for p in members: send(p, signal.SIGTERM)
+        for p in members: send(p, signal.SIGCONT)
+        self.kill_at = time.monotonic() + TERM_S
+    def members(self, table):
+        leader = table.get(self.root.sid)
+        if leader is not None and leader.start != self.root.start: return []
+        return [p for p in table.values() if p.sid == self.root.sid]
+    def freeze(self):
+        seen, until = set(), time.monotonic() + 1
+        while True:
+            now = self.members(scan())
+            new = [p for p in now if (p.pid, p.start) not in seen]
+            for p in new: send(p, signal.SIGSTOP)
+            seen.update((p.pid, p.start) for p in new)
+            # a STOP is delivered asynchronously: until all are seen stopped, one may still fork
+            if not new and all(p.state in "TtD" for p in now) or time.monotonic() > until: return now
+            if not new: time.sleep(0.005)
+
+class Stuck:
+    kill_at = 0.0
+    def members(self, table):
+        return [p for p in table.values() if STUCK.get(str(p.pid)) == p.start]
+
+began, calls, stuck = time.monotonic(), {}, Stuck()
+while True:
+    table, age = scan(), time.monotonic() - began
+    starting = unknown = waited = 0
+    for p in table.values():
+        if p.pid in calls or not may_be_call(p, table): continue
+        verdict = judge(p)
+        if verdict == "end" and not is_sshd(table.get(p.ppid)) and not owns_output(p, table): verdict = "unknown"
+        if verdict == "end": calls[p.pid] = Call(p)
+        elif verdict == "starting": starting += 1
+        elif verdict == "unknown": unknown += 1
+        elif verdict == "waited": waited += 1
+    table, now, left, busy = scan(), time.monotonic(), [], False
+    for c in [stuck, *calls.values()]:
+        c.kill_at = c.kill_at or now
+        for p in c.members(table):
+            left.append(p)
+            if now >= c.kill_at: send(p, signal.SIGKILL)
+            busy = busy or now < c.kill_at + KILL_S
+    if not busy and (not starting or age > STARTING_S) and (not unknown + waited or age > SETTLE_S): break
+    time.sleep(0.03)
+print(json.dumps({"v": 1, "ended": len(calls), "left": len(left), "unknown": unknown + starting,
+                  "stuck": ["%d:%s" % (p.pid, p.start) for p in left]}))
+`;
