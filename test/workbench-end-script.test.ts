@@ -118,10 +118,18 @@ type Answer = { v: number; ended: number; left: number; unknown: number; stuck: 
 
 async function end(
   record: string,
-  options: { from?: number; stopAt?: number; reconnected?: boolean; stuck?: string[] } = {},
+  options: {
+    from?: number;
+    stopAt?: number;
+    clock?: number;
+    reconnected?: boolean;
+    stuck?: string[];
+  } = {},
 ) {
   const now = Date.now() / 1_000;
-  const args = [options.from ?? now - 60, options.stopAt ?? now].map((at) => at.toFixed(3));
+  const args = [options.from ?? now - 60, options.stopAt ?? now, options.clock ?? now].map((at) =>
+    at.toFixed(3),
+  );
   const step = ["-c", WORKBENCH_END_SCRIPT, record, ...args, ...(options.stuck ?? [])];
   const child = spawn(
     "python3",
@@ -246,6 +254,34 @@ test("6: a call abandoned before the window → untouched; the same call inside 
   assert.ok(alive(old.sid));
   assert.deepEqual(await end(record), answer(1));
   assert.equal(alive(old.sid), false);
+});
+
+test("6b: the owner's clock is a minute off, either way → the cut call is still found and ended", async () => {
+  for (const off of [-60, 60]) {
+    const record = randomUUID();
+    const log = file("clock");
+    const run = await call(loop(log), record);
+    await appears(log);
+    await run.hangUp();
+    const now = Date.now() / 1_000 + off; // the owner's
+    const window = { from: now - 5, stopAt: now };
+    // The opposite: the same window from a clock that is right finds nothing.
+    assert.deepEqual(await end(record, window), answer(0), `precondition, ${off} s`);
+    assert.deepEqual(await end(record, { ...window, clock: now }), answer(1), `${off} s`);
+    assert.equal(alive(run.sid), false);
+  }
+});
+
+test("6c: a normal delay of the step moves nothing", async () => {
+  const record = randomUUID();
+  const log = file("delay");
+  const run = await call(loop(log), record);
+  await appears(log);
+  await run.hangUp();
+  const now = Date.now() / 1_000;
+  // Sent 4 s ago, for a window that closed 3 s ago. Moved by those 4 s it would hold the call.
+  assert.deepEqual(await end(record, { stopAt: now - 13, clock: now - 4 }), answer(0));
+  assert.ok(alive(run.sid));
 });
 
 test("7: ignores TERM → KILLed; has a TERM handler → the handler ran", async () => {

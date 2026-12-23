@@ -2099,6 +2099,18 @@ class MockAgent implements Agent {
     return `${output}\n${spec.say}`;
   }
 
+  // brick be6af6a4 — `tool-shell <command>`: the command as Claude Code's Bash tool runs it, in a group of its
+  // own that a cancel kills whole.
+  private async runToolShell(command: string, signal: AbortSignal): Promise<string> {
+    const child = spawn("bash", ["-c", command], { detached: true, stdio: "ignore" });
+    signal.addEventListener("abort", () => process.kill(-(child.pid ?? Number.NaN), "SIGTERM"), {
+      once: true,
+    });
+    await new Promise((resolve) => child.once("close", resolve));
+    assertNotCancelled(signal);
+    return "the command returned";
+  }
+
   private ensureSession(sessionId: SessionId): SessionState {
     let session = this.sessions.get(sessionId);
     if (!session) {
@@ -2133,6 +2145,9 @@ class MockAgent implements Agent {
       return "recovered after retry";
     }
 
+    if (text.startsWith("tool-shell ")) {
+      return await this.runToolShell(text.slice("tool-shell ".length), signal);
+    }
     if (text.startsWith("bg-task ")) {
       return await this.startBackgroundTask(sessionId, text.slice("bg-task ".length));
     }

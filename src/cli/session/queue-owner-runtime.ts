@@ -132,6 +132,7 @@ import { createSendWakeGate, type SendWakeGate } from "./wake-gate.js";
 import {
   appendStopLines,
   appendStopLinesSync,
+  claudeStateOf,
   createWorkbenchStop,
   recordStopLines,
 } from "./workbench-stop.js";
@@ -1363,8 +1364,11 @@ function sharedClientRebuildFailedLine(
 
 type IdleStreamDrain = {
   stop: () => Promise<void>;
-  /** brick be6af6a4 — writes a Stop's due outcome lines, unless a turn is about to take them. */
-  writeStopLines: () => void;
+  /**
+   * brick be6af6a4 — writes a Stop's outcome lines into the stream and the conversation. Does nothing (false)
+   * once the drain has stopped: then a turn is about to take them, or the owner's exit writes them.
+   */
+  writeStopLines: (take: () => string[]) => Promise<boolean>;
 };
 
 // eslint-disable-next-line complexity -- fork integration function; intentionally over budget, refactor would risk verified merge semantics
@@ -1476,14 +1480,10 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
   const workbenchStop = createWorkbenchStop({
     recordId: sessionRecord.acpxRecordId,
     backgroundPids: () => new Set(ownerTaskReaper.snapshot().members.map(({ pid }) => pid)),
-    onLine: () => idleDrain?.writeStopLines(),
+    onLine: () => void idleDrain?.writeStopLines(workbenchStop.takeLines),
   });
   stopLinesOnSignal = () =>
-    appendStopLinesSync(
-      sessionRecord.acpxRecordId,
-      sessionRecord.acpSessionId,
-      workbenchStop.abandon(),
-    );
+    appendStopLinesSync(sessionRecord.acpxRecordId, sessionRecord, workbenchStop.abandon());
   const observeBackgroundTasks = (message: unknown) => backgroundTasks.observe("inbound", message);
   let stopObservingBackgroundTasks = sharedClient.observeInbound(observeBackgroundTasks);
   let recycleReason: string | undefined;
@@ -1634,7 +1634,11 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
           await applyPendingCancel();
           return true;
         },
-        closeSession: async (timeoutMs?: number) => await closeActiveBackendSession(timeoutMs),
+        closeSession: async (timeoutMs?: number) => {
+          // brick be6af6a4 — the closer's SIGTERM follows, and nothing asynchronous runs after that.
+          await idleDrain?.writeStopLines(workbenchStop.abandon).catch(() => false);
+          return await closeActiveBackendSession(timeoutMs);
+        },
         setSessionMode: async (modeId: string, timeoutMs?: number) => {
           await turnController.setSessionMode(modeId, timeoutMs);
         },
@@ -1696,6 +1700,8 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     // notifications sent by the adapter background reader between prompts).
     const startIdleStreamDrain = async (): Promise<IdleStreamDrain> => {
       let active = true;
+      // The agent said since the last turn that it runs again, on its own.
+      let agentWorks = false;
       const pendingIdle: AcpJsonRpcMessage[] = [];
       const pendingSubagent = new Map<string, AcpJsonRpcMessage[]>();
       const subagentWriters = new Map<string, SessionEventWriter>();
@@ -1776,6 +1782,10 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
             lastIdleDrainActivityAt = Date.now();
           }
           pendingIdle.push(message);
+          const claudeState = claudeStateOf(message);
+          if (claudeState !== undefined) {
+            agentWorks = claudeState === "running";
+          }
 
           const msg = message as Record<string, unknown>;
           if (msg.method === "session/update") {
@@ -1825,22 +1835,23 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
 
       // brick be6af6a4 — the outcome of a Stop that was not confirmed at the turn's end. No turn runs, so it
       // goes out here; while one runs its lines wait for `settleTurn`. Not agent activity: no idle clock moves.
-      const writeStopLines = () => {
-        const lines = active ? workbenchStop.takeLines() : [];
-        if (lines.length === 0) {
-          return;
+      const writeStopLines = async (take: () => string[]): Promise<boolean> => {
+        if (!active) {
+          return false;
         }
-        pendingIdle.push(...recordStopLines(idleRecord, lines));
-        void flushIdlePending()
-          .then(overlayDurablePreferences)
-          .then(async () => {
-            if (active) {
-              await idleWriter.checkpoint(); // otherwise `stop` writes it
-            }
-          })
-          .catch(() => {});
+        const lines = take();
+        if (lines.length === 0) {
+          return true;
+        }
+        pendingIdle.push(...recordStopLines(idleRecord, lines, agentWorks));
+        await flushIdlePending();
+        await overlayDurablePreferences();
+        if (active) {
+          await writeSessionRecordAtBoundary(idleRecord).catch(() => {}); // otherwise `stop` writes it
+        }
+        return true;
       };
-      writeStopLines();
+      void writeStopLines(workbenchStop.takeLines);
 
       return {
         writeStopLines,

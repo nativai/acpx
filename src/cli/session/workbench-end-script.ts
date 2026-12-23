@@ -3,7 +3,7 @@
  * stopped client's own `workbench-exec`. Python because the workbench image guarantees it (its idle loop
  * uses it).
  *
- *   python3 -c <script> <record id> <window start> <time of the Stop> [<pid>:<start ticks> …]
+ *   python3 -c <script> <record id> <window start> <time of the Stop> <owner's clock now> [<pid>:<start ticks> …]
  *
  * It ends the calls of ONE session whose caller is gone, and prints one JSON line:
  *   {"v":1,"ended":<calls>,"left":<processes>,"unknown":<calls>,"stuck":["<pid>:<start ticks>", …]}
@@ -16,6 +16,10 @@
  * ⚠️ DO NOT DROP THE sshd-PARENT CHECK. A process the command started with `setsid` is also its own
  * session leader and INHERITS the variable, the pipe and its EOF: only the parent tells it from the
  * root. Rows "setsid child" and "server left behind" in test/workbench-end-script.test.ts.
+ *
+ * THE CLOCKS. The window is measured on the owner's clock, a call's start on this pod's. This script starts
+ * 0 to 5 s after the owner sent its clock, so a difference outside −0.5 to 5 s is a wrong clock and moves the
+ * window. Without it a cut command falls outside the window and "nothing found" reads as "ended".
  *
  * WHEN THE CONNECTION ITSELF BROKE the cut root sits under pid 1, like such a server. The step sees that
  * case by its own sshd, which is then younger than the Stop. Only then it looks under pid 1 too: a leader
@@ -35,8 +39,10 @@ export const WORKBENCH_END_SCRIPT = String.raw`
 import fcntl, json, os, signal, struct, sys, termios, time
 
 RECORD, LO, STOP = os.fsencode(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+skew = time.time() - float(sys.argv[4])
+if not -0.5 <= skew <= 5: LO, STOP = LO + skew, STOP + skew
 HI = STOP + 10
-STUCK = dict(a.split(":") for a in sys.argv[4:])
+STUCK = dict(a.split(":") for a in sys.argv[5:])
 STARTING_S, SETTLE_S, TERM_S, KILL_S = 3.0, 0.3, 2.0, 1.0 # SETTLE_S: a hang-up that is still on its way
 TICKS = os.sysconf("SC_CLK_TCK")
 

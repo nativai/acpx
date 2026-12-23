@@ -2,14 +2,13 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
+import { harnessIdForAgentCommand } from "../../acp/harness-capabilities.js";
 import {
   isLiveState,
   parseProcStat,
   scanProcTable,
   type ProcEntry,
 } from "../../process-tree-reap.js";
-import { applyConversation } from "../../runtime/engine/lifecycle.js";
-import { cloneSessionConversation, recordSessionUpdate } from "../../session/conversation-model.js";
 import { appendStreamTextSync, SessionEventWriter } from "../../session/events.js";
 import { resolveSessionRecord } from "../../session/persistence.js";
 import type { AcpJsonRpcMessage, SessionRecord } from "../../types.js";
@@ -40,14 +39,14 @@ const BACKGROUND_AFTER_MS = 1_000;
 /** A killed client's stdin keeper closes the pipe within ~1 s when only the client itself was killed. */
 const KEEPER_LAG_MS = 1_500;
 const ATTEMPT_MS = 5_000;
+/** Bounds an attempt whose owner exited before its own `ATTEMPT_MS` ran out. */
+const ORPHAN_LIMIT_S = 6;
 const RETRY_MS = 500;
 const SLOW_RETRY_MS = 2_000;
 /** A call counts when it started in the workbench up to this long before its client sent it (clocks differ). */
 const WINDOW_BEFORE_MS = 2_000;
 const CLOCK_TICK_MS = 10;
-
-const ENDED_LINE = "The command has ended.";
-const UNCONFIRMED_LINE = "Still not confirmed: the workbench does not answer.";
+const CLAUDE_STATE_METHOD = "_claude/sessionState";
 
 type Identity = { pid: number; startTicks: string };
 
@@ -286,6 +285,10 @@ async function runEndingStep(
 ): Promise<Answer | undefined> {
   const { client } = seat;
   const args = [
+    "-s",
+    "KILL",
+    String(ORPHAN_LIMIT_S),
+    client.command,
     ...(client.seat ? ["--seat", client.seat] : []),
     "--",
     "python3",
@@ -294,10 +297,11 @@ async function runEndingStep(
     recordId,
     ((seat.sentAt - WINDOW_BEFORE_MS) / 1_000).toFixed(3),
     (stopAt / 1_000).toFixed(3),
+    (Date.now() / 1_000).toFixed(3),
     ...(seat.last?.stuck ?? []),
   ];
   return await new Promise((resolve) => {
-    const child = spawn(client.command, args, {
+    const child = spawn("timeout", args, {
       cwd: "/workspace",
       detached: true, // its own process group, so a timeout takes the whole client
       stdio: ["ignore", "pipe", "ignore"],
@@ -381,7 +385,7 @@ class StopCheck {
     }
     this.warned = true;
     if (!this.running) {
-      this.say(UNCONFIRMED_LINE); // the minute was over before the turn was
+      this.say(this.outcomeLine()); // the minute was over before the turn was
     }
     return this.warning();
   }
@@ -401,17 +405,30 @@ class StopCheck {
     this.finish();
   }
 
-  private warning(): string {
+  /** Why it is not confirmed, by the last attempts: as the warning says it, and as the last line does. */
+  private reason(): { warning: string; last: string } {
     const due = [...this.seats.values()].filter((seat) => seat.due);
     const left = due.reduce((sum, seat) => sum + (seat.last?.left ?? 0), 0);
-    let why = "Its workbench did not answer.";
     if (left > 0) {
-      why = `${left} of its processes did not end.`;
-    } else if (due.some((seat) => (seat.last?.unknown ?? 0) > 0)) {
-      why = "It could not be told whose process it is.";
+      const why = `${left} of its processes did not end.`;
+      return { warning: why, last: why };
     }
+    if (due.some((seat) => (seat.last?.unknown ?? 0) > 0)) {
+      return {
+        warning: "It could not be told whose process it is.",
+        last: "it cannot be told whose process it is.",
+      };
+    }
+    return { warning: "Its workbench did not answer.", last: "the workbench does not answer." };
+  }
+
+  private outcomeLine(): string {
+    return this.confirmed ? "The command has ended." : `Still not confirmed: ${this.reason().last}`;
+  }
+
+  private warning(): string {
     return (
-      `⚠️ **The agent is stopped, but a command it was running may still be going.** ${why} ` +
+      `⚠️ **The agent is stopped, but a command it was running may still be going.** ${this.reason().warning} ` +
       "This is checked again for one minute. To be sure, tell the agent to run `workbench-exec --reset`: " +
       "that ends everything in its workbench, also jobs you want to keep."
     );
@@ -490,7 +507,7 @@ class StopCheck {
       );
     }
     if (this.warned) {
-      this.say(this.confirmed ? ENDED_LINE : UNCONFIRMED_LINE);
+      this.say(this.outcomeLine());
     }
   }
 }
@@ -579,16 +596,48 @@ export function stopLineMessage(update: SessionNotification): AcpJsonRpcMessage 
   return { jsonrpc: "2.0", method: "session/update", params: update } as AcpJsonRpcMessage;
 }
 
-/** Records the lines in `record`'s conversation like the agent's text; returns them for its stream. */
-export function recordStopLines(record: SessionRecord, lines: string[]): AcpJsonRpcMessage[] {
-  const conversation = cloneSessionConversation(record);
-  const messages = lines.map((line) => {
-    const update = stopLineUpdate(record.acpSessionId, line);
-    record.acpx = recordSessionUpdate(conversation, record.acpx, update);
-    return stopLineMessage(update);
+type StopLineSession = Pick<SessionRecord, "agentCommand" | "acpSessionId">;
+
+/**
+ * The stream lines between turns. ⚠️ THE STATE LINE STANDS FIRST, for a Claude agent: atrium reads agent text
+ * after an idle marker as the agent working on its own, unless the stream says since that marker that its state
+ * is idle, and the Claude adapter says so only when its state changes. After the text, the page would flicker.
+ */
+function betweenTurnsMessages(
+  session: StopLineSession,
+  lines: string[],
+  agentWorks = false,
+): AcpJsonRpcMessage[] {
+  const texts = lines.map((line) => stopLineMessage(stopLineUpdate(session.acpSessionId, line)));
+  if (agentWorks || harnessIdForAgentCommand(session.agentCommand) !== "claude") {
+    return texts;
+  }
+  const params = { sessionId: session.acpSessionId, at: new Date().toISOString(), state: "idle" };
+  return [{ jsonrpc: "2.0", method: CLAUDE_STATE_METHOD, params } as AcpJsonRpcMessage, ...texts];
+}
+
+/** The agent's own state line, if `message` is one. */
+export function claudeStateOf(message: AcpJsonRpcMessage): unknown {
+  const { method, params } = message as { method?: unknown; params?: { state?: unknown } };
+  return method === CLAUDE_STATE_METHOD ? params?.state : undefined;
+}
+
+/**
+ * Between turns: records the lines in `record`'s conversation; returns them for its stream. `agentWorks`: the
+ * agent has said since the turn's end that it runs again, on its own.
+ * ⚠️ AN ENTRY OF THEIR OWN, not the agent's last text: that entry is in the messages log already, and a boundary
+ * write appends only entries it has not logged, so an addition to it never reaches the file.
+ */
+export function recordStopLines(
+  record: SessionRecord,
+  lines: string[],
+  agentWorks = false,
+): AcpJsonRpcMessage[] {
+  record.messages.push({
+    Agent: { content: lines.map((line) => ({ Text: line })), tool_results: {} },
   });
-  applyConversation(record, conversation);
-  return messages;
+  record.updated_at = new Date().toISOString();
+  return betweenTurnsMessages(record, lines, agentWorks);
 }
 
 /** Outside any writer that is open: the owner's exit. */
@@ -606,14 +655,18 @@ export async function appendStopLines(sessionId: string, lines: string[]): Promi
 /** From a signal handler: the stream only, nothing asynchronous runs there. Never throws. */
 export function appendStopLinesSync(
   sessionId: string,
-  acpSessionId: string,
+  session: StopLineSession,
   lines: string[],
 ): void {
+  if (lines.length === 0) {
+    return;
+  }
   try {
-    for (const line of lines) {
-      const message = stopLineMessage(stopLineUpdate(acpSessionId, line));
-      appendStreamTextSync(sessionId, `${JSON.stringify(message)}\n`);
-    }
+    const messages = betweenTurnsMessages(session, lines);
+    appendStreamTextSync(
+      sessionId,
+      messages.map((message) => `${JSON.stringify(message)}\n`).join(""),
+    );
   } catch {
     // never throw from a signal handler
   }
