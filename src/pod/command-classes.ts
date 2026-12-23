@@ -117,6 +117,19 @@ export const COMMAND_TABLE: Readonly<Record<string, CommandEntry>> = {
     reason: "reaches the live owner; never starts one",
     target: BY_FLAGS_OR_SEAT,
   },
+  jobs: { class: "local", reason: "group: help only" },
+  "jobs list": {
+    class: "owner-if-pod",
+    reason: "the live owner knows the agent's own tasks; without a pod the look runs from here",
+    target: BY_FLAGS_OR_SEAT,
+    repeatSafe: true,
+  },
+  "jobs end": {
+    class: "owner-if-pod",
+    reason: "as `jobs list`; ends only the ids it is given, and one that is gone reads as ended",
+    target: BY_FLAGS_OR_SEAT,
+    repeatSafe: true,
+  },
   "set-mode": {
     class: "owner-if-pod",
     reason: "a setting that must reach the bridge",

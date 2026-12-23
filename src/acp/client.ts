@@ -3518,6 +3518,16 @@ export class AcpClient {
     );
   }
 
+  /**
+   * brick 43f79392 — cuts a turn the agent runs on its own, with no prompt of ours in flight. ⚠️ Not `cancel`: its
+   * mark is taken back only when a prompt settles, so the NEXT prompt's permission requests would read as cancelled.
+   */
+  async cancelOwnTurn(sessionId: string): Promise<void> {
+    const connection = this.getConnection();
+    this.abortAndDropPermissionSignal(sessionId);
+    await this.runConnectionRequest(() => connection.cancel({ sessionId }));
+  }
+
   async closeSession(sessionId: string): Promise<void> {
     const connection = this.getConnection();
     await this.runConnectionRequest(() =>

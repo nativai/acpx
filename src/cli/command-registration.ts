@@ -81,6 +81,7 @@ import {
 } from "./flags.js";
 import { resolveGlobalFlags } from "./flags.js";
 import { registerGovernorCommand } from "./governor-command.js";
+import { registerJobsCommand } from "./jobs-command.js";
 import { SET_MODE_HELP_AFTER } from "./mode-advisory.js";
 import { registerModelsCommand } from "./models-command.js";
 import { registerPeopleCommand } from "./people-command.js";
@@ -1386,6 +1387,8 @@ export function registerDefaultCommands(program: Command, config: ResolvedAcpxCo
   registerProvidersCommand(program, config);
   // ⚠️ SECOND HALF IN `src/cli-core.ts`'s `TOP_LEVEL_VERBS` (`"capacity"`, brick afdb5784).
   registerCapacityCommand(program, config);
+  // ⚠️ SECOND HALF IN `src/cli-core.ts`'s `TOP_LEVEL_VERBS` (`"jobs"`, brick 43f79392).
+  registerJobsCommand(program, config);
   // ⚠️ SECOND HALF IN `src/cli-core.ts`'s `TOP_LEVEL_VERBS` (`"people"`, brick b0968426).
   registerPeopleCommand(program, config);
   // ⚠️ SECOND HALF IN `src/cli-core.ts`'s `TOP_LEVEL_VERBS` (`"governor"`, brick 5d7a23b6).

@@ -23,6 +23,7 @@ import type {
 import type { BatchFileMember } from "../batch-file.js";
 import type { BackgroundTaskAnswer } from "../session/background-task-tracker.js";
 import { clearBackgroundTaskChipAfterReap } from "../session/owner-task-reap.js";
+import type { EndJobsResult } from "../session/session-jobs.js";
 import { probeQueueOwnerHealth, type QueueOwnerHealth } from "./ipc-health.js";
 import type { QueueOwnerDrainReport } from "./ipc-server.js";
 import { connectToQueueOwner } from "./ipc-transport.js";
@@ -43,6 +44,7 @@ import {
   type QueueDrainReason,
   type QueueOwnerActiveTurnResultMessage,
   type QueueOwnerBackgroundTasksResultMessage,
+  type QueueOwnerSessionJobsResultMessage,
   type QueueOwnerCancelResultMessage,
   type QueueOwnerCloseSessionResultMessage,
   type QueueOwnerDrainResultMessage,
@@ -53,6 +55,7 @@ import {
   type QueueOwnerSetModeResultMessage,
   type QueueQueryActiveTurnRequest,
   type QueueQueryBackgroundTasksRequest,
+  type QueueSessionJobsRequest,
   type QueueOwnerScheduleCloseResultMessage,
   type QueueOwnerBindSettingsResultMessage,
   type QueueBindSettingsRequest,
@@ -1356,6 +1359,42 @@ export async function tryCancelOnRunningOwner(options: {
   }
 
   throw notAcceptingRequestsError(health, "cancel");
+}
+
+/**
+ * brick 43f79392 — `acpx jobs list` / `jobs end` on the live owner. Undefined: no owner. Throws when there is one
+ * that does not answer or does not know the verb. ⚠️ CONTROL PATH ONLY, as `query_background_tasks`.
+ */
+export async function trySessionJobsOnRunningOwner(
+  sessionId: string,
+  jobIds: string[] | undefined,
+  timeoutMs: number,
+): Promise<EndJobsResult | undefined> {
+  const owner = await readQueueOwnerRecord(sessionId);
+  if (!owner) {
+    return undefined;
+  }
+  const request: QueueSessionJobsRequest = {
+    type: "session_jobs",
+    requestId: randomUUID(),
+    ownerGeneration: owner.ownerGeneration,
+    ...(jobIds === undefined ? {} : { jobIds }),
+  };
+  const response = await submitControlToQueueOwner(
+    owner,
+    request,
+    (message): message is QueueOwnerSessionJobsResultMessage =>
+      message.type === "session_jobs_result",
+    timeoutMs,
+  );
+  if (response) {
+    return { results: response.results, jobs: response.jobs };
+  }
+  const health = await probeQueueOwnerHealth(sessionId);
+  if (!health.hasLease || isForeignOwner(owner) || isProcessDefinitelyDead(owner.pid)) {
+    return undefined;
+  }
+  throw notAcceptingRequestsError(health, "jobs");
 }
 
 // Query a live owner for whether a turn is in flight. Returns undefined when

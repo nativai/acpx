@@ -43,15 +43,12 @@ export const ENDING_STEP_LIMIT_S = 6;
 /** Marks an ending step's own processes, so another attempt skips them. */
 export const ENDING_STEP_ENV = "ACPX_WORKBENCH_ENDING_STEP";
 
-export const WORKBENCH_END_SCRIPT = String.raw`
+/** /proc reads, and the one way a process group of any kind is ended. Shared with `session-jobs-script.ts`. */
+export const PROC_SCRIPT = String.raw`
 import fcntl, json, os, signal, struct, sys, termios, time
 
-RECORD, SENT_AGO, STOP_AGO = os.fsencode(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
-OLDEST, YOUNGEST = SENT_AGO + 2 + ${ENDING_STEP_LIMIT_S}, STOP_AGO - 10
-OWN_CONNECTION = sys.argv[4] == "1"
-STUCK = dict(a.split(":") for a in sys.argv[5:])
-STARTING_S, SETTLE_S, TERM_S, KILL_S = 3.0, 0.3, 2.0, 1.0 # SETTLE_S: a hang-up that is still on its way
 TICKS = os.sysconf("SC_CLK_TCK")
+TERM_S, KILL_S = 2.0, 1.0
 
 def read(path):
     with open(path, "rb") as f: return f.read()
@@ -85,6 +82,33 @@ def send(p, sig):
 def value(env, name):
     return next((v[len(name) + 1:] for v in env if v.startswith(name + b"=")), None)
 
+def is_sshd(p): return p is not None and p.comm.startswith("sshd")
+
+class Ending:
+    # what one ending ends: "members" names its live processes in a fresh table
+    def __init__(self):
+        members = self.freeze()
+        for p in members: send(p, signal.SIGTERM)
+        for p in members: send(p, signal.SIGCONT)
+        self.kill_at = time.monotonic() + TERM_S
+    def freeze(self):
+        seen, until = set(), time.monotonic() + 1
+        while True:
+            now = self.members(scan())
+            new = [p for p in now if (p.pid, p.start) not in seen]
+            for p in new: send(p, signal.SIGSTOP)
+            seen.update((p.pid, p.start) for p in new)
+            # a STOP is delivered asynchronously: until all are seen stopped, one may still fork
+            if not new and all(p.state in "TtD" for p in now) or time.monotonic() > until: return now
+            if not new: time.sleep(0.005)
+`;
+
+export const ENDING_STEP_SCRIPT = String.raw`
+RECORD, SENT_AGO, STOP_AGO = os.fsencode(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+OLDEST, YOUNGEST = SENT_AGO + 2 + ${ENDING_STEP_LIMIT_S}, STOP_AGO - 10
+OWN_CONNECTION = sys.argv[4] == "1"
+STUCK = dict(a.split(":") for a in sys.argv[5:])
+STARTING_S, SETTLE_S = 3.0, 0.3 # SETTLE_S: a hang-up that is still on its way
 def judge(p):
     # "end", "starting", "unknown", "waited" (ours, its caller lives), or None: not ours
     try:
@@ -110,8 +134,6 @@ def judge(p):
 
 def age(p): return UPTIME - int(p.start) / TICKS
 
-def is_sshd(p): return p is not None and p.comm.startswith("sshd")
-
 MINE = look(os.getppid())
 
 def lost_its_connection(p):
@@ -121,27 +143,14 @@ def may_be_call(p, table):
     return (p.pid == p.sid and p.sid != os.getsid(0) and not is_sshd(p) and YOUNGEST <= age(p) <= OLDEST
             and (is_sshd(table.get(p.ppid)) or lost_its_connection(p)))
 
-class Call:
+class Call(Ending):
     def __init__(self, root):
         self.root = root
-        members = self.freeze()
-        for p in members: send(p, signal.SIGTERM)
-        for p in members: send(p, signal.SIGCONT)
-        self.kill_at = time.monotonic() + TERM_S
+        super().__init__()
     def members(self, table):
         leader = table.get(self.root.sid)
         if leader is not None and leader.start != self.root.start: return []
         return [p for p in table.values() if p.sid == self.root.sid]
-    def freeze(self):
-        seen, until = set(), time.monotonic() + 1
-        while True:
-            now = self.members(scan())
-            new = [p for p in now if (p.pid, p.start) not in seen]
-            for p in new: send(p, signal.SIGSTOP)
-            seen.update((p.pid, p.start) for p in new)
-            # a STOP is delivered asynchronously: until all are seen stopped, one may still fork
-            if not new and all(p.state in "TtD" for p in now) or time.monotonic() > until: return now
-            if not new: time.sleep(0.005)
 
 class Stuck:
     kill_at = 0.0
@@ -172,3 +181,5 @@ while True:
 print(json.dumps({"v": 1, "ended": len(calls), "left": len(left), "unknown": unknown + starting,
                   "stuck": ["%d:%s" % (p.pid, p.start) for p in left]}))
 `;
+
+export const WORKBENCH_END_SCRIPT = PROC_SCRIPT + ENDING_STEP_SCRIPT;

@@ -78,6 +78,11 @@ export const COMMAND_GRAMMAR: Readonly<Record<string, GrammarNode>> = {
   set: { valueFlags: ["--session", "--session-id", "--session-url", "-s"] },
   "output-styles": { valueFlags: ["--session", "--session-id", "--session-url", "-s"] },
   "model-catalogue": { valueFlags: [] },
+  jobs: { valueFlags: [], helpCommand: true },
+  "jobs list": { valueFlags: ["--seat", "--session", "--session-id", "--session-url", "-s"] },
+  "jobs end": {
+    valueFlags: ["--job", "--seat", "--session", "--session-id", "--session-url", "-s"],
+  },
   status: { valueFlags: ["--seat", "--session", "--session-id", "--session-url", "-s"] },
   sessions: { valueFlags: ["--cursor", "--filter-cwd"] },
   "sessions list": { valueFlags: ["--cursor", "--filter-cwd"] },

@@ -12,6 +12,7 @@ import {
 } from "../../process-tree-reap.js";
 import { appendStreamText } from "../../session/events.js";
 import { resolveSessionRecord } from "../../session/persistence.js";
+import { onlyTasks } from "./session-jobs.js";
 
 /**
  * brick ad6ba1c2 — the queue owner's side of the reap (CONCEPTION v3 §5.2 E, F, G).
@@ -27,8 +28,8 @@ import { resolveSessionRecord } from "../../session/persistence.js";
  * task a `claude` crash orphaned still proves itself here (path I) without a memo.
  */
 export type OwnerTaskReaper = {
-  /** Sync. Admission for this owner's live background tasks (its own session spared). */
-  snapshot: () => ReapSnapshot;
+  /** Sync. Admission for this owner's live background tasks, or only the named ones (its own session spared). */
+  snapshot: (taskIds?: ReadonlySet<string>) => ReapSnapshot;
 };
 
 export function createOwnerTaskReaper(params: {
@@ -38,9 +39,9 @@ export function createOwnerTaskReaper(params: {
 }): OwnerTaskReaper {
   const exclude = new Set([process.pid]);
   return {
-    snapshot: () =>
+    snapshot: (taskIds) =>
       snapshotSessionTree({
-        bg: params.getTaskSet(),
+        bg: onlyTasks(params.getTaskSet(), taskIds),
         acpSessionId: params.getAcpSessionId(),
         ownerPid: process.pid,
         exclude,

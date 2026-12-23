@@ -1,74 +1,51 @@
-import { spawn } from "node:child_process";
-import fs from "node:fs";
-import path from "node:path";
-import type { SessionNotification } from "@agentclientprotocol/sdk";
-import { harnessIdForAgentCommand } from "../../acp/harness-capabilities.js";
+import { randomUUID } from "node:crypto";
+import type { AcpJsonRpcMessage } from "../../types.js";
 import {
-  isLiveState,
-  parseProcStat,
-  scanProcTable,
-  type ProcEntry,
-} from "../../process-tree-reap.js";
-import { appendStreamTextSync, SessionEventWriter } from "../../session/events.js";
-import { resolveSessionRecord } from "../../session/persistence.js";
-import type { AcpJsonRpcMessage, SessionRecord } from "../../types.js";
+  jobsMessage,
+  stopMessage,
+  type JobList,
+  type SessionJobs,
+  type StopCommand,
+  type WorkbenchLook,
+} from "./session-jobs.js";
+import { askWorkbench, type EndingAnswer, type PodState } from "./workbench-call.js";
 import {
-  ENDING_STEP_ENV,
-  ENDING_STEP_LIMIT_S,
-  WORKBENCH_END_SCRIPT,
-} from "./workbench-end-script.js";
+  findWorkbenchClients,
+  isCut,
+  noteConnection,
+  uptimeMs,
+  type Client,
+} from "./workbench-clients.js";
 
 /**
- * brick be6af6a4 — a person's Stop also ends the command the agent waits for in its WORKBENCH.
+ * brick be6af6a4 — a person's Stop also ends the command the agent waits for in its WORKBENCH, and (brick
+ * 43f79392) says what of the agent still runs.
  *
  * On a cancel the harness kills its local `workbench-exec` client. Over the shared ssh connection the
  * remote command gets no signal and runs on, while atrium says "Stopped". So the Stop (and only the Stop:
  * `cancelPrompt` in queue-owner-runtime.ts) notes the session's clients BEFORE the cancel goes out,
  * watches which of them the cancel cuts, and ends exactly those calls in the workbench they ran in
- * (`workbench-end-script.ts`). The turn's idle marker, which is what atrium stamps "Stopped" from, waits
- * for the confirmation, at most `HOLD_MS`.
+ * (`workbench-end-script.ts`). The same call lists what else runs there. The turn's idle marker, which is what
+ * atrium stamps "Stopped" from, waits for both, at most `HOLD_MS`.
+ *
+ * Every accepted Stop writes `acpx/stop` and then `acpx/jobs` into the stream; one that is not confirmed in time
+ * says `checking` and writes both once more when it is settled, at the latest after `GIVE_UP_MS`.
  *
  * Nothing local is ever signalled except this module's own `workbench-exec` child, nothing here throws
- * into the cancel or the turn's end, and no workbench is ever started (`NV_WBX_BROKER_URL`).
- * 🛑 argv and environ of other processes are match-only: never printed or logged.
+ * into the cancel or the turn's end, and no workbench is ever started (`workbench-call.ts`).
  */
 
 const POLL_MS = 50;
-/** How long the turn's idle marker waits for the confirmation, counted from the Stop. */
+/** How long the turn's idle marker waits, counted from the Stop. */
 const HOLD_MS = 6_000;
+/** A look that starts late still gets this: a turn that took 6 s to answer a cancel is no reason not to look. */
+const LEAST_LOOK_MS = 1_500;
 /** How long an unconfirmed ending step is tried again, counted from the Stop. */
 const GIVE_UP_MS = 60_000;
 /** A client still alive this long after the turn's answer is background work. */
 const BACKGROUND_AFTER_MS = 1_000;
-/** A killed client's stdin keeper closes the pipe within ~1 s when only the client itself was killed. */
-const KEEPER_LAG_MS = 1_500;
-const ATTEMPT_MS = 5_000;
 const RETRY_MS = 500;
 const SLOW_RETRY_MS = 2_000;
-const CLOCK_TICK_MS = 10;
-/** A payload ssh this old has its TCP socket, if it opens one at all. */
-const SOCKET_AFTER_MS = 500;
-/** 2222, the workbench's sshd, as `/proc/net/tcp` writes a port. */
-const WORKBENCH_SSH_PORT = ":08AE";
-const CLAUDE_STATE_METHOD = "_claude/sessionState";
-
-type Identity = { pid: number; startTicks: string };
-
-type Client = Identity & {
-  /** The client's own `argv[1]`, absolute. */
-  command: string;
-  /** Its `--seat`, or "" for the session's own. */
-  seat: string;
-  env: NodeJS.ProcessEnv;
-  payload?: Identity;
-  /** When its command was sent to the workbench (`uptimeMs`); the Stop's moment when it was not yet. */
-  sentAt: number;
-  /** Its payload ssh does not share the seat's connection. Undefined: not known (yet), which counts as own. */
-  ownConnection?: boolean;
-  goneSince?: number;
-};
-
-type Answer = { left: number; unknown: number; stuck: string[] };
 
 /** The cut calls of one workbench. */
 type Seat = {
@@ -80,310 +57,23 @@ type Seat = {
   due: boolean;
   busy: boolean;
   nextAt: number;
-  last?: Answer;
+  last?: EndingAnswer;
+  /** The session's own workbench only: what the last attempt saw there. */
+  look?: WorkbenchLook;
 };
 
 export type WorkbenchStop = {
   /** Before the cancel goes out. Sync: one /proc scan. */
   press: () => void;
-  /** No turn (any more) that `settleTurn` could be called for: the check goes on without one. */
-  release: () => void;
-  /** The turn is about to write its idle marker. Holds it, and returns the lines to write before it. */
-  settleTurn: () => Promise<string[]>;
-  /** The outcome lines due now, each returned once. */
-  takeLines: () => string[];
-  /** The owner exits: an open check ends unconfirmed. Returns every line still due. */
-  abandon: () => string[];
+  /** The cancel was not accepted: there was nothing to stop, and nothing is said. */
+  drop: () => void;
+  /** The turn is about to write its idle marker: waits, and writes the lines. Nothing without an open Stop. */
+  settle: () => Promise<void>;
+  /** The same for a Stop no turn will settle; the next press is a Stop of its own at once. */
+  settleWithoutTurn: () => void;
+  /** The owner exits: every Stop that is still open ends unconfirmed. Returns the lines still due. */
+  abandon: () => AcpJsonRpcMessage[];
 };
-
-// ---------------------------------------------------------------------------
-// Local /proc reads (match-only)
-// ---------------------------------------------------------------------------
-
-function readNulList(file: string): string[] {
-  try {
-    return fs.readFileSync(file, "utf8").split("\0").slice(0, -1);
-  } catch {
-    return [];
-  }
-}
-
-function isAlive(id: Identity): boolean {
-  try {
-    const entry = parseProcStat(fs.readFileSync(`/proc/${id.pid}/stat`, "utf8"));
-    return entry !== undefined && entry.startTicks === id.startTicks && isLiveState(entry.state);
-  } catch {
-    return false;
-  }
-}
-
-/** Milliseconds since boot: every time in this module. The clock start ticks are on, and nobody can set it. */
-function uptimeMs(): number {
-  return Number(fs.readFileSync("/proc/uptime", "utf8").split(" ")[0]) * 1_000;
-}
-
-function clientArgv(entry: ProcEntry): string[] | undefined {
-  if (entry.comm !== "bash" || !isLiveState(entry.state)) {
-    return undefined;
-  }
-  const argv = readNulList(`/proc/${entry.pid}/cmdline`);
-  return ["workbench-exec", "workbench"].includes(path.basename(argv[1] ?? "")) ? argv : undefined;
-}
-
-/** The `ssh … bash -s` that carries the command. A preflight's or a broker call's child is not one. */
-function isPayload(entry: ProcEntry): boolean {
-  if (entry.comm !== "ssh" || !isLiveState(entry.state)) {
-    return false;
-  }
-  const argv = readNulList(`/proc/${entry.pid}/cmdline`);
-  return argv.at(-2) === "bash" && argv.at(-1) === "-s";
-}
-
-const VALUE_OPTIONS = new Set(["--env", "--wait", "--size", "--log"]);
-
-/** `--seat X` / `--seat=X` among the client's own options, as `workbench-exec` reads them. */
-export function seatOption(args: readonly string[]): string {
-  let seat = "";
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--" || !arg.startsWith("--")) {
-      break;
-    }
-    if (arg === "--seat") {
-      index += 1;
-      seat = args[index] ?? "";
-    } else if (arg.startsWith("--seat=")) {
-      seat = arg.slice("--seat=".length);
-    } else if (VALUE_OPTIONS.has(arg)) {
-      index += 1;
-    }
-  }
-  return seat;
-}
-
-function hasAncestorIn(
-  entry: ProcEntry,
-  among: ReadonlySet<number>,
-  byPid: ReadonlyMap<number, ProcEntry>,
-): boolean {
-  const seen = new Set<number>();
-  for (let pid = entry.ppid; pid > 1 && !seen.has(pid); pid = byPid.get(pid)?.ppid ?? 0) {
-    if (among.has(pid)) {
-      return true;
-    }
-    seen.add(pid);
-  }
-  return false;
-}
-
-function absoluteCommand(command: string, pid: number): string {
-  return path.isAbsolute(command)
-    ? command
-    : path.resolve(fs.readlinkSync(`/proc/${pid}/cwd`), command);
-}
-
-const FORWARDED_ENV = [
-  "PATH",
-  "HOME",
-  "ACPX_SEAT_URL",
-  "ACPX_WORKBENCH_HOST",
-  "ACPX_WORKBENCH_HOST_TEMPLATE",
-];
-
-function describeClient(
-  entry: ProcEntry,
-  argv: string[],
-  environ: string[],
-  children: ProcEntry[],
-  stopAt: number,
-): Client {
-  const payload = children.find(isPayload);
-  const env: NodeJS.ProcessEnv = {};
-  for (const name of FORWARDED_ENV) {
-    env[name] = environ.find((pair) => pair.startsWith(`${name}=`))?.slice(name.length + 1);
-  }
-  return {
-    pid: entry.pid,
-    startTicks: entry.startTicks,
-    command: absoluteCommand(argv[1], entry.pid),
-    seat: seatOption(argv.slice(2)),
-    env,
-    ...(payload ? { payload: { pid: payload.pid, startTicks: payload.startTicks } } : {}),
-    sentAt: payload ? Number(payload.startTicks) * CLOCK_TICK_MS : stopAt,
-  };
-}
-
-/** This session's live `workbench-exec` clients: one /proc scan. */
-export function findWorkbenchClients(recordId: string, stopAt: number): Client[] {
-  const { byPid } = scanProcTable();
-  const entries = [...byPid.values()];
-  const found = entries.flatMap((entry) => {
-    const argv = clientArgv(entry);
-    const environ = argv ? readNulList(`/proc/${entry.pid}/environ`) : [];
-    return argv && environ.includes(`ACPX_SESSION_RECORD_ID=${recordId}`)
-      ? [{ entry, argv, environ }]
-      : [];
-  });
-  const pids = new Set(found.map(({ entry }) => entry.pid));
-  return found.flatMap(({ entry, argv, environ }) => {
-    if (hasAncestorIn(entry, pids, byPid)) {
-      return []; // the client's own stdin helper
-    }
-    const children = entries.filter((child) => child.ppid === entry.pid);
-    try {
-      return [describeClient(entry, argv, environ, children, stopAt)];
-    } catch {
-      return []; // it ended while it was read
-    }
-  });
-}
-
-/** A payload that started after the scan: read from the client's own child list. */
-function findLatePayload(client: Client): Identity | undefined {
-  try {
-    const pids = fs.readFileSync(`/proc/${client.pid}/task/${client.pid}/children`, "utf8");
-    return pids
-      .split(" ")
-      .filter(Boolean)
-      .map((pid) => parseProcStat(fs.readFileSync(`/proc/${pid}/stat`, "utf8")))
-      .find((entry) => entry !== undefined && isPayload(entry));
-  } catch {
-    return undefined;
-  }
-}
-
-/** Socket inodes of the TCP connections to a workbench's sshd. Throws when they cannot be read. */
-function workbenchSockets(): Set<string> {
-  const tables = ["/proc/net/tcp", "/proc/net/tcp6"].filter((file) => fs.existsSync(file));
-  const rows = tables.flatMap((file) => fs.readFileSync(file, "utf8").split("\n").slice(1));
-  return new Set(
-    rows
-      .map((row) => row.trim().split(/\s+/u))
-      .filter((fields) => fields[2]?.endsWith(WORKBENCH_SSH_PORT))
-      .map((fields) => `socket:[${fields[9]}]`),
-  );
-}
-
-function linkOf(file: string): string {
-  try {
-    return fs.readlinkSync(file);
-  } catch {
-    return ""; // closed meanwhile
-  }
-}
-
-/**
- * Whether a live payload ssh talks TCP itself. ⚠️ "No socket" says nothing about a young one: it opens a moment
- * after the start. Undefined then, and when the process went while it was read.
- */
-function hasOwnConnection(payload: Identity, now: number): boolean | undefined {
-  try {
-    const sockets = workbenchSockets();
-    const fds = `/proc/${payload.pid}/fd`;
-    if (fs.readdirSync(fds).some((fd) => sockets.has(linkOf(`${fds}/${fd}`)))) {
-      return true;
-    }
-    return now - Number(payload.startTicks) * CLOCK_TICK_MS >= SOCKET_AFTER_MS ? false : undefined;
-  } catch {
-    return isAlive(payload) ? true : undefined;
-  }
-}
-
-function noteConnection(client: Client, now: number): void {
-  if (client.payload && !client.ownConnection) {
-    client.ownConnection = hasOwnConnection(client.payload, now) ?? client.ownConnection;
-  }
-}
-
-function isCut(client: Client, now: number): boolean {
-  if (client.payload && !isAlive(client.payload)) {
-    return true;
-  }
-  if (isAlive(client)) {
-    client.payload ??= findLatePayload(client);
-    return false;
-  }
-  client.goneSince ??= now;
-  return client.payload === undefined || now - client.goneSince >= KEEPER_LAG_MS;
-}
-
-// ---------------------------------------------------------------------------
-// The ending step
-// ---------------------------------------------------------------------------
-
-function parseAnswer(stdout: string): Answer | undefined {
-  try {
-    const raw = JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Record<string, unknown>;
-    if (raw.v !== 1 || typeof raw.left !== "number" || typeof raw.unknown !== "number") {
-      return undefined;
-    }
-    const stuck = Array.isArray(raw.stuck) ? raw.stuck.map(String) : [];
-    return {
-      left: raw.left,
-      unknown: raw.unknown,
-      stuck: stuck.filter((id) => /^\d+:\d+$/.test(id)),
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-/** One attempt. `undefined`: the workbench gave no answer. Never rejects. */
-async function runEndingStep(
-  recordId: string,
-  seat: Seat,
-  stopAt: number,
-): Promise<Answer | undefined> {
-  const { client } = seat;
-  const args = [
-    "-s",
-    "KILL",
-    String(ENDING_STEP_LIMIT_S), // for the attempt whose owner exits before `ATTEMPT_MS`
-    client.command,
-    ...(client.seat ? ["--seat", client.seat] : []),
-    "--",
-    "python3",
-    "-c",
-    WORKBENCH_END_SCRIPT,
-    recordId,
-    ((uptimeMs() - seat.sentAt) / 1_000).toFixed(3),
-    ((uptimeMs() - stopAt) / 1_000).toFixed(3),
-    seat.ownConnection ? "1" : "0",
-    ...(seat.last?.stuck ?? []),
-  ];
-  return await new Promise((resolve) => {
-    const child = spawn("timeout", args, {
-      cwd: "/workspace",
-      detached: true, // its own process group, so a timeout takes the whole client
-      stdio: ["ignore", "pipe", "ignore"],
-      // The broker is out of reach on purpose: this may use a live workbench, never start one.
-      env: { ...client.env, NV_WBX_BROKER_URL: "http://127.0.0.1:9", [ENDING_STEP_ENV]: "1" },
-    });
-    let stdout = "";
-    const timer = setTimeout(() => {
-      try {
-        process.kill(-(child.pid ?? Number.NaN), "SIGKILL");
-      } catch {
-        // already gone
-      }
-      child.stdout.destroy();
-      resolve(undefined);
-    }, ATTEMPT_MS);
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
-    child.once("error", () => {
-      clearTimeout(timer);
-      resolve(undefined);
-    });
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      resolve(code === 0 ? parseAnswer(stdout) : undefined);
-    });
-  });
-}
-
-// ---------------------------------------------------------------------------
-// One Stop
-// ---------------------------------------------------------------------------
 
 function pause(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -391,28 +81,42 @@ function pause(ms: number): Promise<void> {
   });
 }
 
+function isClean(answer: EndingAnswer | undefined): boolean {
+  return answer !== undefined && answer.left + answer.unknown === 0;
+}
+
+function noAnswer(seat: Seat): EndingAnswer {
+  return { left: 0, unknown: 0, stuck: seat.last?.stuck ?? [] };
+}
+
 class StopCheck {
+  private readonly stopId = randomUUID();
   private readonly open: Client[] = [];
   private readonly seats = new Map<string, Seat>();
+  private readonly podAtStop: Promise<PodState>;
   private answeredAt: number | undefined;
   private running = false;
-  private abandoned = false;
-  /** The person was told it is not confirmed, so the outcome is owed to them. */
-  private warned = false;
+  private closed = false;
+  private label: string | undefined;
+  private wakeOutcome: () => void = () => {};
+  private readonly outcome = new Promise<void>((resolve) => (this.wakeOutcome = resolve));
 
   constructor(
     private readonly recordId: string,
     private stopAt: number,
-    private readonly say: (line: string) => void,
-  ) {}
+    private readonly jobs: SessionJobs,
+  ) {
+    this.podAtStop = jobs.pod();
+  }
 
   /** A press adds what it found; a second one while the first is open is the same Stop. */
-  add(clients: Client[], stopAt: number): void {
+  add(clients: Client[], stopAt: number, label: string | undefined): void {
     const known = new Set(this.open.map((client) => client.pid));
     const fresh = clients.filter((client) => !known.has(client.pid));
     if (fresh.length === 0) {
       return;
     }
+    this.label ??= label ?? fresh.find((client) => client.name)?.name;
     this.open.push(...fresh);
     this.stopAt = stopAt;
     if (!this.running) {
@@ -421,72 +125,101 @@ class StopCheck {
     }
   }
 
-  get confirmed(): boolean {
+  private get confirmed(): boolean {
     return this.open.length === 0 && [...this.seats.values()].every((seat) => !seat.due);
   }
 
-  /** Waits for the confirmation, at most `HOLD_MS` after the Stop. Returns the warning if it did not come. */
-  async holdTurnEnd(): Promise<string | undefined> {
-    this.answered();
+  /** Both lines, once more when it was not confirmed the first time. `write` may be called after the return. */
+  async settle(write: (messages: AcpJsonRpcMessage[]) => Promise<void>): Promise<void> {
+    await this.holdTurnEnd();
+    const over = this.confirmed || !this.running; // the minute can be over before the turn is
+    const state = this.confirmed ? "ended" : over ? "not-confirmed" : "checking";
+    const command = this.command(state);
+    const list = await this.list();
+    if (this.closed) {
+      return; // the owner's exit has said it
+    }
+    this.closed = over;
+    await write(this.lines(command, list));
+    if (!over) {
+      void this.follow(write);
+    }
+  }
+
+  private async holdTurnEnd(): Promise<void> {
+    this.answeredAt ??= uptimeMs();
     while (!this.confirmed && uptimeMs() < this.stopAt + HOLD_MS) {
       await pause(POLL_MS);
     }
-    if (this.confirmed) {
-      return undefined;
+  }
+
+  private async follow(write: (messages: AcpJsonRpcMessage[]) => Promise<void>): Promise<void> {
+    await this.outcome;
+    const command = this.command(this.confirmed ? "ended" : "not-confirmed");
+    const list = await this.list();
+    if (!this.closed) {
+      this.closed = true;
+      await write(this.lines(command, list));
     }
-    this.warned = true;
-    if (!this.running) {
-      this.say(this.outcomeLine()); // the minute was over before the turn was
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  drop(): void {
+    this.closed = true;
+  }
+
+  /** Synchronous: a signal handler calls it. Nothing can be asked any more. */
+  abandon(): AcpJsonRpcMessage[] {
+    if (this.closed) {
+      return [];
     }
-    return this.warning();
-  }
-
-  /** The turn is over. */
-  answered(): void {
-    this.answeredAt ??= uptimeMs();
-  }
-
-  get isRunning(): boolean {
-    return this.running;
-  }
-
-  abandon(): void {
-    this.abandoned = true;
-    this.warned ||= this.running && !this.confirmed;
+    this.closed = true;
+    const command = this.command(this.confirmed ? "ended" : "not-confirmed");
     this.finish();
+    return this.lines(command, this.jobs.unknown());
   }
 
-  /** Why it is not confirmed, by the last attempts: as the warning says it, and as the last line does. */
-  private reason(): { warning: string; last: string } {
+  private lines(command: StopCommand | null, list: JobList): AcpJsonRpcMessage[] {
+    return [stopMessage(this.recordId, this.stopId, command), jobsMessage(this.recordId, list)];
+  }
+
+  private command(state: StopCommand["state"]): StopCommand | null {
+    if (this.seats.size === 0 && this.open.length === 0) {
+      return null;
+    }
+    const label = this.label ? { label: this.label } : {};
+    return state === "ended" ? { state, ...label } : { state, ...label, reason: this.reason() };
+  }
+
+  /** Why it is not confirmed, by the last attempts. */
+  private reason(): "left" | "unsure" | "no-answer" {
     const due = [...this.seats.values()].filter((seat) => seat.due);
-    const left = due.reduce((sum, seat) => sum + (seat.last?.left ?? 0), 0);
-    if (left > 0) {
-      const why = `${left} of its processes did not end.`;
-      return { warning: why, last: why };
+    if (due.some((seat) => (seat.last?.left ?? 0) > 0)) {
+      return "left";
     }
-    if (due.some((seat) => (seat.last?.unknown ?? 0) > 0)) {
-      return {
-        warning: "It could not be told whose process it is.",
-        last: "it cannot be told whose process it is.",
-      };
-    }
-    return { warning: "Its workbench did not answer.", last: "the workbench does not answer." };
+    return due.some((seat) => (seat.last?.unknown ?? 0) > 0) ? "unsure" : "no-answer";
   }
 
-  private outcomeLine(): string {
-    return this.confirmed ? "The command has ended." : `Still not confirmed: ${this.reason().last}`;
+  /** What the last ending step saw, or a look of its own when none ran in the session's workbench. */
+  private async list(): Promise<JobList> {
+    const own = [...this.seats.values()].find((seat) => this.isOwn(seat));
+    const limitMs = Math.max(LEAST_LOOK_MS, this.stopAt + HOLD_MS - uptimeMs());
+    try {
+      return await this.jobs.compose(own?.look ?? (await this.jobs.look(this.podAtStop, limitMs)));
+    } catch {
+      return this.jobs.unknown();
+    }
   }
 
-  private warning(): string {
-    return (
-      `⚠️ **The agent is stopped, but a command it was running may still be going.** ${this.reason().warning} ` +
-      "This is checked again for one minute. To be sure, tell the agent to run `workbench-exec --reset`: " +
-      "that ends everything in its workbench, also jobs you want to keep."
-    );
+  private isOwn(seat: Seat): boolean {
+    return ["", this.jobs.seatId].includes(seat.client.seat.toLowerCase());
   }
 
   private async watch(): Promise<void> {
-    while (!this.confirmed && !this.abandoned && !this.isOver(uptimeMs())) {
+    while (!this.confirmed && !this.closed && !this.isOver(uptimeMs())) {
       this.step(uptimeMs());
       await pause(POLL_MS);
     }
@@ -545,15 +278,40 @@ class StopCheck {
     seat.busy = true;
     // `addCut` sets it back to 0: the mark of a client cut while this attempt runs.
     seat.nextAt = Number.POSITIVE_INFINITY;
-    const answer = await runEndingStep(this.recordId, seat, this.stopAt).catch(() => undefined);
+    const { answer, look } = await this.ask(seat);
+    if (this.isOwn(seat)) {
+      seat.look = look;
+    }
     // No answer: keep what an earlier one left, the next attempt must still look for it.
-    seat.last = answer ?? { left: 0, unknown: 0, stuck: seat.last?.stuck ?? [] };
-    const clean = answer !== undefined && answer.left + answer.unknown === 0;
+    seat.last = answer ?? noAnswer(seat);
+    const clean = look.state === "none" || isClean(answer);
     const moreCut = seat.nextAt === 0;
     seat.due = !clean || moreCut;
     const retryMs = uptimeMs() < this.stopAt + HOLD_MS ? RETRY_MS : SLOW_RETRY_MS;
     seat.nextAt = moreCut ? 0 : uptimeMs() + retryMs;
     seat.busy = false;
+  }
+
+  /** Ends the cut calls of one workbench, and lists what else runs there if it is the session's own. */
+  private async ask(seat: Seat): Promise<{ answer?: EndingAnswer; look: WorkbenchLook }> {
+    const isOwn = this.isOwn(seat);
+    const ending = {
+      recordId: this.recordId,
+      sentAgoMs: uptimeMs() - seat.sentAt,
+      stopAgoMs: uptimeMs() - this.stopAt,
+      ownConnection: seat.ownConnection,
+      stuck: seat.last?.stuck ?? [],
+    };
+    const jobs = isOwn ? this.jobs.request() : undefined;
+    const said = await askWorkbench(seat.client, { ending, jobs }).catch(() => undefined);
+    if (said) {
+      const look: WorkbenchLook = said.jobs
+        ? { state: "answered", jobs: said.jobs }
+        : { state: "no-answer" };
+      return { answer: said.ending, look };
+    }
+    // Only the API server can say that a workbench that gives no answer is gone, and its command with it.
+    return { look: isOwn ? await this.jobs.whyNoAnswer() : { state: "no-answer" } };
   }
 
   private finish(): void {
@@ -568,36 +326,29 @@ class StopCheck {
           `${Math.round(uptimeMs() - this.stopAt)} ms after the stop\n`,
       );
     }
-    if (this.warned) {
-      this.say(this.outcomeLine());
-    }
+    this.wakeOutcome();
   }
 }
 
 export function createWorkbenchStop(params: {
   recordId: string;
+  jobs: SessionJobs;
   /** Pids proven to belong to the session's live background tasks. */
   backgroundPids: () => ReadonlySet<number>;
-  /** An outcome line is due: `takeLines`. */
-  onLine: () => void;
+  /** What the agent calls the command it waits for. */
+  commandLabel: () => string | undefined;
+  /** Into the session's stream. Never rejects. */
+  write: (messages: AcpJsonRpcMessage[]) => Promise<void>;
 }): WorkbenchStop {
   let current: StopCheck | undefined;
   const checks = new Set<StopCheck>();
-  const lines: string[] = [];
-  let exiting = false;
-  const say = (line: string) => {
-    lines.push(line);
-    if (!exiting) {
-      params.onLine();
-    }
+
+  const waitedFor = (stopAt: number): Client[] => {
+    const clients = findWorkbenchClients(params.recordId, stopAt);
+    const background = clients.length > 0 ? params.backgroundPids() : new Set<number>();
+    return clients.filter((client) => !background.has(client.pid));
   };
-  const forgetFinished = () => {
-    for (const check of checks) {
-      if (!check.isRunning) {
-        checks.delete(check);
-      }
-    }
-  };
+
   return {
     press: () => {
       if (process.platform !== "linux") {
@@ -605,19 +356,14 @@ export function createWorkbenchStop(params: {
       }
       try {
         const stopAt = uptimeMs();
-        const clients = findWorkbenchClients(params.recordId, stopAt);
-        if (clients.length === 0) {
-          return;
+        for (const check of checks) {
+          if (check.isClosed) {
+            checks.delete(check);
+          }
         }
-        const background = params.backgroundPids();
-        const waitedFor = clients.filter((client) => !background.has(client.pid));
-        if (waitedFor.length === 0) {
-          return;
-        }
-        current ??= new StopCheck(params.recordId, stopAt, say);
-        forgetFinished();
+        current ??= new StopCheck(params.recordId, stopAt, params.jobs);
         checks.add(current);
-        current.add(waitedFor, stopAt);
+        current.add(waitedFor(stopAt), stopAt, params.commandLabel());
       } catch (error) {
         process.stderr.write(
           `[acpx] stop: could not look for workbench commands of session ${params.recordId}: ` +
@@ -625,117 +371,22 @@ export function createWorkbenchStop(params: {
         );
       }
     },
-    release: () => {
-      current?.answered();
+    drop: () => {
+      current?.drop();
       current = undefined;
     },
-    settleTurn: async () => {
-      const check = current;
-      const warning = await check?.holdTurnEnd().catch(() => undefined);
+    settle: async () => {
+      const check = current; // stays the current one meanwhile: a second click is the same Stop
+      await check?.settle(params.write).catch(() => {});
       if (current === check) {
         current = undefined;
       }
-      const due = lines.splice(0);
-      return warning === undefined ? due : [warning, ...due];
     },
-    takeLines: () => lines.splice(0),
-    abandon: () => {
-      exiting = true;
-      for (const check of checks) {
-        check.abandon();
-      }
-      return lines.splice(0);
+    settleWithoutTurn: () => {
+      const check = current;
+      current = undefined;
+      void check?.settle(params.write).catch(() => {});
     },
+    abandon: () => [...checks].flatMap((check) => check.abandon()),
   };
-}
-
-/** A line of acpx's own on the agent's text channel, as a paragraph of its own. */
-export function stopLineUpdate(acpSessionId: string, line: string): SessionNotification {
-  return {
-    sessionId: acpSessionId,
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: `\n\n${line}\n\n` },
-    },
-  };
-}
-
-export function stopLineMessage(update: SessionNotification): AcpJsonRpcMessage {
-  return { jsonrpc: "2.0", method: "session/update", params: update } as AcpJsonRpcMessage;
-}
-
-type StopLineSession = Pick<SessionRecord, "agentCommand" | "acpSessionId">;
-
-/**
- * The stream lines between turns. ⚠️ THE STATE LINE STANDS FIRST, for a Claude agent: atrium reads agent text
- * after an idle marker as the agent working on its own, unless the stream says since that marker that its state
- * is idle, and the Claude adapter says so only when its state changes. After the text, the page would flicker.
- */
-function betweenTurnsMessages(
-  session: StopLineSession,
-  lines: string[],
-  agentWorks = false,
-): AcpJsonRpcMessage[] {
-  const texts = lines.map((line) => stopLineMessage(stopLineUpdate(session.acpSessionId, line)));
-  if (agentWorks || harnessIdForAgentCommand(session.agentCommand) !== "claude") {
-    return texts;
-  }
-  const params = { sessionId: session.acpSessionId, at: new Date().toISOString(), state: "idle" };
-  return [{ jsonrpc: "2.0", method: CLAUDE_STATE_METHOD, params } as AcpJsonRpcMessage, ...texts];
-}
-
-/** The agent's own state line, if `message` is one. */
-export function claudeStateOf(message: AcpJsonRpcMessage): unknown {
-  const { method, params } = message as { method?: unknown; params?: { state?: unknown } };
-  return method === CLAUDE_STATE_METHOD ? params?.state : undefined;
-}
-
-/**
- * Between turns: records the lines in `record`'s conversation; returns them for its stream. `agentWorks`: the
- * agent has said since the turn's end that it runs again, on its own.
- * ⚠️ AN ENTRY OF THEIR OWN, not the agent's last text: that entry is in the messages log already, and a boundary
- * write appends only entries it has not logged, so an addition to it never reaches the file.
- */
-export function recordStopLines(
-  record: SessionRecord,
-  lines: string[],
-  agentWorks = false,
-): AcpJsonRpcMessage[] {
-  record.messages.push({
-    Agent: { content: lines.map((line) => ({ Text: line })), tool_results: {} },
-  });
-  record.updated_at = new Date().toISOString();
-  return betweenTurnsMessages(record, lines, agentWorks);
-}
-
-/** Outside any writer that is open: the owner's exit. */
-export async function appendStopLines(sessionId: string, lines: string[]): Promise<void> {
-  if (lines.length === 0) {
-    return;
-  }
-  const record = await resolveSessionRecord(sessionId);
-  const messages = recordStopLines(record, lines);
-  const writer = await SessionEventWriter.open(record);
-  await writer.appendMessages(messages, { checkpoint: false });
-  await writer.close({ checkpoint: true });
-}
-
-/** From a signal handler: the stream only, nothing asynchronous runs there. Never throws. */
-export function appendStopLinesSync(
-  sessionId: string,
-  session: StopLineSession,
-  lines: string[],
-): void {
-  if (lines.length === 0) {
-    return;
-  }
-  try {
-    const messages = betweenTurnsMessages(session, lines);
-    appendStreamTextSync(
-      sessionId,
-      messages.map((message) => `${JSON.stringify(message)}\n`).join(""),
-    );
-  } catch {
-    // never throw from a signal handler
-  }
 }

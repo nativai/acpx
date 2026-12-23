@@ -1811,6 +1811,7 @@ class MockAgent implements Agent {
   }
 
   async cancel(params: { sessionId: SessionId }): Promise<void> {
+    this.endOwnTurn?.();
     const session = this.sessions.get(params.sessionId);
     if (this.options.parkConcurrentPrompts) {
       this.recordOperation({ method: "session/cancel", sessionId: params.sessionId });
@@ -2099,6 +2100,29 @@ class MockAgent implements Agent {
     return `${output}\n${spec.say}`;
   }
 
+  // brick 43f79392 — `wake-after <ms> [sleep]`: a turn the agent starts by itself, `<ms>` from now, with the state
+  // lines the Claude adapter sends around one. It ends after 6 s, or at once when it is cancelled.
+  private endOwnTurn: (() => void) | undefined;
+
+  private wakeAfter(sessionId: SessionId, ms: number): void {
+    const say = (state: string) =>
+      void this.connection
+        .extNotification("_claude/sessionState", { sessionId, at: new Date().toISOString(), state })
+        .catch(() => {});
+    setTimeout(() => {
+      say("running");
+      const timer = setTimeout(() => {
+        void this.sendAssistantMessage(sessionId, "OWN-TURN-DONE");
+        this.endOwnTurn?.();
+      }, 6_000);
+      this.endOwnTurn = () => {
+        clearTimeout(timer);
+        this.endOwnTurn = undefined;
+        say("idle");
+      };
+    }, ms);
+  }
+
   // brick be6af6a4 — `tool-shell <command>`: the command as Claude Code's Bash tool runs it, in a group of its
   // own that a cancel kills whole.
   private async runToolShell(command: string, signal: AbortSignal): Promise<string> {
@@ -2147,6 +2171,14 @@ class MockAgent implements Agent {
 
     if (text.startsWith("tool-shell ")) {
       return await this.runToolShell(text.slice("tool-shell ".length), signal);
+    }
+    if (text.startsWith("wake-after ")) {
+      const [ms, then] = text.slice("wake-after ".length).split(" ");
+      this.wakeAfter(sessionId, Number(ms));
+      if (then === "sleep") {
+        await sleepWithCancel(30_000, signal);
+      }
+      return "asleep again";
     }
     if (text.startsWith("bg-task ")) {
       return await this.startBackgroundTask(sessionId, text.slice("bg-task ".length));

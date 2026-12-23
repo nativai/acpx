@@ -29,6 +29,7 @@ import type {
   BackgroundTaskSource,
   LiveBackgroundTask,
 } from "../session/background-task-tracker.js";
+import { JOB_ID, type EndJobsResult } from "../session/session-jobs.js";
 
 type QueueSessionOptions = NonNullable<AcpClientOptions["sessionOptions"]>;
 
@@ -183,6 +184,14 @@ export type QueueQueryBackgroundTasksRequest = {
   ownerGeneration?: number;
 };
 
+// brick 43f79392 — what of the agent still runs. With `jobIds`: end those first (a person's End).
+export type QueueSessionJobsRequest = {
+  type: "session_jobs";
+  requestId: string;
+  ownerGeneration?: number;
+  jobIds?: string[];
+};
+
 // D1 (brick://53437107) — the close-drain barrier's control verb. Asks a live
 // owner to quiesce (reject new submissions from that instant) and terminalize
 // everything it holds but has NOT handed to the agent, WITHOUT injecting any of
@@ -247,6 +256,7 @@ export type QueueRequest =
   | QueueCloseSessionRequest
   | QueueQueryActiveTurnRequest
   | QueueQueryBackgroundTasksRequest
+  | QueueSessionJobsRequest
   | QueueDrainDeliveriesRequest
   | QueueScheduleCloseRequest
   | QueueBindSettingsRequest;
@@ -339,6 +349,12 @@ export type QueueOwnerActiveTurnResultMessage = {
   active: boolean;
 };
 
+export type QueueOwnerSessionJobsResultMessage = {
+  type: "session_jobs_result";
+  requestId: string;
+  ownerGeneration?: number;
+} & EndJobsResult;
+
 export type QueueOwnerBackgroundTasksResultMessage = {
   type: "query_background_tasks_result";
   requestId: string;
@@ -425,6 +441,7 @@ export type QueueOwnerMessage =
   | QueueOwnerCloseSessionResultMessage
   | QueueOwnerActiveTurnResultMessage
   | QueueOwnerBackgroundTasksResultMessage
+  | QueueOwnerSessionJobsResultMessage
   | QueueOwnerDrainResultMessage
   | QueueOwnerScheduleCloseResultMessage
   | QueueOwnerBindSettingsResultMessage
@@ -733,6 +750,8 @@ function parseTypedQueueRequest(
       return parseScheduleCloseRequest(request, context);
     case "bind_settings":
       return parseBindSettingsRequest(request, context);
+    case "session_jobs":
+      return parseSessionJobsRequest(request, context);
     default:
       return parsePayloadlessQueueRequest(request.type, context);
   }
@@ -1100,6 +1119,44 @@ function parseBindSettingsRequest(
   };
 }
 
+function parseSessionJobsRequest(
+  request: Record<string, unknown>,
+  context: QueueRequestContext,
+): QueueSessionJobsRequest | null {
+  const { jobIds } = request;
+  if (jobIds !== undefined && !(Array.isArray(jobIds) && jobIds.every(isJobId))) {
+    return null;
+  }
+  return {
+    type: "session_jobs",
+    requestId: context.requestId,
+    ownerGeneration: context.ownerGeneration,
+    ...(jobIds === undefined ? {} : { jobIds: jobIds as string[] }),
+  };
+}
+
+function isJobId(value: unknown): boolean {
+  return typeof value === "string" && JOB_ID.test(value);
+}
+
+function parseSessionJobsResultOwnerMessage(
+  message: Record<string, unknown>,
+  context: QueueOwnerMessageContext,
+): QueueOwnerSessionJobsResultMessage | null {
+  const jobs = asRecord(message.jobs);
+  if (!Array.isArray(message.results) || !jobs || !Array.isArray(jobs.jobs)) {
+    return null;
+  }
+  // Written by the owner of the same session a moment ago: carried, not rebuilt field by field.
+  const { results } = message as unknown as EndJobsResult;
+  return {
+    type: "session_jobs_result",
+    ...context,
+    results,
+    jobs: jobs as unknown as EndJobsResult["jobs"],
+  };
+}
+
 function parseSetConfigOptionRequest(
   request: Record<string, unknown>,
   context: QueueRequestContext,
@@ -1244,6 +1301,7 @@ const QUEUE_OWNER_MESSAGE_PARSERS: Record<string, QueueOwnerMessageParser> = {
   drain_deliveries_result: parseDrainResultOwnerMessage,
   schedule_close_result: parseScheduleCloseResultOwnerMessage,
   bind_settings_result: parseBindSettingsResultOwnerMessage,
+  session_jobs_result: parseSessionJobsResultOwnerMessage,
   error: parseErrorOwnerMessage,
 };
 

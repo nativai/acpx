@@ -26,9 +26,14 @@ import {
   sessionOptionsFromRecord,
   type SessionAgentOptions,
 } from "../../runtime/engine/session-options.js";
+import { armBackgroundTaskNotice } from "../../session/background-task-notices.js";
 import { applyConfigOptionsToRecord } from "../../session/config-options.js";
 import { applyDepthAsMode } from "../../session/depth-application.js";
-import { SessionEventWriter } from "../../session/events.js";
+import {
+  appendStreamText,
+  appendStreamTextSync,
+  SessionEventWriter,
+} from "../../session/events.js";
 import { mergeLatestDurableAcpxPreferences } from "../../session/mode-preference.js";
 import { advertisedDepthLadderFromConfigOptions } from "../../session/model-application.js";
 import {
@@ -89,6 +94,7 @@ import type { BindSettingsConsent } from "../queue/messages.js";
 import { QueueOwnerTurnController } from "../queue/owner-turn-controller.js";
 import { terminalizeAbsorbedDeliveriesOnOwnerExit } from "./absorbed-delivery-registry.js";
 import { createBackgroundTaskTracker, type LiveBackgroundTask } from "./background-task-tracker.js";
+import { createCommandLabels } from "./command-labels.js";
 import {
   DEFAULT_QUEUE_OWNER_TTL_MS,
   normalizeOwnerIdleReleaseMs,
@@ -96,6 +102,7 @@ import {
   normalizeQueueOwnerTtlMs,
   type SessionSendOptions,
 } from "./contracts.js";
+import { createOwnTurnHold } from "./own-turn-hold.js";
 import { reapTranscriptsAtOwnerExit, type OwnerExitKind } from "./owner-exit-transcript-reap.js";
 import {
   createOwnerSettingsBinder,
@@ -137,6 +144,12 @@ import {
   runQueuedTask,
   type SharedClientRebindReason,
 } from "./runtime.js";
+import {
+  createSessionJobs,
+  endedByPersonNotice,
+  jobsMessage,
+  type EndJobsResult,
+} from "./session-jobs.js";
 import { settleFinishingSubagents } from "./subagent-finish.js";
 import {
   releaseConfigDirOnTerminalClose,
@@ -144,13 +157,7 @@ import {
   writeTerminalCloseRecord,
 } from "./terminal-close.js";
 import { createSendWakeGate, type SendWakeGate } from "./wake-gate.js";
-import {
-  appendStopLines,
-  appendStopLinesSync,
-  claudeStateOf,
-  createWorkbenchStop,
-  recordStopLines,
-} from "./workbench-stop.js";
+import { createWorkbenchStop } from "./workbench-stop.js";
 
 // Wall-clock budget for a cold-respawn owner startup, shared across all re-spawn
 // attempts. It is a TIME bound, not a poll count: once the owner's lease exists a
@@ -1543,11 +1550,6 @@ function sharedClientRebuildFailedLine(
 
 type IdleStreamDrain = {
   stop: () => Promise<void>;
-  /**
-   * brick be6af6a4 — writes a Stop's outcome lines into the stream and the conversation. Does nothing (false)
-   * once the drain has stopped: then a turn is about to take them, or the owner's exit writes them.
-   */
-  writeStopLines: (take: () => string[]) => Promise<boolean>;
 };
 
 // eslint-disable-next-line complexity -- fork integration function; intentionally over budget, refactor would risk verified merge semantics
@@ -1667,14 +1669,51 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     getAcpSessionId: () => backgroundTasks.acpSessionId() ?? sessionRecord.acpSessionId,
   });
   taskReaper = ownerTaskReaper;
+  // brick 43f79392 — a person's Stop, and what of this agent still runs. The lines go straight into the stream, like
+  // the chip-clearing one of the reaper: no turn and no drain has to be open for them.
+  const commandLabels = createCommandLabels();
+  const streamLines = (messages: AcpJsonRpcMessage[]): string =>
+    messages.map((message) => `${JSON.stringify(message)}\n`).join("");
+  const writeStreamLines = async (messages: AcpJsonRpcMessage[]): Promise<void> => {
+    if (messages.length > 0) {
+      await appendStreamText(sessionRecord.acpxRecordId, streamLines(messages)).catch(() => {});
+    }
+  };
+  const sessionJobs = createSessionJobs({
+    recordId: sessionRecord.acpxRecordId,
+    seatId: (sessionRecord.seatId ?? sessionRecord.acpxRecordId).toLowerCase(),
+    shellSeen: harnessIdForAgentCommand(sessionRecord.agentCommand) === "claude",
+    ownerPid: process.pid,
+    tasks: () => backgroundTasks.list().tasks,
+    snapshot: ownerTaskReaper.snapshot,
+    labels: commandLabels,
+  });
   const workbenchStop = createWorkbenchStop({
     recordId: sessionRecord.acpxRecordId,
+    jobs: sessionJobs,
     backgroundPids: () => new Set(ownerTaskReaper.snapshot().members.map(({ pid }) => pid)),
-    onLine: () => void idleDrain?.writeStopLines(workbenchStop.takeLines),
+    commandLabel: commandLabels.running,
+    write: writeStreamLines,
   });
-  stopLinesOnSignal = () =>
-    appendStopLinesSync(sessionRecord.acpxRecordId, sessionRecord, workbenchStop.abandon());
-  const observeBackgroundTasks = (message: unknown) => backgroundTasks.observe("inbound", message);
+  stopLinesOnSignal = () => {
+    try {
+      const due = workbenchStop.abandon();
+      if (due.length > 0) {
+        appendStreamTextSync(sessionRecord.acpxRecordId, streamLines(due));
+      }
+    } catch {
+      // never throw from a signal handler
+    }
+  };
+  const ownTurns = createOwnTurnHold({
+    turnRuns: () => turnController.hasActiveTurn(),
+    cut: async (acpSessionId) => await sharedClient.cancelOwnTurn(acpSessionId),
+  });
+  const observeBackgroundTasks = (message: unknown) => {
+    backgroundTasks.observe("inbound", message);
+    commandLabels.observe(message);
+    ownTurns.observe(message);
+  };
   let stopObservingBackgroundTasks = sharedClient.observeInbound(observeBackgroundTasks);
   let recycleReason: string | undefined;
   // brick ad6ba1c2 — named in the owner.log reap line of the graceful exit.
@@ -1847,12 +1886,37 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
 
   const runPromptTurn = async <T>(run: () => Promise<T>): Promise<T> => {
     turnController.beginTurn();
+    ownTurns.promptTaken();
     try {
       return await run();
     } finally {
       turnController.endTurn();
-      workbenchStop.release();
+      workbenchStop.settleWithoutTurn(); // only for a Stop the turn itself never came to settle
     }
+  };
+
+  // brick 43f79392 — `acpx jobs list` (no ids) and `acpx jobs end`, one after the other. An End holds the agent
+  // BEFORE it ends anything: Claude Code wakes the agent within 0.1 s of a killed background task.
+  let jobsLane: Promise<unknown> = Promise.resolve();
+  const runJobs = async (ids: string[] | undefined): Promise<EndJobsResult> => {
+    const run = async (): Promise<EndJobsResult> => {
+      if (ids === undefined) {
+        return { results: [], jobs: await sessionJobs.list() };
+      }
+      if (!turnController.hasActiveTurn() && !ownTurns.running()) {
+        ownTurns.hold();
+      }
+      const { endedLabels, ...result } = await sessionJobs.end(ids);
+      if (endedLabels.length > 0) {
+        armBackgroundTaskNotice(sessionRecord.acpxRecordId, endedByPersonNotice(endedLabels));
+      }
+      return result;
+    };
+    const mine = jobsLane.then(run);
+    jobsLane = mine.catch(() => {});
+    const result = await mine;
+    await writeStreamLines([jobsMessage(sessionRecord.acpxRecordId, result.jobs)]);
+    return result;
   };
 
   // brick://0c593c10 — the closed-record exception to the background-task hold.
@@ -1917,20 +1981,33 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         cancelPrompt: async () => {
           // brick be6af6a4 — a person's Stop, and nothing else, also ends the command the agent waits for in
           // its workbench. Noted before the cancel goes out: after it the clients are gone.
-          if (turnController.hasActiveTurn()) {
-            workbenchStop.press();
-          }
-          const accepted = await turnController.requestCancel();
-          if (!accepted) {
-            workbenchStop.release();
+          const turnRuns = turnController.hasActiveTurn();
+          if (!turnRuns && !ownTurns.running()) {
             return false;
           }
-          await applyPendingCancel();
+          workbenchStop.press();
+          const accepted = turnRuns
+            ? await turnController.requestCancel()
+            : await ownTurns.cutNow().then(
+                () => true,
+                () => false,
+              );
+          if (!accepted) {
+            workbenchStop.drop();
+            return false;
+          }
+          ownTurns.hold();
+          if (turnRuns) {
+            await applyPendingCancel();
+          } else {
+            workbenchStop.settleWithoutTurn();
+          }
           return true;
         },
+        sessionJobs: async (ids) => await runJobs(ids),
         closeSession: async (timeoutMs?: number) => {
           // brick be6af6a4 — the closer's SIGTERM follows, and nothing asynchronous runs after that.
-          await idleDrain?.writeStopLines(workbenchStop.abandon).catch(() => false);
+          await writeStreamLines(workbenchStop.abandon());
           return await closeActiveBackendSession(timeoutMs);
         },
         setSessionMode: async (modeId: string, timeoutMs?: number) => {
@@ -2014,8 +2091,6 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     // notifications sent by the adapter background reader between prompts).
     const startIdleStreamDrain = async (): Promise<IdleStreamDrain> => {
       let active = true;
-      // The agent said since the last turn that it runs again, on its own.
-      let agentWorks = false;
       const pendingIdle: AcpJsonRpcMessage[] = [];
       const pendingSubagent = new Map<string, AcpJsonRpcMessage[]>();
       const subagentWriters = new Map<string, SessionEventWriter>();
@@ -2096,10 +2171,6 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
             lastIdleDrainActivityAt = Date.now();
           }
           pendingIdle.push(message);
-          const claudeState = claudeStateOf(message);
-          if (claudeState !== undefined) {
-            agentWorks = claudeState === "running";
-          }
 
           const msg = message as Record<string, unknown>;
           if (msg.method === "session/update") {
@@ -2147,28 +2218,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         );
       };
 
-      // brick be6af6a4 — the outcome of a Stop that was not confirmed at the turn's end. No turn runs, so it
-      // goes out here; while one runs its lines wait for `settleTurn`. Not agent activity: no idle clock moves.
-      const writeStopLines = async (take: () => string[]): Promise<boolean> => {
-        if (!active) {
-          return false;
-        }
-        const lines = take();
-        if (lines.length === 0) {
-          return true;
-        }
-        pendingIdle.push(...recordStopLines(idleRecord, lines, agentWorks));
-        await flushIdlePending();
-        await overlayDurablePreferences();
-        if (active) {
-          await writeSessionRecordAtBoundary(idleRecord).catch(() => {}); // otherwise `stop` writes it
-        }
-        return true;
-      };
-      void writeStopLines(workbenchStop.takeLines);
-
       return {
-        writeStopLines,
         stop: async () => {
           if (!active) {
             return;
@@ -2430,7 +2480,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
               settingsBindingDiffers: async (record) => await preTurnSettingsCheck(record),
               onClientAvailable: setActiveController,
               onClientClosed: clearActiveController,
-              settleStoppedCommands: workbenchStop.settleTurn,
+              settleStoppedCommands: workbenchStop.settle,
               onPromptActive: async () => {
                 turnController.markPromptActive();
                 await applyPendingCancel();
@@ -2646,7 +2696,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     // the lease, and only then are they removed.
     await idleDrain?.stop().catch(() => {});
     // brick be6af6a4 — a Stop's check that is still open ends here: the person gets its outcome line.
-    await appendStopLines(options.sessionId, workbenchStop.abandon()).catch(() => {});
+    await writeStreamLines(workbenchStop.abandon());
     await closeQueueOwnerRuntime({
       lease,
       owner,

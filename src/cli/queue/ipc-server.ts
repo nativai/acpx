@@ -26,6 +26,7 @@ import type {
   BackgroundTaskAnswer,
   LiveBackgroundTask,
 } from "../session/background-task-tracker.js";
+import type { EndJobsResult } from "../session/session-jobs.js";
 import { wasMessageAcceptedByAnotherCopy } from "./accepted-message-ids.js";
 import {
   CONSUMED_CUT_BY_SESSION_CLOSE,
@@ -450,6 +451,8 @@ export type QueueOwnerControlHandlers = {
   queryActiveTurn: () => boolean;
   /** brick ad6ba1c2 (Contract C4): the live background tasks, read-only. Optional: test owners omit it. */
   queryBackgroundTasks?: () => BackgroundTaskAnswer;
+  /** brick 43f79392: what still runs; with ids, ends those first. Optional: test owners omit it. */
+  sessionJobs?: (ids: string[] | undefined) => Promise<EndJobsResult>;
   /**
    * brick 7312b7d5 K3.2 — a person's consent to end the named tasks so a written settings change
    * binds: at once when idle (the answer carries the reap), at the running turn's end otherwise.
@@ -1302,6 +1305,19 @@ export class SessionQueueOwner {
           type: "query_background_tasks_result",
           requestId: request.requestId,
           ...list,
+        }),
+      });
+      return true;
+    }
+    const { sessionJobs } = this.controlHandlers;
+    if (request.type === "session_jobs" && sessionJobs) {
+      this.handleControlRequest({
+        socket,
+        requestId: request.requestId,
+        run: async () => ({
+          type: "session_jobs_result",
+          requestId: request.requestId,
+          ...(await sessionJobs(request.jobIds)),
         }),
       });
       return true;

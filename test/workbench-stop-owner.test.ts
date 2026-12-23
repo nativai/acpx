@@ -5,6 +5,7 @@
 import "./install-owner-reaper.js";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createServer } from "node:http";
 import net from "node:net";
@@ -12,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { EndJobsResult, JobList } from "../src/cli/session/session-jobs.js";
 import { transcriptJsonlPath } from "../src/config/subscription-transcript.js";
 import { scopeHarnessConfigDirRootForCli } from "./config-dir-root-isolation.js";
 import { allEntries, rigTaskFile, waitFor as waitForWithin } from "./reap-rig.js";
@@ -25,8 +27,13 @@ const MOCK_AGENT_PATH = fileURLToPath(new URL("./mock-agent.js", import.meta.url
 const STAND_IN = `#!/usr/bin/env bash
 rig="$(dirname "$(dirname "$0")")" # an ending step gets none of our environment
 if [[ -n "\${ACPX_WORKBENCH_ENDING_STEP:-}" ]]; then
-  echo "$(date +%s%3N) broker=$NV_WBX_BROKER_URL record=\${ACPX_SESSION_RECORD_ID:-none} own=$8 $1" >> "$rig/calls"
-  . "$rig/ending.sh"
+  if [[ "$1" == --seat ]]; then # a look of its own: nothing was cut
+    echo "$2" >> "$rig/looks"
+  else
+    echo "$(date +%s%3N) broker=$NV_WBX_BROKER_URL record=\${ACPX_SESSION_RECORD_ID:-none} own=$8 $1" >> "$rig/calls"
+    . "$rig/ending.sh"
+  fi
+  . "$rig/jobs.sh"
   exit
 fi
 setsid sh -c 'echo $$ > "$0/remote"; while :; do sleep 0.1; done' "$rig" >/dev/null 2>&1 &
@@ -41,12 +48,13 @@ while :; do wait "$pid"; kill -0 "$pid" 2>/dev/null || break; done
 const CONFIRMS = `kill -9 -- -$(cat "$rig/remote" 2>/dev/null) 2>/dev/null; echo '{"v":1,"ended":1,"left":0,"unknown":0}'`;
 const REFUSES = "exit 75";
 const REFUSES_UNTIL_UP = `[ -e "$rig/up" ] || exit 75; ${CONFIRMS}`;
-const ENDED = "The command has ended.";
-const UNCONFIRMED = "Still not confirmed: the workbench does not answer.";
-const WARNING =
-  "⚠️ **The agent is stopped, but a command it was running may still be going.** Its workbench did not answer. " +
-  "This is checked again for one minute. To be sure, tell the agent to run `workbench-exec --reset`: " +
-  "that ends everything in its workbench, also jobs you want to keep.";
+const NOTHING = `echo '{"v":1,"jobs":[],"results":{},"tasks":{}}'`;
+/** The real script, over this machine: what the workbench would answer. */
+const REAL = 'while [ "$1" != -- ]; do shift; done; shift; "$@"';
+// The two lines of a Stop, as `story` writes them.
+const ENDED = ["stop ended", "jobs known"];
+const CHECKING = ["stop checking no-answer", "jobs no-answer"];
+const UNCONFIRMED = ["stop not-confirmed no-answer", "jobs no-answer"];
 
 const waitFor = async <T>(check: () => T | undefined, what: string, timeoutMs = 60_000) =>
   await waitForWithin(check, what, timeoutMs);
@@ -64,8 +72,10 @@ type Rig = {
   stream: () => Frame[];
   /** acpx's own lines and the turn markers, in stream order. */
   story: () => string[];
-  /** The stream line right before the one that says `text`. */
-  lineBefore: (text: string) => { method: string | undefined; state: unknown };
+  /** The `acpx/jobs` lines. */
+  lists: () => JobList[];
+  looks: () => string[];
+  seat: () => string;
   /** `<id>.messages.ndjson` alone. */
   log: () => string;
   /** The conversation file. */
@@ -73,6 +83,8 @@ type Rig = {
   /** A client no tool call of this turn started; `out` is its stdout. */
   spawnClient: (out?: string) => Promise<ChildProcess>;
   acpSessionId: () => string;
+  /** Session ids of what `leaveJob` left: killed when the row ends. */
+  left: number[];
 };
 
 function isAlive(pid: number): boolean {
@@ -122,7 +134,7 @@ function rigEnv(dir: string, args: string[]): NodeJS.ProcessEnv {
   for (const key of Object.keys(env)) {
     // The launching agent's own identity must not reach the rig.
     if (
-      /^(?:ACPX_(?:SESSION_|PARENT_|EFFECTIVE_|SEAT|BRICK|SUBSCRIPTION|OWNER_LOG)|CLAUDE)/u.test(
+      /^(?:ACPX_(?:WORKBENCH_|SESSION_|PARENT_|EFFECTIVE_|SEAT|BRICK|SUBSCRIPTION|OWNER_LOG)|CLAUDE)/u.test(
         key,
       )
     ) {
@@ -191,6 +203,13 @@ async function withRig(
   fs.copyFileSync("/bin/bash", path.join(dir, "ssh"));
   fs.chmodSync(path.join(dir, "ssh"), 0o755);
   fs.writeFileSync(path.join(dir, "ending.sh"), ending);
+  fs.writeFileSync(path.join(dir, "jobs.sh"), NOTHING);
+  // The API server: `pods` says what it knows of the seat, else it knows a running one.
+  fs.writeFileSync(
+    path.join(dir, "bin", "kubectl"),
+    `#!/bin/sh\ncat "${dir}/pods" 2>/dev/null || echo "Running=True #"\n`,
+    { mode: 0o755 },
+  );
   // The adapter path must read as claude-agent-acp: that is what turns mid-turn messages on.
   const adapter = path.join(dir, adapterName, "dist", "index.js");
   fs.mkdirSync(path.dirname(adapter), { recursive: true });
@@ -232,6 +251,7 @@ async function withRig(
       .map((line) => JSON.parse(line) as Frame);
   const rig: Rig = {
     dir,
+    left: [],
     id,
     cli,
     prompt: async (text) => {
@@ -254,15 +274,26 @@ async function withRig(
         if (frame.method === "acpx/turn") {
           return [String(frame.params?.phase)];
         }
+        if (frame.method === "acpx/stop") {
+          const command = frame.params?.command as { state: string; reason?: string } | null;
+          return [
+            ["stop", command?.state ?? "nothing-cut", command?.reason ?? ""].join(" ").trim(),
+          ];
+        }
+        if (frame.method === "acpx/jobs") {
+          return [`jobs ${frame.params?.known ? "known" : String(frame.params?.reason)}`];
+        }
         const update = frame.params?.update as { content?: { text?: string } } | undefined;
         const text = update?.content?.text?.trim();
         return text ? [text] : [];
       }),
-    lineBefore: (text) => {
-      const frames = stream();
-      const before = frames[frames.findIndex((frame) => JSON.stringify(frame).includes(text)) - 1];
-      return { method: before?.method, state: before?.params?.state };
-    },
+    lists: () =>
+      stream()
+        .filter((frame) => frame.method === "acpx/jobs")
+        .map((frame) => frame.params as unknown as JobList),
+    looks: () => read(path.join(dir, "looks")).split("\n").filter(Boolean),
+    seat: () =>
+      (JSON.parse(read(path.join(sessions, `${id}.json`))) as { seat_id: string }).seat_id,
     log: () => read(path.join(sessions, `${id}.messages.ndjson`)),
     messages: () =>
       fs
@@ -296,7 +327,7 @@ async function withRig(
     await cli(["claude", "sessions", "close", "--session-id", id]).catch(() => {});
     // Groups, not pids: each holds a `sleep` besides. The "remote" command and a spawned client lead theirs.
     const remote = Number(read(path.join(dir, "remote")).trim());
-    for (const group of [remote, ...spawned.map((child) => child.pid ?? 0)]) {
+    for (const group of [remote, ...rig.left, ...spawned.map((child) => child.pid ?? 0)]) {
       killGroup(group);
     }
     probe.close();
@@ -320,18 +351,34 @@ async function idleAt(rig: Rig, turn = 1): Promise<number> {
 }
 
 const count = (list: string[], line: string) => list.filter((entry) => entry === line).length;
+/** With a workbench of the seat's own, as on every box. */
+const PER_SEAT = { ACPX_WORKBENCH_HOST_TEMPLATE: "wb-{seat}.example" };
 const cut = async (pid: number) =>
   await waitFor(() => (isAlive(pid) ? undefined : true), "the cancel to cut the client");
 const remote = (rig: Rig) => Number(read(path.join(rig.dir, "remote")).trim());
-const tells = async (rig: Rig, line: string) =>
-  await waitFor(() => (rig.story().includes(line) ? true : undefined), line, 90_000);
-const filed = async (rig: Rig, line: string) =>
-  await waitFor(
-    () => (rig.messages().includes(line) ? true : undefined),
-    "the conversation file",
-    10_000,
-  );
+const tells = async (rig: Rig, [line]: string[], times = 1) =>
+  await waitFor(() => (count(rig.story(), line) >= times ? true : undefined), line, 90_000);
 const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** What the agent said of its own turns. */
+const states = (rig: Rig) =>
+  rig
+    .stream()
+    .filter((frame) => frame.method === "_claude/sessionState")
+    .map((frame) => frame.params?.state);
+
+/** What `workbench-exec --detach` leaves: a process of its own session, with the seat in its environment. */
+async function leaveJob(rig: Rig, seat: string): Promise<number> {
+  const out = path.join(rig.dir, `job-${randomUUID()}`);
+  // `-f`: under pid 1. A child of this file would be part of the call that runs the tests.
+  spawn("setsid", ["-f", "sh", "-c", `echo $$ > ${out}; exec sleep 600`], {
+    stdio: "ignore",
+    env: { PATH: process.env.PATH, ACPX_SEAT_URL: `https://a.example/?seat=${seat}` },
+  });
+  const pid = Number(await waitFor(() => read(out).trim() || undefined, "the job"));
+  rig.left.push(pid);
+  return pid;
+}
 
 /** Something that accepts on 2222: the workbench's own sshd where there is one. */
 async function listenOn2222(): Promise<() => void> {
@@ -359,8 +406,8 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
       assert.equal(isAlive(remote(rig)), false);
       assert.equal(rig.calls().length, 1);
       assert.match(rig.calls()[0], /broker=http:\/\/127\.0\.0\.1:9 record=none own=0 --$/u);
-      const told = rig.story();
-      assert.deepEqual([told.includes(WARNING), told.includes(ENDED)], [false, false]);
+      assert.deepEqual(rig.story().slice(-3), [...ENDED, "idle"]);
+      assert.deepEqual(rig.looks(), [], "the list came with the ending step");
     });
   });
 
@@ -368,7 +415,7 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
     ["refuses", REFUSES],
     ["hangs", "sleep 100"],
   ]) {
-    test(`12: the workbench ${name} → the cancel goes out at once, warning, idle marker`, async () => {
+    test(`12: the workbench ${name} → the cancel goes out at once, "checking", idle marker`, async () => {
       await withRig(ending, async (rig) => {
         const pid = await rig.runCommand();
         const stopping = rig.stop();
@@ -382,13 +429,12 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
         );
         const held = (await idleAt(rig)) - cutAt;
         assert.ok(held > 5_000 && held < 7_000, `held ${held} ms after the cut`);
-        assert.deepEqual(rig.story().slice(-2), [WARNING, "idle"]);
-        await filed(rig, "may still be going");
+        assert.deepEqual(rig.story().slice(-3), [...CHECKING, "idle"]);
       });
     });
   }
 
-  test("13: no client → no call, no added wait", async () => {
+  test("13: no client, no workbench → both lines, no call, no added wait", async () => {
     await withRig(CONFIRMS, async (rig) => {
       await rig.prompt("sleep 30000");
       await waitFor(() => (rig.story().includes("active") ? true : undefined), "the turn");
@@ -396,46 +442,55 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
       const cancelledAt = Date.now();
       const idle = await idleAt(rig);
       assert.ok(idle - cancelledAt < 3_000, `${idle - cancelledAt} ms after the cancel went out`);
-      assert.deepEqual(rig.calls(), []);
+      assert.deepEqual([rig.calls(), rig.looks()], [[], []]);
+      assert.deepEqual(rig.story().slice(-3), ["stop nothing-cut", "jobs known", "idle"]);
     });
   });
 
   test("14: a new message and a settings change in the middle of a command → no call", async () => {
-    await withRig(CONFIRMS, async (rig) => {
-      const pid = await rig.runCommand();
-      await rig.prompt("echo meanwhile");
-      await rig.cli(["claude", "set-mode", "plan", "--session-id", rig.id]);
-      await settle(2_000);
-      assert.ok(isAlive(pid), "the command runs on");
-      assert.deepEqual(rig.calls(), []);
-      await rig.stop(); // the opposite: the Stop does call
-      await waitFor(() => (rig.calls().length > 0 ? true : undefined), "the ending step");
-    });
+    await withRig(
+      CONFIRMS,
+      async (rig) => {
+        const pid = await rig.runCommand();
+        await rig.prompt("echo meanwhile");
+        await rig.cli(["claude", "set-mode", "plan", "--session-id", rig.id]);
+        await settle(2_000);
+        assert.ok(isAlive(pid), "the command runs on");
+        assert.deepEqual([rig.calls(), rig.looks(), rig.lists()], [[], [], []]);
+        await rig.stop(); // the opposite: the Stop does call
+        await waitFor(() => (rig.calls().length > 0 ? true : undefined), "the ending step");
+      },
+      PER_SEAT,
+    );
   });
 
   test("14b: a failover in the middle of a command → no call, though its client ends then", async () => {
-    await withRig(CONFIRMS, async (rig) => {
-      await rig.cli(["claude", "set", "auto-subscription", "off", "--session-id", rig.id]);
-      await rig.cli(["--approve-all", "claude", "prompt", "--session-id", rig.id, "echo warm"]);
-      const subscription = path.join(rig.dir, ".acpx", "subscriptions", "dflt");
-      const cwd = path.join(rig.dir, "workspace");
-      const transcript = transcriptJsonlPath(subscription, cwd, rig.acpSessionId());
-      fs.mkdirSync(path.dirname(transcript), { recursive: true });
-      fs.writeFileSync(transcript, '{"type":"assistant","text":"context"}\n');
-      const client = await rig.spawnClient();
-      const served = await rig.cli([
-        "--approve-all",
-        "claude",
-        "prompt",
-        "--session-id",
-        rig.id,
-        "rate-limited-on /dflt",
-      ]);
-      assert.match(served, /served after failover/u, "precondition: it failed over");
-      client.kill("SIGTERM");
-      await settle(2_000);
-      assert.deepEqual(rig.calls(), []);
-    });
+    await withRig(
+      CONFIRMS,
+      async (rig) => {
+        await rig.cli(["claude", "set", "auto-subscription", "off", "--session-id", rig.id]);
+        await rig.cli(["--approve-all", "claude", "prompt", "--session-id", rig.id, "echo warm"]);
+        const subscription = path.join(rig.dir, ".acpx", "subscriptions", "dflt");
+        const cwd = path.join(rig.dir, "workspace");
+        const transcript = transcriptJsonlPath(subscription, cwd, rig.acpSessionId());
+        fs.mkdirSync(path.dirname(transcript), { recursive: true });
+        fs.writeFileSync(transcript, '{"type":"assistant","text":"context"}\n');
+        const client = await rig.spawnClient();
+        const served = await rig.cli([
+          "--approve-all",
+          "claude",
+          "prompt",
+          "--session-id",
+          rig.id,
+          "rate-limited-on /dflt",
+        ]);
+        assert.match(served, /served after failover/u, "precondition: it failed over");
+        client.kill("SIGTERM");
+        await settle(2_000);
+        assert.deepEqual([rig.calls(), rig.looks(), rig.lists()], [[], [], []]);
+      },
+      PER_SEAT,
+    );
   });
 
   for (const known of [true, false]) {
@@ -494,7 +549,7 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
     });
   }
 
-  test("16 and 17: Stop pressed twice, the workbench answers again within the minute → one warning, one outcome", async () => {
+  test("16 and 17: Stop pressed twice, the workbench answers again within the minute → one check, one outcome", async () => {
     await withRig(REFUSES_UNTIL_UP, async (rig) => {
       await rig.runCommand();
       await rig.stop();
@@ -507,48 +562,26 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
       const calls = rig.calls().length;
       await settle(4_000);
       assert.equal(rig.calls().length, calls, "confirmed: no further call");
-      assert.deepEqual(rig.story().slice(-3), [WARNING, "idle", ENDED]);
-      assert.equal(count(rig.story(), WARNING), 1);
-      assert.deepEqual(rig.lineBefore(ENDED), { method: "_claude/sessionState", state: "idle" });
-      await filed(rig, ENDED);
+      assert.deepEqual(rig.story().slice(-5), [...CHECKING, "idle", ...ENDED]);
+      assert.equal(count(rig.story(), CHECKING[0]), 1);
+      const ids = rig.stream().filter((frame) => frame.method === "acpx/stop");
+      assert.equal(new Set(ids.map((frame) => frame.params?.stopId)).size, 1, "one Stop");
     });
   });
 
-  test("17b: the outcome is in the conversation file at once, and still exactly once after another turn", async () => {
+  test("17b: nothing of it is agent text: not in the stream, not in the conversation", async () => {
     await withRig(REFUSES_UNTIL_UP, async (rig) => {
       await rig.runCommand();
       await rig.stop();
       await idleAt(rig);
       fs.writeFileSync(path.join(rig.dir, "up"), "");
       await tells(rig, ENDED);
-      await filed(rig, ENDED);
-      await rig.cli(["--approve-all", "claude", "prompt", "--session-id", rig.id, "echo AFTER-IT"]);
-      await idleAt(rig, 2);
-      await filed(rig, "AFTER-IT");
-      const file = rig.log();
-      assert.equal(file.split(ENDED).length - 1, 1);
-      assert.equal(file.split("may still be going").length - 1, 1);
-      assert.ok(file.indexOf(ENDED) < file.indexOf("AFTER-IT"), "in its place");
+      const all = rig.messages() + JSON.stringify(rig.stream());
+      assert.doesNotMatch(all, /may still be going|has ended|not confirmed/u);
     });
   });
 
-  test("17c: an agent that is not Claude gets the outcome without a Claude state line", async () => {
-    await withRig(
-      REFUSES_UNTIL_UP,
-      async (rig) => {
-        await rig.runCommand();
-        await rig.stop();
-        await idleAt(rig);
-        fs.writeFileSync(path.join(rig.dir, "up"), "");
-        await tells(rig, ENDED);
-        assert.deepEqual(rig.lineBefore(ENDED), { method: "acpx/turn", state: undefined });
-      },
-      {},
-      "some-other-acp",
-    );
-  });
-
-  test("18: it never answers → 'Still not confirmed', once, at one minute", async () => {
+  test("18: it never answers → 'not-confirmed', once, at one minute", async () => {
     await withRig(REFUSES, async (rig) => {
       const pid = await rig.runCommand();
       const stopping = rig.stop();
@@ -559,12 +592,11 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
       const after = Date.now() - cutAt;
       assert.ok(after > 58_000 && after < 63_000, `${after} ms after the Stop`);
       await settle(3_000);
-      assert.deepEqual(rig.story().slice(-3), [WARNING, "idle", UNCONFIRMED]);
-      await filed(rig, UNCONFIRMED);
+      assert.deepEqual(rig.story().slice(-5), [...CHECKING, "idle", ...UNCONFIRMED]);
     });
   });
 
-  test("19: a new turn runs when the outcome is known → the line comes after its text, before its idle marker", async () => {
+  test("19: a new turn runs when the outcome is known → both lines at once, the turn is not disturbed", async () => {
     await withRig(REFUSES_UNTIL_UP, async (rig) => {
       await rig.runCommand();
       await rig.stop();
@@ -572,53 +604,36 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
       const release = path.join(rig.dir, "release");
       await rig.prompt(`stream-hold ${release} NEXT-TURN`);
       await waitFor(() => (rig.story().includes("NEXT-TURN") ? true : undefined), "its text");
-      const calls = rig.calls().length;
       fs.writeFileSync(path.join(rig.dir, "up"), "");
-      await waitFor(() => (rig.calls().length > calls ? true : undefined), "the ending step");
-      await settle(1_500);
-      assert.equal(rig.story().includes(ENDED), false, "not inside the running turn's words");
+      await tells(rig, ENDED);
       fs.writeFileSync(release, "");
       await idleAt(rig, 2);
-      assert.deepEqual(rig.story().slice(-3), ["FINAL-AFTER-HOLD NEXT-TURN", ENDED, "idle"]);
-      await filed(rig, ENDED);
-      const file = rig.messages();
-      assert.ok(file.lastIndexOf(ENDED) > file.lastIndexOf("FINAL-AFTER-HOLD NEXT-TURN"));
+      assert.deepEqual(rig.story().slice(-4), [...ENDED, "FINAL-AFTER-HOLD NEXT-TURN", "idle"]);
     });
   });
 
-  test("20: the session is closed while the check is open → 'Still not confirmed' is there", async () => {
+  test("20: the session is closed while the check is open → 'not-confirmed' is there", async () => {
     await withRig(REFUSES, async (rig) => {
       await rig.runCommand();
       await rig.stop();
       await idleAt(rig);
       await rig.cli(["claude", "sessions", "close", "--session-id", rig.id]);
-      assert.equal(count(rig.story(), UNCONFIRMED), 1);
-      await filed(rig, UNCONFIRMED);
+      assert.equal(count(rig.story(), UNCONFIRMED[0]), 1);
     });
   });
 
-  for (const [answer, warned, last] of [
-    [
-      '{"v":1,"ended":0,"left":2,"unknown":0,"stuck":["9:9","8:8"]}',
-      "2 of its processes did not end.",
-      "2 of its processes did not end.",
-    ],
-    [
-      '{"v":1,"ended":0,"left":0,"unknown":1,"stuck":[]}',
-      "It could not be told whose process it is.",
-      "it cannot be told whose process it is.",
-    ],
+  for (const [answer, reason] of [
+    ['{"v":1,"ended":0,"left":2,"unknown":0,"stuck":["9:9","8:8"]}', "left"],
+    ['{"v":1,"ended":0,"left":0,"unknown":1,"stuck":[]}', "unsure"],
   ]) {
-    test(`both lines say why, by the last attempt: ${last}`, async () => {
+    test(`both say why, by the last attempt: ${reason}; the workbench answered, so the list is known`, async () => {
       await withRig(`echo '${answer}'`, async (rig) => {
         await rig.runCommand();
         await rig.stop();
         await idleAt(rig);
-        const why = WARNING.replace("Its workbench did not answer.", warned);
-        assert.deepEqual(rig.story().slice(-2), [why, "idle"]);
+        assert.deepEqual(rig.story().slice(-3), [`stop checking ${reason}`, "jobs known", "idle"]);
         await rig.cli(["claude", "sessions", "close", "--session-id", rig.id]);
-        assert.equal(count(rig.story(), `Still not confirmed: ${last}`), 1);
-        assert.equal(count(rig.story(), UNCONFIRMED), 0);
+        assert.equal(count(rig.story(), `stop not-confirmed ${reason}`), 1);
       });
     });
   }
@@ -632,8 +647,7 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
         const idle = await idleAt(rig);
         await tells(rig, UNCONFIRMED);
         assert.ok(Date.now() - idle < 45_000, "precondition: the exit wrote it, not the minute");
-        assert.equal(count(rig.story(), UNCONFIRMED), 1);
-        await filed(rig, UNCONFIRMED);
+        assert.equal(count(rig.story(), UNCONFIRMED[0]), 1);
       },
       { ACPX_OWNER_IDLE_RELEASE_MS: "2000" },
     );
@@ -649,11 +663,153 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
       assert.ok(owner > 1, status);
       process.kill(owner, "SIGTERM");
       await waitFor(() => (isAlive(owner) ? undefined : true), "the owner's end");
-      assert.equal(count(rig.story(), UNCONFIRMED), 1);
-      assert.deepEqual(rig.lineBefore(UNCONFIRMED), {
-        method: "_claude/sessionState",
-        state: "idle",
-      });
+      assert.equal(count(rig.story(), UNCONFIRMED[0]), 1);
+    });
+  });
+
+  test("26: Stop lists what still runs; End ends the named one, the others live, a second click is fine", async () => {
+    await withRig(
+      CONFIRMS,
+      async (rig) => {
+        fs.writeFileSync(path.join(rig.dir, "jobs.sh"), REAL);
+        const jobs = await Promise.all([leaveJob(rig, rig.seat()), leaveJob(rig, rig.seat())]);
+        const foreign = await leaveJob(rig, randomUUID());
+        const idOf = (list: JobList, pid: number) =>
+          list.jobs.find((job) => job.id.split(":")[2] === String(pid));
+        await rig.runCommand();
+        await rig.stop();
+        await idleAt(rig);
+        const [list] = rig.lists();
+        assert.deepEqual([list.known, list.shellSeen], [true, true]);
+        const [first, second] = jobs.map((pid) => idOf(list, pid));
+        assert.ok(first?.endable && second?.endable);
+        assert.deepEqual([first.where, first.kind, first.label], ["workbench", "command", "sleep"]);
+        const other = idOf(list, foreign);
+        assert.deepEqual([other?.endable, other?.whyNot], [false, "owner-unproven"]);
+
+        const end = async (id: string) =>
+          JSON.parse(
+            await rig.cli(["--format", "json", "jobs", "end", "--session-id", rig.id, "--job", id]),
+          ) as EndJobsResult & { action: string };
+        const ended = await end(first.id);
+        assert.deepEqual(
+          [ended.action, ended.results],
+          ["jobs_end", [{ id: first.id, outcome: "ended" }]],
+        );
+        assert.equal(idOf(ended.jobs, jobs[0]), undefined);
+        assert.deepEqual([...jobs, foreign].map(isAlive), [false, true, true]);
+        assert.deepEqual(rig.lists().at(-1)?.jobs, ended.jobs.jobs, "the page hears it too");
+        assert.deepEqual((await end(first.id)).results, [{ id: first.id, outcome: "ended" }]);
+        await assert.rejects(end(other?.id ?? ""), /rc 8/u);
+        assert.ok(isAlive(foreign));
+        // The agent reads it at its next turn, and only once.
+        await rig.cli(["--approve-all", "claude", "prompt", "--session-id", rig.id, "echo NEXT"]);
+        const notice = 'A person ended \\"sleep\\". Do not start it again unless you are asked.';
+        assert.equal(JSON.stringify(rig.stream()).split(notice.slice(18)).length > 1, true);
+      },
+      PER_SEAT,
+    );
+  });
+
+  for (const [name, pods, story] of [
+    ["is gone", "#", "jobs known"],
+    ["is starting", "Pending= #", "jobs starting"],
+    ["does not answer", "Running=True #", "jobs no-answer"],
+    ["cannot be asked for", "", "jobs no-answer"],
+  ]) {
+    test(`27: nothing was cut and the workbench ${name} → ${story}`, async () => {
+      await withRig(
+        CONFIRMS,
+        async (rig) => {
+          fs.writeFileSync(path.join(rig.dir, "jobs.sh"), "exit 75");
+          fs.writeFileSync(path.join(rig.dir, "pods"), pods);
+          await rig.prompt("sleep 30000");
+          await waitFor(() => (rig.story().includes("active") ? true : undefined), "the turn");
+          await rig.stop();
+          await idleAt(rig);
+          assert.deepEqual(rig.story().slice(-3), ["stop nothing-cut", story, "idle"]);
+          assert.equal(rig.looks().length, name === "is gone" ? 0 : 1);
+          const list = await rig.cli(["--format", "json", "jobs", "list", "--session-id", rig.id]);
+          assert.equal((JSON.parse(list) as { action: string }).action, "jobs_list");
+        },
+        PER_SEAT,
+      );
+    });
+  }
+
+  test("28: without an owner the same verb answers from here; an own task is over then", async () => {
+    await withRig(
+      CONFIRMS,
+      async (rig) => {
+        fs.writeFileSync(path.join(rig.dir, "jobs.sh"), REAL);
+        const pid = await leaveJob(rig, rig.seat());
+        const list = async () =>
+          (
+            JSON.parse(
+              await rig.cli(["--format", "json", "jobs", "list", "--session-id", rig.id]),
+            ) as EndJobsResult
+          ).jobs;
+        const found = (await list()).jobs.find((job) => job.id.split(":")[2] === String(pid));
+        assert.ok(found);
+        const ids = ["--job", found.id, "--job", "task:gone"];
+        await rig.cli(["--format", "json", "jobs", "end", "--session-id", rig.id, ...ids]);
+        assert.equal(isAlive(pid), false);
+        assert.deepEqual(rig.lists(), [], "no owner, no line");
+      },
+      PER_SEAT,
+    );
+  });
+
+  test("29: a stopped agent that wakes by itself is cut at once; its next message ends the hold", async () => {
+    await withRig(CONFIRMS, async (rig) => {
+      await rig.prompt("wake-after 4000 sleep");
+      await waitFor(() => (rig.story().includes("active") ? true : undefined), "the turn");
+      await rig.stop();
+      await idleAt(rig);
+      await waitFor(() => (states(rig).includes("running") ? true : undefined), "the wake");
+      await settle(3_000);
+      assert.deepEqual(states(rig), ["running", "idle"]);
+      assert.equal(rig.story().includes("OWN-TURN-DONE"), false);
+      await rig.cli([
+        "--approve-all",
+        "claude",
+        "prompt",
+        "--session-id",
+        rig.id,
+        "wake-after 200",
+      ]);
+      await waitFor(() => (rig.story().includes("OWN-TURN-DONE") ? true : undefined), "its end");
+    });
+  });
+
+  test("30: Stop in a turn the agent started itself ends it, with both lines; with nothing running it changes nothing", async () => {
+    await withRig(CONFIRMS, async (rig) => {
+      const cancel = async () =>
+        (
+          JSON.parse(
+            await rig.cli(["--format", "json", "claude", "cancel", "--session-id", rig.id]),
+          ) as { cancelled: boolean }
+        ).cancelled;
+      await rig.cli(["--approve-all", "claude", "prompt", "--session-id", rig.id, "echo warm"]);
+      assert.equal(await cancel(), false);
+      await rig.cli([
+        "--approve-all",
+        "claude",
+        "prompt",
+        "--session-id",
+        rig.id,
+        "wake-after 200",
+      ]);
+      await waitFor(() => (states(rig).includes("running") ? true : undefined), "the wake");
+      assert.deepEqual(rig.lists(), []);
+      assert.equal(await cancel(), true);
+      await tells(rig, ["stop nothing-cut"]);
+      await waitFor(() => (states(rig).includes("idle") ? true : undefined), "its end");
+      await settle(2_500);
+      assert.equal(rig.story().includes("OWN-TURN-DONE"), false);
+      assert.deepEqual(rig.story().slice(-2), ["stop nothing-cut", "jobs known"]);
+      assert.equal(await cancel(), false);
+      assert.equal(count(rig.story(), "stop nothing-cut"), 1);
     });
   });
 });
