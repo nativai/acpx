@@ -241,6 +241,7 @@ import { buildBatchPrompt } from "./batch-envelope.js";
 import type { RunOnceOptions, SessionSendOptions } from "./contracts.js";
 import { refuseWakeWhilePodNotGone } from "./pod-wake-guard.js";
 import { createSubagentBoundaryWriteEnqueuer } from "./subagent-boundary-write.js";
+import { stopLineMessage, stopLineUpdate } from "./workbench-stop.js";
 
 function claudeSubagentDir(cwd: string, acpSessionId: string): string {
   const configDir = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
@@ -273,6 +274,9 @@ type RunSessionPromptOptions = Omit<
   liveBackgroundTaskCount?: () => number;
   onClientAvailable?: (controller: ActiveSessionController) => void;
   onClientClosed?: () => void;
+  // brick be6af6a4: after a person's Stop, holds this turn's end until the command the agent waited for in
+  // its workbench has ended (bounded). Returns acpx's own lines to write before the idle marker.
+  settleStoppedCommands?: () => Promise<string[]>;
   onPromptActive?: () => Promise<void> | void;
   // Called with a handler once the ACP prompt is in-flight; the handler
   // accepts ONE submission (a single task or a whole batch — UMQ §5.3: one injected prompt) and
@@ -1675,6 +1679,7 @@ function buildQueuedTaskRunOptions(
     onClientAvailable: options.onClientAvailable,
     onClientClosed: options.onClientClosed,
     onPromptActive: options.onPromptActive,
+    settleStoppedCommands: options.settleStoppedCommands,
     // Fork: thread the queue-owner mid-turn-injection hooks through the
     // extracted helper so concurrent in-turn prompts still reach runSessionPrompt.
     onAcpMessage: options.onAcpMessage,
@@ -2026,6 +2031,7 @@ export async function runQueuedTask(
     sessionOptions?: SessionAgentOptions;
     onClientAvailable?: (controller: ActiveSessionController) => void;
     onClientClosed?: () => void;
+    settleStoppedCommands?: () => Promise<string[]>;
     onPromptActive?: () => Promise<void> | void;
     onAcpMessage?: (direction: AcpMessageDirection, message: AcpJsonRpcMessage) => void;
     setMidTurnHandler?: (handler: ((injected: QueueTask[]) => void) | undefined) => void;
@@ -5362,6 +5368,19 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     return isCodexContextOverflowReply(reply) ? reply : undefined;
   };
 
+  // brick be6af6a4 — acpx's own lines after a Stop: into the stream and the conversation like the agent's text.
+  const writeStopLines = async (): Promise<void> => {
+    await flushPendingMessages(false).catch(() => {});
+    for (const line of (await options.settleStoppedCommands?.()) ?? []) {
+      const update = stopLineUpdate(record.acpSessionId, line);
+      const message = stopLineMessage(update);
+      pendingMessages.push(message);
+      output.onAcpMessage(message);
+      acpxState = recordConversationSessionUpdate(conversation, acpxState, update);
+    }
+    output.flush();
+  };
+
   // brick://b8e251eb: from here on the catch below writes the delivery terminal.
   // Everything above is the window the queue owner must terminalize itself — keep
   // this line IMMEDIATELY before the `try`.
@@ -5469,6 +5488,11 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     } else {
       stopTotalTimer();
     }
+    // brick be6af6a4 — a Stop's hold. ⚠️ Keep it ABOVE `clearEventHandlers`: what the agent still sends while
+    // the turn is held (the stopped tool call's result, a background task's end) must reach the stream.
+    await writeStopLines().catch(() => {
+      // never let a stopped command keep the turn from ending
+    });
     if (notifiedClientAvailable) {
       options.onClientClosed?.();
     }
