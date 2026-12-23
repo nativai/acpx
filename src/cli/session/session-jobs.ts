@@ -103,6 +103,9 @@ export type SessionJobs = {
   request: (ids?: string[]) => JobsRequest;
   compose: (look: WorkbenchLook) => Promise<JobList>;
   list: () => Promise<JobList>;
+  /** A background task of the last list is no longer live. False once a prompt came (`forgetList`). */
+  listedTaskIsOver: () => boolean;
+  forgetList: () => void;
   /** Nothing could be asked. */
   unknown: () => JobList;
   end: (ids: string[]) => Promise<EndJobsResult & { endedLabels: string[] }>;
@@ -126,6 +129,7 @@ export function createSessionJobs(params: {
   /** Tasks a person ended: the adapter's own list follows a moment later. */
   const endedTasks = new Set<string>();
   const lastLabels = new Map<string, string>();
+  let listedTasks: string[] = [];
   const liveTasks = () => params.tasks().filter((task) => !endedTasks.has(task.taskId));
 
   const request = (ids: string[] = []): JobsRequest => ({ where: "workbench", seat: seatId, ids });
@@ -253,6 +257,7 @@ export function createSessionJobs(params: {
       ),
     ].slice(0, MAX_JOBS);
     rememberLabels(jobs);
+    listedTasks = tasks.map((task) => task.taskId);
     const reason = unknownReason(workbench, own);
     return {
       known: reason === undefined,
@@ -444,6 +449,13 @@ export function createSessionJobs(params: {
     request,
     compose,
     list: async () => await compose(await look()),
+    listedTaskIsOver: () => {
+      const live = new Set(liveTasks().map((task) => task.taskId));
+      return listedTasks.some((taskId) => !live.has(taskId));
+    },
+    forgetList: () => {
+      listedTasks = [];
+    },
     unknown: () => ({
       known: false,
       reason: "no-answer",

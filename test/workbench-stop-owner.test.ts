@@ -798,7 +798,7 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
         "prompt",
         "--session-id",
         rig.id,
-        "wake-after 200",
+        "wake-after 200 endless",
       ]);
       await waitFor(() => (states(rig).includes("running") ? true : undefined), "the wake");
       assert.deepEqual(rig.lists(), []);
@@ -810,6 +810,78 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
       assert.deepEqual(rig.story().slice(-2), ["stop nothing-cut", "jobs known"]);
       assert.equal(await cancel(), false);
       assert.equal(count(rig.story(), "stop nothing-cut"), 1);
+    });
+  });
+
+  test("31: End on a background task spares the shared ssh connection, though it holds the task's output open", async () => {
+    await withRig(
+      CONFIRMS,
+      async (rig) => {
+        const task = "bgtask31";
+        await rig.cli([
+          "--approve-all",
+          "claude",
+          "prompt",
+          "--session-id",
+          rig.id,
+          `bg-task 600000 ${task}`,
+        ]);
+        const out = rigTaskFile(rig.dir, rig.acpSessionId(), task);
+        fs.mkdirSync(path.dirname(out), { recursive: true });
+        // Both are named ssh and hold the task's output open; only the title tells them apart, as in the real case.
+        const ssh = async (title: string) => {
+          const file = path.join(rig.dir, `pid-${title.length}`);
+          const fd = fs.openSync(out, "a");
+          const loop = "while :; do sleep 1; done";
+          const run = `echo $$ > ${file}; exec "${rig.dir}/ssh" -c '${loop}' '${title}'`;
+          spawn("setsid", ["-f", "bash", "-c", run], { stdio: ["ignore", fd, "ignore"] });
+          fs.closeSync(fd);
+          const pid = Number(await waitFor(() => read(file).trim() || undefined, title));
+          rig.left.push(pid);
+          return pid;
+        };
+        const shared = await ssh("ssh: /tmp/x [mux]");
+        const own = await ssh("ssh");
+        const id = `task:${task}`;
+        const said = JSON.parse(
+          await rig.cli(["--format", "json", "jobs", "end", "--session-id", rig.id, "--job", id]),
+        ) as EndJobsResult;
+        assert.deepEqual(said.results, [{ id, outcome: "ended" }]);
+        assert.equal(isAlive(own), false, "the task's own process");
+        assert.ok(isAlive(shared), "the connection every other call uses");
+        assert.deepEqual(
+          said.jobs.jobs.filter((job) => job.taskId === task),
+          [],
+        );
+      },
+      PER_SEAT,
+    );
+  });
+
+  test("32: a background task that ends right at the turn's end leaves the page, one way or the other", async () => {
+    await withRig(CONFIRMS, async (rig) => {
+      const stream = path.join(rig.dir, ".acpx", "sessions", `${rig.id}.stream.ndjson`);
+      await rig.cli([
+        "--approve-all",
+        "claude",
+        "prompt",
+        "--session-id",
+        rig.id,
+        `bg-task-idle ${stream} gap32`,
+      ]);
+      await rig.prompt("sleep 30000");
+      await waitFor(() => (count(rig.story(), "active") === 2 ? true : undefined), "the turn");
+      await rig.stop();
+      await idleAt(rig, 2);
+      await waitFor(() => {
+        const frames = rig.stream();
+        const listed = frames.findLastIndex((frame) => frame.method === "acpx/jobs");
+        const isListed = JSON.stringify(frames[listed]).includes("gap32");
+        const ended = frames
+          .slice(listed)
+          .some((frame) => JSON.stringify(frame).includes("task_completed"));
+        return !isListed || ended ? true : undefined;
+      }, "the row to leave");
     });
   });
 });

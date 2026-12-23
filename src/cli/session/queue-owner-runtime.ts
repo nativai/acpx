@@ -1685,7 +1685,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     shellSeen: harnessIdForAgentCommand(sessionRecord.agentCommand) === "claude",
     ownerPid: process.pid,
     tasks: () => backgroundTasks.list().tasks,
-    snapshot: ownerTaskReaper.snapshot,
+    snapshot: ownerTaskReaper.snapshotOfLive,
     labels: commandLabels,
   });
   const workbenchStop = createWorkbenchStop({
@@ -1887,6 +1887,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
   const runPromptTurn = async <T>(run: () => Promise<T>): Promise<T> => {
     turnController.beginTurn();
     ownTurns.promptTaken();
+    sessionJobs.forgetList();
     try {
       return await run();
     } finally {
@@ -2217,6 +2218,12 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
           persisted?.acpx,
         );
       };
+
+      // brick 43f79392 — between a turn's end and here nobody writes what the agent sends. A task of the last list
+      // that ended in that moment would stay on the page for ever: say anew what runs.
+      if (sessionJobs.listedTaskIsOver()) {
+        void runJobs(undefined).catch(() => {});
+      }
 
       return {
         stop: async () => {

@@ -173,6 +173,13 @@ class Job(Ending):
         seats = {env_of(p)["seat"] for p in members} - {None}
         return env_of(self.lead)["seat"] == SEAT and seats == {SEAT}
 
+def only_keeper(members, table):
+    # the input helper of a workbench-exec client that is gone: it notices within a second. A client has an ssh.
+    def is_client(p): return any(os.path.basename(a) in (b"workbench-exec", b"workbench") for a in argv_of(p)[1:2])
+    pids = {p.pid for p in members}
+    return (all(p.comm == "sleep" or is_client(p) for p in members) and any(is_client(p) for p in members)
+            and not any(p.comm in ("ssh", "curl") and p.ppid in pids for p in table.values()))
+
 def find_jobs():
     table = scan()
     apart = set_apart(table)
@@ -199,6 +206,7 @@ def find_jobs():
     out = []
     for top, members in tops.items():
         if all(p.comm.startswith("workbench-ssh-") for p in members): continue # the box's own watcher of a call
+        if SHELL_JOBS and only_keeper(members, table): continue
         if any(waited_for(p, table) or env_of(p)["step"] for p in units[top]): continue
         out.append((Job(members, shared), members))
     return out, table

@@ -1,7 +1,9 @@
+import fs from "node:fs";
 import {
   followUntilQuietSync,
   formatSurvivors,
   reapSnapshot,
+  scanProcTable,
   signalSnapshot,
   snapshotSessionTree,
   unprovenTaskWarning,
@@ -29,7 +31,14 @@ import { onlyTasks } from "./session-jobs.js";
  */
 export type OwnerTaskReaper = {
   /** Sync. Admission for this owner's live background tasks, or only the named ones (its own session spared). */
-  snapshot: (taskIds?: ReadonlySet<string>) => ReapSnapshot;
+  snapshot: () => ReapSnapshot;
+  /**
+   * brick 43f79392 — the same for a session that goes on: all tasks, or only the named ones, and never a shared ssh
+   * connection. ⚠️ ssh hands a call's output to the process that owns the connection, so that process holds the
+   * TASK'S OUTPUT FILE open and proof F takes it for the task. Ending it would cut every other call to that
+   * workbench, tasks nobody chose included. Row 31 in test/workbench-stop-owner.test.ts.
+   */
+  snapshotOfLive: (taskIds?: ReadonlySet<string>) => ReapSnapshot;
 };
 
 export function createOwnerTaskReaper(params: {
@@ -37,17 +46,37 @@ export function createOwnerTaskReaper(params: {
   getAcpSessionId: () => string | undefined;
   procRoot?: string;
 }): OwnerTaskReaper {
-  const exclude = new Set([process.pid]);
+  const take = (bg: BackgroundTaskSet, spared: number[]) =>
+    snapshotSessionTree({
+      bg,
+      acpSessionId: params.getAcpSessionId(),
+      ownerPid: process.pid,
+      exclude: new Set([process.pid, ...spared]),
+      procRoot: params.procRoot,
+    });
   return {
-    snapshot: (taskIds) =>
-      snapshotSessionTree({
-        bg: onlyTasks(params.getTaskSet(), taskIds),
-        acpSessionId: params.getAcpSessionId(),
-        ownerPid: process.pid,
-        exclude,
-        procRoot: params.procRoot,
-      }),
+    snapshot: () => take(params.getTaskSet(), []),
+    snapshotOfLive: (taskIds) =>
+      take(onlyTasks(params.getTaskSet(), taskIds), sharedSshConnections()),
   };
+}
+
+/** The processes that own a shared ssh connection: ssh names itself `ssh: <socket> [mux]` then. */
+function sharedSshConnections(): number[] {
+  return [...scanProcTable().byPid.values()]
+    .filter((entry) => {
+      try {
+        return (
+          entry.comm === "ssh" &&
+          /\[mux\]\s*$/u.test(
+            fs.readFileSync(`/proc/${entry.pid}/cmdline`, "utf8").replaceAll("\0", " "),
+          )
+        );
+      } catch {
+        return false; // it ended meanwhile
+      }
+    })
+    .map((entry) => entry.pid);
 }
 
 /** HoD (v3): the K-of-N proof warning, on the owner's stderr (owner.log). Never throws. */

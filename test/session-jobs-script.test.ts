@@ -292,6 +292,21 @@ test("own shell: what a command left with setsid or nohup is listed and ends; th
   assert.ok(never.every(alive), "everything else lives, the agent whose session id it shared too");
 });
 
+test("own shell: the input helper a cut workbench-exec leaves is no job; a client that still runs is one", async () => {
+  const record = randomUUID();
+  const client = path.join(dir, "workbench-exec");
+  const ssh = path.join(dir, "ssh-of-client", "ssh");
+  fs.mkdirSync(path.dirname(ssh));
+  fs.copyFileSync("/bin/sleep", ssh);
+  fs.chmodSync(ssh, 0o755);
+  fs.writeFileSync(client, '[ "$1" = keeper ] && while :; do sleep 1; done; "$1" 600; true');
+  const keeper = await left(["bash", client, "keeper"], { record });
+  const running = await left(["bash", client, ssh], { record });
+  const request: Partial<JobsRequest> = { where: "shell", record, owner: 0 };
+  await job(running, request);
+  assert.equal(jobOf(ask(request), keeper), undefined);
+});
+
 test("own shell: a background task's processes give its name and ports, and are no job", async () => {
   const record = randomUUID();
   const agent = spawn("sh", ["-c", "sleep 600 & wait"], {

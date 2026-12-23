@@ -2042,21 +2042,23 @@ class MockAgent implements Agent {
         },
       },
     });
-    setTimeout(() => {
-      void this.connection
-        .sessionUpdate({
-          sessionId,
-          update: {
-            sessionUpdate: "tool_call_update",
-            toolCallId,
-            _meta: {
-              claudeCode: { toolName: "Agent", status: "task_completed", subagentId: taskId },
-            },
-          },
-        })
-        .catch(() => {});
-    }, Math.round(delayMs));
+    setTimeout(() => this.endBackgroundTask(sessionId, taskId), Math.round(delayMs));
     return `started ${taskId}`;
+  }
+
+  private endBackgroundTask(sessionId: SessionId, taskId: string): void {
+    void this.connection
+      .sessionUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: `toolu_${taskId}`,
+          _meta: {
+            claudeCode: { toolName: "Agent", status: "task_completed", subagentId: taskId },
+          },
+        },
+      })
+      .catch(() => {});
   }
 
   // brick 9d34a178 — `run-then-say <base64url JSON>`: the production shape of an agent closing
@@ -2100,11 +2102,11 @@ class MockAgent implements Agent {
     return `${output}\n${spec.say}`;
   }
 
-  // brick 43f79392 — `wake-after <ms> [sleep]`: a turn the agent starts by itself, `<ms>` from now, with the state
-  // lines the Claude adapter sends around one. It ends after 6 s, or at once when it is cancelled.
+  // brick 43f79392 — `wake-after <ms> [sleep|endless]`: a turn the agent starts by itself, `<ms>` from now, with the state
+  // lines the Claude adapter sends around one. It ends after 6 s (`endless`: never), or at once when it is cancelled.
   private endOwnTurn: (() => void) | undefined;
 
-  private wakeAfter(sessionId: SessionId, ms: number): void {
+  private wakeAfter(sessionId: SessionId, ms: number, lastsMs: number): void {
     const say = (state: string) =>
       void this.connection
         .extNotification("_claude/sessionState", { sessionId, at: new Date().toISOString(), state })
@@ -2114,7 +2116,7 @@ class MockAgent implements Agent {
       const timer = setTimeout(() => {
         void this.sendAssistantMessage(sessionId, "OWN-TURN-DONE");
         this.endOwnTurn?.();
-      }, 6_000);
+      }, lastsMs);
       this.endOwnTurn = () => {
         clearTimeout(timer);
         this.endOwnTurn = undefined;
@@ -2174,11 +2176,23 @@ class MockAgent implements Agent {
     }
     if (text.startsWith("wake-after ")) {
       const [ms, then] = text.slice("wake-after ".length).split(" ");
-      this.wakeAfter(sessionId, Number(ms));
+      this.wakeAfter(sessionId, Number(ms), then === "endless" ? 600_000 : 6_000);
       if (then === "sleep") {
         await sleepWithCancel(30_000, signal);
       }
       return "asleep again";
+    }
+    if (text.startsWith("bg-task-idle ")) {
+      // brick 43f79392 — a background task that ends the moment the stream says for the second time that a turn is over.
+      const [stream, taskId] = text.slice("bg-task-idle ".length).split(" ");
+      const started = await this.startBackgroundTask(sessionId, `600000 ${taskId}`);
+      const watch = setInterval(() => {
+        if (readFileSync(stream, "utf8").split('"phase":"idle"').length > 2) {
+          clearInterval(watch);
+          this.endBackgroundTask(sessionId, taskId);
+        }
+      }, 2);
+      return started;
     }
     if (text.startsWith("bg-task ")) {
       return await this.startBackgroundTask(sessionId, text.slice("bg-task ".length));
