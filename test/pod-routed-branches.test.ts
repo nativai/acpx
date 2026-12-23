@@ -23,6 +23,7 @@ import { startFakeApiServer, type ApiScript, type PodSeed } from "./pod-kit/fake
 import { startFakeBroker, type BrokerScript } from "./pod-kit/fake-broker.js";
 import { rawHttp } from "./pod-raw-http.js";
 import { makeSessionRecord, writeSessionRecordFile } from "./runtime-test-helpers.js";
+import { removeTempHomeSync } from "./temp-home.js";
 
 // A6.1 — the routed-ensure / routed-if-pod branches (C1.2) on A1's placement step: unit rows with
 // injected dependencies, the pod lookup against a fake API server (C3.3's `unknown` rule), and the
@@ -348,7 +349,7 @@ test("Codex: a session is placed `auto` while atrium publishes pool, `home` befo
       ["home", "home", "auto"],
     ]);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempHomeSync(root);
   }
 });
 

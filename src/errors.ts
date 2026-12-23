@@ -374,18 +374,18 @@ export type CodexStartRefusalCode =
 
 const CODEX_LOGIN_REMEDY =
   "Atrium renews this copy on the control pod by itself. If this stays, run `codex login --device-auth` in " +
-  "the box's web terminal, then send the message again.";
+  "the box's web terminal.";
 
 const CODEX_REFUSAL_REMEDY: Record<CodexStartRefusalCode, string> = {
   CODEX_LOGIN_UNAVAILABLE: CODEX_LOGIN_REMEDY,
   CODEX_LOGIN_EXPIRED: CODEX_LOGIN_REMEDY,
   CODEX_HOME_UNPREPARED:
-    "Send the message again; if this stays, let this pod end (it does when idle) and send it again.",
+    "This folder belongs to this pod alone: the pod ends when it is idle, and the next one prepares a new one.",
 };
 
 export class CodexStartRefusedError extends AcpxOperationalError {
   constructor(code: CodexStartRefusalCode, why: string) {
-    super(`${code}: ${why}; Codex was not started. ${CODEX_REFUSAL_REMEDY[code]}`, {
+    super(`${code}: ${why}. Codex was not started and got nothing. ${CODEX_REFUSAL_REMEDY[code]}`, {
       outputCode: "RUNTIME",
       detailCode: code,
       origin: "runtime",

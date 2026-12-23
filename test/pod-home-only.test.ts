@@ -12,6 +12,7 @@ import {
   resetPlacementWarningsForTests,
 } from "../src/pod/home-only.js";
 import { utilityKeyFor } from "../src/pod/utility-branch.js";
+import { removeTempHomeSync } from "./temp-home.js";
 
 // A-44 / A-45: the ONE function that says which harnesses are home-only on this box — read by the utility
 // pod's key and by a session's placement. The condition is a PER-BOX fact (P1 on the box), never an acpx release.
@@ -300,7 +301,7 @@ function codexState(): {
       const box = readBoxFacts(env, warn);
       return { key: utilityKeyFor("codex", box), home: isHomeOnlyHarness("codex", box) };
     },
-    cleanup: () => rmSync(root, { recursive: true, force: true }),
+    cleanup: () => removeTempHomeSync(root),
   };
 }
 

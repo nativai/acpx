@@ -30,6 +30,7 @@ import {
 import { withEnv } from "./pod-owner-helpers.js";
 import { connectSocket, nextJsonLine } from "./queue-test-helpers.js";
 import { makeSessionRecord, withTempHome } from "./runtime-test-helpers.js";
+import { removeTempHomeSync } from "./temp-home.js";
 
 type Start = Parameters<typeof prepareCodexPoolHome>[0];
 
@@ -66,7 +67,7 @@ function row(
     try {
       await run(pod);
     } finally {
-      fs.rmSync(pod.root, { recursive: true, force: true });
+      removeTempHomeSync(pod.root);
     }
   });
 }
@@ -355,7 +356,7 @@ row(
       }
       const message = await refusal(pod, "CODEX_LOGIN_UNAVAILABLE");
       assert.match(message, /codex login --device-auth/);
-      assert.match(message, /send the message again/);
+      assert.match(message, /was not started and got nothing/);
       assert.ok(!message.includes("SECRET"), "the refusal quotes the login file");
     }
     assert.equal(pod.runs().length, 0);
@@ -516,7 +517,7 @@ for (const [code, breakIt, mendIt] of REFUSALS) {
             "the message sent again never got there",
           );
         } finally {
-          fs.rmSync(pod.root, { recursive: true, force: true });
+          removeTempHomeSync(pod.root);
         }
       });
     });

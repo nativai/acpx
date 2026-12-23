@@ -15,6 +15,7 @@ import test from "node:test";
 import { AcpClient } from "../src/acp/client.js";
 import { linkedHome, loginText, makeCodexPod, type CodexPod } from "./codex-pool-helpers.js";
 import { withEnv } from "./pod-owner-helpers.js";
+import { removeTempHomeSync } from "./temp-home.js";
 
 const CODEX_ACP = process.env.ACPX_TEST_CODEX_ACP || "/opt/codex-acp/dist/index.js";
 const skip = fs.existsSync(CODEX_ACP)
@@ -182,7 +183,7 @@ await import(${JSON.stringify(CODEX_ACP)});
   } finally {
     await Promise.all(clients.map(async (client) => await client.close().catch(() => {})));
     server.close();
-    fs.rmSync(pod.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    removeTempHomeSync(pod.root);
   }
 }
 
