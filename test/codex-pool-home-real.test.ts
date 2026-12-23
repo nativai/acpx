@@ -190,7 +190,9 @@ await import(${JSON.stringify(CODEX_ACP)});
 function databases(pod: CodexPod): { status: unknown; conversations: number } {
   const name = fs.readdirSync(pod.codexHome).find((file) => /^state_\d+\.sqlite$/u.test(file));
   assert.ok(name, "Codex made no state database");
-  const database = new DatabaseSync(path.join(pod.codexHome, name), { readOnly: true });
+  // The Codex behind a client that just closed may still be closing this file: wait for it, do not fail.
+  const file = path.join(pod.codexHome, name);
+  const database = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
   try {
     return {
       status: database.prepare("SELECT status FROM backfill_state").get()?.status,
