@@ -62,11 +62,12 @@ threading.Thread(target=feed, daemon=True).start()
 os.waitpid(pid, 0)
 `;
 
-// A new connection's sshd: younger than the Stop, it runs the ending step.
-const NEW_SSHD = `
-import subprocess, sys
+// The sshd of a connection an ending step comes over: open from `connect` on, it runs one step.
+const STEP_SSHD = `
+import json, subprocess, sys
 open("/proc/self/comm", "w").write("sshd")
-sys.exit(subprocess.run(sys.argv[1:], start_new_session=True).returncode)
+print("open", flush=True)
+sys.exit(subprocess.run(json.loads(sys.stdin.readline()), start_new_session=True).returncode)
 `;
 
 type CallOptions = {
@@ -116,31 +117,39 @@ async function call(command: string, record: string, options: CallOptions = {}):
 
 type Answer = { v: number; ended: number; left: number; unknown: number; stuck: string[] };
 
-async function end(
-  record: string,
-  options: {
-    from?: number;
-    stopAt?: number;
-    clock?: number;
-    reconnected?: boolean;
-    stuck?: string[];
-  } = {},
-) {
-  const now = Date.now() / 1_000;
-  const args = [options.from ?? now - 60, options.stopAt ?? now, options.clock ?? now].map((at) =>
-    at.toFixed(3),
-  );
-  const step = ["-c", WORKBENCH_END_SCRIPT, record, ...args, ...(options.stuck ?? [])];
-  const child = spawn(
-    "python3",
-    options.reconnected ? ["-c", NEW_SSHD, "python3", ...step] : step,
-    { detached: true, stdio: ["ignore", "pipe", "inherit"] },
-  );
+type Connection = { sshd: ChildProcess; output: () => string };
+
+/**
+ * ⚠️ A row about a call that OUTLIVES ITS ROOT under pid 1 opens its connection before the call, as in
+ * production, where both use the same one. Opened after, it is the broken-connection case (row 22).
+ */
+async function connect(): Promise<Connection> {
+  const sshd = spawn("python3", ["-c", STEP_SSHD], { stdio: ["pipe", "pipe", "inherit"] });
+  sshds.push(sshd);
   let out = "";
-  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
-  const code = await new Promise((resolve) => child.once("close", resolve));
-  assert.equal(code, 0);
-  return JSON.parse(out) as Answer;
+  sshd.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+  await waitFor(() => (out.includes("open") ? true : undefined), "the connection");
+  return { sshd, output: () => out };
+}
+
+type EndOptions = {
+  /** Seconds since the cut client sent its command, and since the Stop, as the owner measured them. */
+  sentAgo?: number;
+  stopAgo?: number;
+  via?: Connection;
+  stuck?: string[];
+};
+
+async function end(record: string, options: EndOptions = {}): Promise<Answer> {
+  const { sshd, output } = options.via ?? (await connect());
+  const ago = [options.sentAgo ?? 60, options.stopAgo ?? 0].map(String);
+  const step = [WORKBENCH_END_SCRIPT, record, ...ago, ...(options.stuck ?? [])];
+  const closed = new Promise((resolve) => {
+    sshd.once("close", resolve);
+  });
+  sshd.stdin?.write(`${JSON.stringify(["python3", "-c", ...step])}\n`);
+  assert.equal(await closed, 0);
+  return JSON.parse(output().trim().split("\n").at(-1) ?? "") as Answer;
 }
 
 const file = (name: string) => path.join(dir, `${name}-${randomUUID()}`);
@@ -205,6 +214,7 @@ test("2: a detached job (no NV_WB_FD7) → untouched", async () => {
 
 test("3: a server a finished call left behind → untouched, with and without setsid", async () => {
   const record = randomUUID();
+  const via = await connect();
   const [plain, own] = [file("plain"), file("own")];
   const first = await call(`sleep 300 & echo $! > ${plain}`, record);
   const second = await call(`setsid sh -c 'echo $$ > ${own}; exec sleep 300' &`, record);
@@ -216,12 +226,13 @@ test("3: a server a finished call left behind → untouched, with and without se
   );
   await first.hangUp();
   await second.hangUp();
-  assert.deepEqual(await end(record), answer(0));
+  assert.deepEqual(await end(record, { via }), answer(0));
   assert.deepEqual(pids.map(alive), [true, true]);
 });
 
 test("4: a setsid child of the running command survives; a nohup child ends with it", async () => {
   const record = randomUUID();
+  const via = await connect();
   const [own, nohup] = [file("own"), file("nohup")];
   const run = await call(
     `setsid sh -c 'echo $$ > ${own}; exec sleep 300' & nohup sleep 300 >/dev/null 2>&1 & echo $! > ${nohup}; sleep 300`,
@@ -230,7 +241,7 @@ test("4: a setsid child of the running command survives; a nohup child ends with
   const [ownPid, nohupPid] = [Number(await appears(own)), Number(await appears(nohup))];
   sids.add(ownPid);
   await run.hangUp();
-  assert.deepEqual(await end(record), answer(1));
+  assert.deepEqual(await end(record, { via }), answer(1));
   assert.deepEqual([alive(ownPid), alive(nohupPid), alive(run.sid)], [true, false, false]);
 });
 
@@ -244,44 +255,46 @@ test("5: another session's call → untouched, its caller gone too", async () =>
   assert.ok(alive(other.sid));
 });
 
-test("6: a call abandoned before the window → untouched; the same call inside it → ended", async () => {
+test("6: a call abandoned 15 s before the cut one was sent → untouched; inside the window → ended", async () => {
   const record = randomUUID();
   const log = file("old");
   const old = await call(loop(log), record);
   await appears(log);
   await old.hangUp();
-  assert.deepEqual(await end(record, { from: Date.now() / 1_000 + 5 }), answer(0));
+  await settle(15_000);
+  assert.deepEqual(await end(record, { sentAgo: 0 }), answer(0));
   assert.ok(alive(old.sid));
-  assert.deepEqual(await end(record), answer(1));
+  assert.deepEqual(await end(record, { sentAgo: 15 }), answer(1));
   assert.equal(alive(old.sid), false);
 });
 
-test("6b: the owner's clock is a minute off, either way → the cut call is still found and ended", async () => {
-  for (const off of [-60, 60]) {
-    const record = randomUUID();
-    const log = file("clock");
-    const run = await call(loop(log), record);
-    await appears(log);
-    await run.hangUp();
-    const now = Date.now() / 1_000 + off; // the owner's
-    const window = { from: now - 5, stopAt: now };
-    // The opposite: the same window from a clock that is right finds nothing.
-    assert.deepEqual(await end(record, window), answer(0), `precondition, ${off} s`);
-    assert.deepEqual(await end(record, { ...window, clock: now }), answer(1), `${off} s`);
-    assert.equal(alive(run.sid), false);
-  }
-});
-
-test("6c: a normal delay of the step moves nothing", async () => {
+test("6b: the attempt was 5 s on its way → the cut call is found", async () => {
   const record = randomUUID();
-  const log = file("delay");
+  const log = file("slow");
   const run = await call(loop(log), record);
   await appears(log);
   await run.hangUp();
-  const now = Date.now() / 1_000;
-  // Sent 4 s ago, for a window that closed 3 s ago. Moved by those 4 s it would hold the call.
-  assert.deepEqual(await end(record, { stopAt: now - 13, clock: now - 4 }), answer(0));
+  await settle(5_000); // the owner measured before them, right after the call was sent
+  assert.deepEqual(await end(record, { sentAgo: 0.1, stopAgo: 0 }), answer(1));
+  assert.equal(alive(run.sid), false);
+});
+
+test("6c: a call that started more than 10 s after the Stop → untouched", async () => {
+  const record = randomUUID();
+  const log = file("later");
+  const run = await call(loop(log), record);
+  await appears(log);
+  await run.hangUp();
+  assert.deepEqual(await end(record, { stopAgo: 20 }), answer(0));
   assert.ok(alive(run.sid));
+});
+
+test("no wall clock: two pods' clocks may differ, so the step never reads its own", () => {
+  assert.doesNotMatch(
+    WORKBENCH_END_SCRIPT,
+    /time\.(?:time|localtime|gmtime|clock_gettime)|datetime|btime/u,
+  );
+  assert.match(WORKBENCH_END_SCRIPT, /\/proc\/uptime/u);
 });
 
 test("7: ignores TERM → KILLed; has a TERM handler → the handler ran", async () => {
@@ -353,6 +366,7 @@ test("a process an earlier attempt could not end is found again by pid and start
 
 test("21: A leaves a setsid server and returns while B runs → B ends, the server lives, nothing unknown", async () => {
   const record = randomUUID();
+  const via = await connect();
   const [server, log] = [file("server"), file("b")];
   const [a, b] = await Promise.all([
     call(`setsid sh -c 'echo $$ > ${server}; exec sleep 300' >/dev/null 2>&1 &`, record),
@@ -363,32 +377,31 @@ test("21: A leaves a setsid server and returns while B runs → B ends, the serv
   await appears(log);
   await waitFor(() => (alive(a.sid) ? undefined : true), "A to end");
   await Promise.all([a.hangUp(), b.hangUp()]);
-  assert.deepEqual(await end(record), answer(1));
+  assert.deepEqual(await end(record, { via }), answer(1));
   assert.deepEqual([alive(pid), alive(b.sid)], [true, false]);
 });
 
 test("22: the connection broke — output still the call's pipe → ended; own output → unknown, untouched", async () => {
   const [record, other] = [randomUUID(), randomUUID()];
   const [cut, own] = [file("cut"), file("own")];
+  const older = await connect();
   const first = await call(loop(cut), record);
   const second = await call(`exec >/dev/null 2>&1; ${loop(own)}`, other);
   await Promise.all([appears(cut), appears(own)]);
   await Promise.all([first.disconnect(), second.disconnect()]);
-  // The opposite: on the connection the Stop found, nothing under pid 1 is looked at.
-  assert.deepEqual(
-    await end(record, { reconnected: true, stopAt: Date.now() / 1_000 + 5 }),
-    answer(0),
-  );
+  // The opposite: over a connection that was there before the call, nothing under pid 1 is looked at.
+  assert.deepEqual(await end(record, { via: older }), answer(0));
   assert.ok(alive(first.sid));
-  assert.deepEqual(await end(record, { reconnected: true }), answer(1));
+  assert.deepEqual(await end(record), answer(1));
   assert.equal(alive(first.sid), false);
-  assert.deepEqual(await end(other, { reconnected: true }), answer(0, 0, 1));
+  assert.deepEqual(await end(other), answer(0, 0, 1));
   assert.ok(alive(second.sid));
 });
 
-test("22b: the connection broke — a server a finished call left behind → untouched", async () => {
+test("22b: a server a finished call left behind → untouched; not even counted on the call's own connection", async () => {
   const record = randomUUID();
   const server = file("server");
+  const own = await connect();
   const done = await call(
     `setsid sh -c 'echo $$ > ${server}; exec sleep 300' >/dev/null 2>&1 &`,
     record,
@@ -397,6 +410,7 @@ test("22b: the connection broke — a server a finished call left behind → unt
   sids.add(pid);
   await waitFor(() => (alive(done.sid) ? undefined : true), "the call to end");
   await done.disconnect();
-  assert.equal((await end(record, { reconnected: true })).ended, 0);
+  assert.deepEqual(await end(record, { via: own }), answer(0));
+  assert.deepEqual(await end(record), answer(0, 0, 1), "after a break it cannot be told apart");
   assert.ok(alive(pid));
 });
