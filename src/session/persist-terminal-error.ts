@@ -3,12 +3,13 @@ import { buildJsonRpcErrorResponse } from "../acp/jsonrpc-error.js";
 import { classifyFailover } from "../runtime/engine/failover.js";
 import type {
   AcpJsonRpcMessage,
+  SessionAcpxEvent,
   SessionMessage,
   SessionRecord,
   SessionTerminalError,
 } from "../types.js";
 import { SessionEventWriter } from "./events.js";
-import { isoNow, writeSessionRecordAtBoundary } from "./persistence.js";
+import { isoNow, resolveSessionRecord, writeSessionRecordAtBoundary } from "./persistence.js";
 
 // Persist a terminal turn error to the session's `.stream.ndjson` as a top-level
 // JSON-RPC error response. acpx-ui derives `ApiSession.lastError` from the stream
@@ -144,4 +145,40 @@ export async function mirrorTerminalTurnErrorToMessages(
 ): Promise<void> {
   record.messages.push(buildTerminalTurnErrorMessage(error));
   await writeSessionRecordAtBoundary(record);
+}
+
+/**
+ * brick 7312b7d5 K5-2 — the synthetic Agent entry that tells the UI and a spawner that acpx ended a
+ * session's background tasks (or holds a setting back for them), and why. Same path as the
+ * terminal-error mirror above (the messages log only — NEVER replayed to the adapter), tagged
+ * `synthetic` like every acpx breadcrumb so it never counts as irreplaceable history.
+ */
+export function buildAcpxEventMessage(event: SessionAcpxEvent): SessionMessage {
+  const list = event.tasks
+    .map(
+      (task) => `${task.tool_name ?? task.task_type} "${task.description}" (task ${task.task_id})`,
+    )
+    .join(", ");
+  return {
+    Agent: {
+      content: [{ Text: `⚠ ${event.summary}${list ? ` — ${list}` : ""}` }],
+      tool_results: {},
+      acpx_event: event,
+      synthetic: true,
+    },
+  };
+}
+
+/** Appends {@link buildAcpxEventMessage} to a freshly resolved record. Best effort, never throws. */
+export async function mirrorAcpxEventToMessages(
+  sessionId: string,
+  event: SessionAcpxEvent,
+): Promise<void> {
+  try {
+    const record = await resolveSessionRecord(sessionId);
+    record.messages.push(buildAcpxEventMessage(event));
+    await writeSessionRecordAtBoundary(record);
+  } catch {
+    // The owner.log line beside it is the record of the event; a lost entry must not stop the owner.
+  }
 }

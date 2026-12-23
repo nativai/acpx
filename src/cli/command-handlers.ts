@@ -203,6 +203,7 @@ import {
   type SessionsPruneFlags,
   type SessionsTemplateFlags,
   type SessionsCloseFlags,
+  type SetConfigFlags,
   type StatusFlags,
 } from "./flags.js";
 import {
@@ -276,6 +277,14 @@ import {
   skippedFromOptionsNote,
   withFromOptions,
 } from "./session/sessions-new-from.js";
+import {
+  accountChangeIsGated,
+  assertWhenTasksEndAllowed,
+  gateSetterChange,
+  modelRouteChangeIsGated,
+  outputStyleChangeIsGated,
+  reportSetterBackgroundTasks,
+} from "./setter-background-task-gate.js";
 import {
   resolveMarkOwner,
   resolveRollbackKey,
@@ -2770,6 +2779,7 @@ function printSetModelResultByFormat(
     ownerRebind?: "next-turn";
     reap?: ReapReport;
     validatedAgainst?: SetValidatedAgainst;
+    backgroundTasks?: Record<string, unknown>;
     pending?: true;
   },
   format: OutputFormat,
@@ -2784,6 +2794,12 @@ function printSetModelResultByFormat(
       ...ownerRecycleDetailFields(result),
       ...(result.pending ? { pending: true } : {}),
       ...reportOwnerRecycleReap(result.record.acpxRecordId, result.reap, format),
+      ...reportSetterBackgroundTasks(
+        result.record.acpxRecordId,
+        result.backgroundTasks,
+        undefined,
+        format,
+      ),
       acpxRecordId: result.record.acpxRecordId,
       acpxSessionId: result.record.acpSessionId,
       agentSessionId: result.record.agentSessionId,
@@ -2863,6 +2879,8 @@ function printSetOutputStyleResultByFormat(
     ownerRebind?: "next-turn";
     reap?: ReapReport;
     pending?: boolean;
+    backgroundTasks?: Record<string, unknown>;
+    waitingFor?: LiveBackgroundTask[];
   },
   format: OutputFormat,
 ): void {
@@ -2874,6 +2892,12 @@ function printSetOutputStyleResultByFormat(
       ownerRestarted: result.ownerRestarted ?? false,
       ...ownerRecycleDetailFields(result),
       ...reportOwnerRecycleReap(result.record.acpxRecordId, result.reap, format),
+      ...reportSetterBackgroundTasks(
+        result.record.acpxRecordId,
+        result.backgroundTasks,
+        result.waitingFor,
+        format,
+      ),
       pending,
       // The style the CURRENT query was built with — what the session is really
       // running until the recycle lands. Never the harness readback.
@@ -2890,10 +2914,25 @@ function printSetOutputStyleResultByFormat(
     return;
   }
   process.stdout.write(
-    pending
-      ? `output style set: ${outputStyle} (pending — the agent is mid-turn; it restarts at the end of this turn to pick it up, conversation preserved)\n`
-      : `output style set: ${outputStyle} (the agent restarts on your next message to pick this up; conversation preserved)\n`,
+    `output style set: ${outputStyle} (${outputStyleAppliesNote(pending, result.waitingFor, result.backgroundTasks)})\n`,
   );
+}
+
+/** When the new style is served — never "on your next message" for a change that waits (7312b7d5). */
+function outputStyleAppliesNote(
+  pending: boolean,
+  waitingFor: LiveBackgroundTask[] | undefined,
+  backgroundTasks: Record<string, unknown> | undefined,
+): string {
+  if (waitingFor) {
+    return "waits for the live background tasks to end; the agent keeps its current style until then";
+  }
+  if (backgroundTasks?.killed === true) {
+    return "the agent was restarted to pick this up; conversation preserved";
+  }
+  return pending
+    ? "pending — the agent is mid-turn; it restarts at the end of this turn to pick it up, conversation preserved"
+    : "the agent restarts on your next message to pick this up; conversation preserved";
 }
 
 export async function handleCancel(
@@ -2951,10 +2990,11 @@ export async function handleSetMode(
 export async function handleSetModel(
   explicitAgentName: string | undefined,
   modelId: string,
-  flags: StatusFlags,
+  flags: SetConfigFlags,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
+  assertWhenTasksEndAllowed("model", flags);
   const globalFlags = resolveGlobalFlags(command, config);
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
   const { setSessionModel } = await loadSessionModule();
@@ -2965,8 +3005,23 @@ export async function handleSetModel(
   const model =
     (await composeModelForSessionChange({ agentCommand: record.agentCommand, model: modelId })) ??
     modelId;
+  // brick 7312b7d5 K2 — only a provider-route change needs a new process (D1: a same-route model
+  // is applied live and ends nothing).
+  const gate = await gateSetterChange({
+    record,
+    explicitAgentName,
+    set: { setting: "model", value: modelId },
+    writtenValue: model,
+    gated: await modelRouteChangeIsGated(record, model, flags),
+    flags,
+    format: globalFlags.format,
+  });
+  if (gate.refused) {
+    return;
+  }
   const result = await setSessionModel({
     sessionId: record.acpxRecordId,
+    backgroundTaskConsent: gate.consent,
     modelId: model,
     mcpServers: config.mcpServers,
     nonInteractivePermissions: globalFlags.nonInteractivePermissions,
@@ -2996,7 +3051,7 @@ async function tryHandleSpecialConfigKey(
   configId: string,
   explicitAgentName: string | undefined,
   value: string,
-  flags: StatusFlags,
+  flags: SetConfigFlags,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<boolean> {
@@ -3044,10 +3099,11 @@ export async function handleSetConfigOption(
   explicitAgentName: string | undefined,
   configId: string,
   value: string,
-  flags: StatusFlags,
+  flags: SetConfigFlags,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
+  assertWhenTasksEndAllowed(isOutputStyleConfigKey(configId) ? "outputStyle" : undefined, flags);
   if (await tryHandleSpecialConfigKey(configId, explicitAgentName, value, flags, command, config)) {
     return;
   }
@@ -3117,7 +3173,7 @@ async function tryHandleRecordEditConfigKey(
   configId: string,
   explicitAgentName: string | undefined,
   value: string,
-  flags: StatusFlags,
+  flags: SetConfigFlags,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<boolean> {
@@ -3241,7 +3297,7 @@ function isOutputStyleConfigKey(configId: string): boolean {
 export async function handleSetOutputStyle(
   explicitAgentName: string | undefined,
   value: string,
-  flags: StatusFlags,
+  flags: SetConfigFlags,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
@@ -3253,12 +3309,29 @@ export async function handleSetOutputStyle(
   // itself validates nothing here, so this refusal is the only thing standing
   // between a typo and a session that reports a style it does not have.
   assertOutputStyleSupportedForRecord(record, value);
+  const gate = await gateSetterChange({
+    record,
+    explicitAgentName,
+    set: { setting: "outputStyle", value },
+    writtenValue: value,
+    gated: outputStyleChangeIsGated(record, value),
+    flags,
+    format: globalFlags.format,
+  });
+  if (gate.refused) {
+    return;
+  }
   const { setSessionOutputStyle } = await loadSessionModule();
   const result = await setSessionOutputStyle({
     sessionId: record.acpxRecordId,
     outputStyle: value,
+    backgroundTaskConsent: gate.consent,
   });
-  printSetOutputStyleResultByFormat(value, result, globalFlags.format);
+  printSetOutputStyleResultByFormat(
+    value,
+    { ...result, waitingFor: gate.waitingFor },
+    globalFlags.format,
+  );
 }
 
 function isAutoFailoverConfigKey(configId: string): boolean {
@@ -3462,10 +3535,11 @@ function printOnOffResultByFormat(
 export async function handleSetSubscription(
   explicitAgentName: string | undefined,
   subscriptionId: string,
-  flags: StatusFlags,
+  flags: SetConfigFlags,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
+  assertWhenTasksEndAllowed("subscription", flags);
   const globalFlags = resolveGlobalFlags(command, config);
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
   const trimmedId = subscriptionId.trim();
@@ -3482,11 +3556,24 @@ export async function handleSetSubscription(
   }
   const selector = resolveSessionTargetSelector({ flags, command });
   const record = await requireExplicitSessionRecord(selector, agent.agentName, config);
+  const gate = await gateSetterChange({
+    record,
+    explicitAgentName,
+    set: { setting: "subscription", value: subscriptionId },
+    writtenValue: trimmedId,
+    gated: accountChangeIsGated(record, "subscription", trimmedId),
+    flags,
+    format: globalFlags.format,
+  });
+  if (gate.refused) {
+    return;
+  }
   const { setSessionSubscription } = await loadSessionModule();
   const result = await setSessionSubscription({
     sessionId: record.acpxRecordId,
     subscriptionId: trimmedId,
     verbose: globalFlags.verbose,
+    backgroundTaskConsent: gate.consent,
   });
   printSetSubscriptionResultByFormat(result, globalFlags.format);
 }
@@ -3501,6 +3588,7 @@ function printSetSubscriptionResultByFormat(
     ownerRestartSkipped?: string;
     ownerRebind?: "next-turn";
     reap?: ReapReport;
+    backgroundTasks?: Record<string, unknown>;
   },
   format: OutputFormat,
 ): void {
@@ -3513,6 +3601,12 @@ function printSetSubscriptionResultByFormat(
       ownerRestarted: result.ownerRestarted,
       ...ownerRecycleDetailFields(result),
       ...reportOwnerRecycleReap(result.record.acpxRecordId, result.reap, format),
+      ...reportSetterBackgroundTasks(
+        result.record.acpxRecordId,
+        result.backgroundTasks,
+        undefined,
+        format,
+      ),
       acpxRecordId: result.record.acpxRecordId,
       acpxSessionId: result.record.acpSessionId,
     })
@@ -3573,10 +3667,11 @@ function assertSameCredentialClass(
 export async function handleSetProfile(
   explicitAgentName: string | undefined,
   profileId: string,
-  flags: StatusFlags,
+  flags: SetConfigFlags,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
+  assertWhenTasksEndAllowed("profile", flags);
   const globalFlags = resolveGlobalFlags(command, config);
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
   const trimmedId = profileId.trim();
@@ -3592,12 +3687,25 @@ export async function handleSetProfile(
   const selector = resolveSessionTargetSelector({ flags, command });
   const record = await requireExplicitSessionRecord(selector, agent.agentName, config);
   assertSameCredentialClass(record, target, registry);
+  const gate = await gateSetterChange({
+    record,
+    explicitAgentName,
+    set: { setting: "profile", value: profileId },
+    writtenValue: trimmedId,
+    gated: accountChangeIsGated(record, "profile", trimmedId),
+    flags,
+    format: globalFlags.format,
+  });
+  if (gate.refused) {
+    return;
+  }
 
   const { setSessionProfile } = await loadSessionModule();
   const result = await setSessionProfile({
     sessionId: record.acpxRecordId,
     profileId: trimmedId,
     verbose: globalFlags.verbose,
+    backgroundTaskConsent: gate.consent,
   });
   printSetProfileResultByFormat(result, globalFlags.format);
 }
@@ -3612,6 +3720,7 @@ function printSetProfileResultByFormat(
     ownerRestartSkipped?: string;
     ownerRebind?: "next-turn";
     reap?: ReapReport;
+    backgroundTasks?: Record<string, unknown>;
   },
   format: OutputFormat,
 ): void {
@@ -3624,6 +3733,12 @@ function printSetProfileResultByFormat(
       ownerRestarted: result.ownerRestarted,
       ...ownerRecycleDetailFields(result),
       ...reportOwnerRecycleReap(result.record.acpxRecordId, result.reap, format),
+      ...reportSetterBackgroundTasks(
+        result.record.acpxRecordId,
+        result.backgroundTasks,
+        undefined,
+        format,
+      ),
       acpxRecordId: result.record.acpxRecordId,
       acpxSessionId: result.record.acpSessionId,
     })

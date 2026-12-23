@@ -50,6 +50,8 @@ import {
   type QueueOwnerErrorMessage,
   type QueueOwnerMessage,
   type QueueOwnerScheduleCloseResultMessage,
+  type QueueOwnerBindSettingsResultMessage,
+  type BindSettingsConsent,
   type QueueRequest,
 } from "./messages.js";
 import { noteSessionCloseDrain } from "./session-close-intent.js";
@@ -448,6 +450,14 @@ export type QueueOwnerControlHandlers = {
   queryActiveTurn: () => boolean;
   /** brick ad6ba1c2 (Contract C4): the live background tasks, read-only. Optional: test owners omit it. */
   queryBackgroundTasks?: () => BackgroundTaskAnswer;
+  /**
+   * brick 7312b7d5 K3.2 — a person's consent to end the named tasks so a written settings change
+   * binds: at once when idle (the answer carries the reap), at the running turn's end otherwise.
+   * Optional: an owner without it answers `QUEUE_REQUEST_INVALID`, read as `consentDelivered:false`.
+   */
+  bindSettings?: (
+    consent: BindSettingsConsent,
+  ) => Promise<{ bound: "now" | "turn-end"; backgroundTasks?: Record<string, unknown> }>;
 };
 
 type SessionQueueOwnerOptions = {
@@ -706,6 +716,14 @@ export class SessionQueueOwner {
       this.waiters.shift()?.(undefined);
     }
     return { scheduled: true, activeTurn };
+  }
+
+  /**
+   * brick 7312b7d5 K3.2 — wake a runtime parked in `nextBatch` (it returns `undefined`), so an idle
+   * owner binds a consented settings change now instead of at its next poll (up to 5 s later).
+   */
+  wakeIdleWait(): void {
+    this.waiters.shift()?.(undefined);
   }
 
   /** The pending deferred close, removed — the runtime then either performs it or drops it. */
@@ -1291,6 +1309,7 @@ export class SessionQueueOwner {
     return this.handleSessionControlQueueRequest(socket, request);
   }
 
+  // eslint-disable-next-line complexity -- flat request dispatcher; one branch per control verb (7312b7d5 added bind_settings)
   private handleSessionControlQueueRequest(socket: net.Socket, request: QueueRequest): boolean {
     if (request.type === "set_mode") {
       this.handleControlRequest({
@@ -1358,6 +1377,28 @@ export class SessionQueueOwner {
           type: "query_active_turn_result",
           requestId: request.requestId,
           active: this.controlHandlers.queryActiveTurn(),
+        }),
+      });
+      return true;
+    }
+    if (request.type === "bind_settings") {
+      const bindSettings = this.controlHandlers.bindSettings;
+      if (!bindSettings) {
+        this.failRequest(
+          socket,
+          request.requestId,
+          "Invalid queue request",
+          "QUEUE_REQUEST_INVALID",
+        );
+        return true;
+      }
+      this.handleControlRequest<QueueOwnerBindSettingsResultMessage>({
+        socket,
+        requestId: request.requestId,
+        run: async () => ({
+          type: "bind_settings_result",
+          requestId: request.requestId,
+          ...(await bindSettings(request.consent)),
         }),
       });
       return true;

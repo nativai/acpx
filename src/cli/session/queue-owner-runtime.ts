@@ -5,6 +5,7 @@ import { AcpClient } from "../../acp/client.js";
 import { formatErrorMessage } from "../../acp/error-normalization.js";
 import { harnessIdForAgentCommand } from "../../acp/harness-capabilities.js";
 import { supportsMidTurnPromptInjection } from "../../acp/mid-turn-injection-support.js";
+import { resolveOpenRouterRouteModel } from "../../acp/openrouter-routing.js";
 import { withTimeout } from "../../async-control.js";
 import { defaultBoxRuntimeInfoPath } from "../../box-runtime-info.js";
 import { QueueConnectionError, SessionClosedError } from "../../errors.js";
@@ -16,6 +17,7 @@ import {
   inAgentPod,
   type PodReleaseDetail,
 } from "../../pod/release-staleness.js";
+import { unmeasuredReap, type ReapReport } from "../../process-tree-reap.js";
 import { promptToDisplayText } from "../../prompt-content.js";
 import { bindRecordToDefaultAccount } from "../../runtime/engine/default-account-binding.js";
 import { applyLifecycleSnapshotToRecord } from "../../runtime/engine/lifecycle.js";
@@ -24,6 +26,7 @@ import {
   sessionOptionsFromRecord,
   type SessionAgentOptions,
 } from "../../runtime/engine/session-options.js";
+import { applyConfigOptionsToRecord } from "../../session/config-options.js";
 import { applyDepthAsMode } from "../../session/depth-application.js";
 import { SessionEventWriter } from "../../session/events.js";
 import { mergeLatestDurableAcpxPreferences } from "../../session/mode-preference.js";
@@ -44,6 +47,7 @@ import {
 import { sessionContextFromRecord } from "../../session/session-context.js";
 import {
   bindTurnOwnWrites,
+  MODEL_SLOT,
   settingsBindingFingerprint,
   withoutSettingsFlags,
 } from "../../session/settings-binding.js";
@@ -55,6 +59,7 @@ import type {
   SessionRecord,
   SessionSendOutcome,
 } from "../../types.js";
+import { backgroundTasksJson } from "../background-task-gate.js";
 import { wasAnotherCopyCancelled } from "../queue/accepted-message-ids.js";
 import { canJoinBatch, type DeferredCloseRequest } from "../queue/ipc-server.js";
 import {
@@ -80,9 +85,10 @@ import {
   refreshQueueOwnerLease,
   releaseQueueOwnerLeaseSync,
 } from "../queue/lease-store.js";
+import type { BindSettingsConsent } from "../queue/messages.js";
 import { QueueOwnerTurnController } from "../queue/owner-turn-controller.js";
 import { terminalizeAbsorbedDeliveriesOnOwnerExit } from "./absorbed-delivery-registry.js";
-import { createBackgroundTaskTracker } from "./background-task-tracker.js";
+import { createBackgroundTaskTracker, type LiveBackgroundTask } from "./background-task-tracker.js";
 import {
   DEFAULT_QUEUE_OWNER_TTL_MS,
   normalizeOwnerIdleReleaseMs,
@@ -91,6 +97,14 @@ import {
   type SessionSendOptions,
 } from "./contracts.js";
 import { reapTranscriptsAtOwnerExit, type OwnerExitKind } from "./owner-exit-transcript-reap.js";
+import {
+  createOwnerSettingsBinder,
+  forcingSetting,
+  reportBackgroundTasksEnded,
+  settingsKillReason,
+  type BackgroundTasksEndedReason,
+  type LiveSetting,
+} from "./owner-settings-binder.js";
 import {
   clearBackgroundTaskChip,
   createOwnerSignalReap,
@@ -330,9 +344,42 @@ async function applyOnOwnerClient<T>(
   return { value };
 }
 
+// Between turns only, so an adapter that never answers delays one turn start, not the session.
+const LIVE_SETTING_TIMEOUT_MS = 30_000;
+
+/**
+ * brick 7312b7d5 Amendment A-4 — a model or effort taken mid-turn (e18c10a3), applied to the held
+ * session before the next prompt, through the SAME calls as an idle set. No stream writer is open at
+ * a turn start, so what the adapter re-advertises (the new model's effort ladder) is put on the record
+ * here, as a connect does.
+ */
+async function applyLiveSettingOnOwner(
+  sessionRecordId: string,
+  getSharedClient: () => AcpClient,
+  setting: LiveSetting,
+): Promise<boolean> {
+  const applied = await applyOnOwnerClient(sessionRecordId, getSharedClient, async (held) => {
+    const mark = held.client.markAdvertisement();
+    const timeoutMs = LIVE_SETTING_TIMEOUT_MS;
+    if (setting.kind === "model") {
+      await applySetModelToConnectedSession({ ...held, modelId: setting.value, timeoutMs });
+    } else {
+      const { configId, value } = setting;
+      await applySetConfigOptionToConnectedSession({ ...held, configId, value, timeoutMs });
+    }
+    applyConfigOptionsToRecord(held.record, {
+      configOptions: held.client.advertisedConfigOptionsSince(mark),
+    });
+  });
+  return applied !== undefined;
+}
+
 function createQueueOwnerTurnController(
   options: QueueOwnerRuntimeOptions,
   getSharedClient: () => AcpClient,
+  // brick 7312b7d5 K3.1 — the memo of LIVE slots applied to the HELD session (never the direct
+  // connect: that applies to a second client, not to the process holding the tasks).
+  noteLiveApplied: (slot: string, value: unknown) => void,
 ): QueueOwnerTurnController {
   const directOptions = (timeoutMs?: number) => ({
     sessionRecordId: options.sessionId,
@@ -362,7 +409,9 @@ function createQueueOwnerTurnController(
         getSharedClient,
         async (held) => await applySetModelToConnectedSession({ ...held, modelId, timeoutMs }),
       );
-      if (!applied) {
+      if (applied) {
+        noteLiveApplied(MODEL_SLOT, modelId);
+      } else {
         await runSessionSetModelDirect({ ...directOptions(timeoutMs), modelId });
       }
     },
@@ -374,6 +423,7 @@ function createQueueOwnerTurnController(
           await applySetConfigOptionToConnectedSession({ ...held, configId, value, timeoutMs }),
       );
       if (applied) {
+        noteLiveAppliedConfigOption(noteLiveApplied, configId, value);
         return applied.value;
       }
       const result = await runSessionSetConfigOptionDirect({
@@ -384,6 +434,20 @@ function createQueueOwnerTurnController(
       return result.response;
     },
   });
+}
+
+/** The effort slots a held-session `set_config_option` binds (`setDesiredConfigOption` writes both for `effort`). */
+function noteLiveAppliedConfigOption(
+  note: (slot: string, value: unknown) => void,
+  configId: string,
+  value: string,
+): void {
+  if (configId === "effort" || configId === "reasoning_effort") {
+    note(`desired_config_options.${configId}`, value);
+  }
+  if (configId === "effort") {
+    note("session_options.effort", value);
+  }
 }
 
 function logDeferredCancelFailure(error: unknown, verbose?: boolean): void {
@@ -1259,6 +1323,95 @@ export function formatOwnerReleaseLine(input: {
   );
 }
 
+/**
+ * brick 7312b7d5 K2 — C2's object for a rebuild a consent drove: the consented tasks, then any task
+ * outside the consent (an account rebind's race, D6) as a late task — never ended without a name.
+ */
+function consentedKillReply(
+  consent: BindSettingsConsent | undefined,
+  tasksBefore: LiveBackgroundTask[],
+  ended: { reap?: ReapReport; claudeGone: boolean } | undefined,
+): { backgroundTasks?: Record<string, unknown> } {
+  if (!consent || tasksBefore.length === 0) {
+    return {};
+  }
+  const consented = new Set(consent.taskIds);
+  return {
+    backgroundTasks: backgroundTasksJson(
+      {
+        queried: true,
+        killed: true,
+        tasks: tasksBefore.filter((task) => consented.has(task.taskId)),
+      },
+      ended?.reap ?? unmeasuredReap(),
+      ended?.claudeGone ?? false,
+      tasksBefore.filter((task) => !consented.has(task.taskId)),
+    ),
+  };
+}
+
+/** brick 7312b7d5 K3.2 — what the owner answers a `bind_settings`. */
+type BindSettingsReply = { bound: "now" | "turn-end"; backgroundTasks?: Record<string, unknown> };
+
+type KillReason = { reason: BackgroundTasksEndedReason; from?: string; to?: string };
+
+/** K5 — why a rebuild before (or between) turns ended the tasks. */
+function rebuildKillReason(
+  reason: SharedClientRebindReason,
+  record: SessionRecord,
+  tasks: readonly LiveBackgroundTask[],
+  consent: BindSettingsConsent | undefined,
+): KillReason {
+  if (reason.kind === "settings") {
+    return { reason: settingsKillReason(tasks, consent) };
+  }
+  const from = record.acpx?.session_options?.account_switch?.fromProfile;
+  return {
+    reason: reason.trigger === "lock" ? "lock-switch" : "selection",
+    ...(from ? { from } : {}),
+    to: reason.profile,
+  };
+}
+
+/** K5 — why a turn-boundary exit ends the tasks: failover (or the fable-degrade riding it), a lock, a refused command. */
+async function recycleKillReason(
+  sessionId: string,
+  exitReason: string,
+  turnStartedAt: string,
+): Promise<KillReason> {
+  if (exitReason === "lock-blocked" || exitReason === "agent-command-refused") {
+    return { reason: exitReason };
+  }
+  const options = (await resolveSessionRecord(sessionId).catch(() => undefined))?.acpx
+    ?.session_options;
+  return (
+    fableDegradeDuring(options?.fable_degrade, turnStartedAt) ?? {
+      reason: "failover",
+      ...switchEnds(options?.account_switch),
+    }
+  );
+}
+
+/** A fable→opus degrade stamped during this turn rides the failover recycle (failover.ts). */
+function fableDegradeDuring(
+  degrade: { from: string; to: string; at: string } | undefined,
+  turnStartedAt: string,
+): KillReason | undefined {
+  return degrade && degrade.at >= turnStartedAt
+    ? { reason: "fable-degrade", from: degrade.from, to: degrade.to }
+    : undefined;
+}
+
+function switchEnds(switched: { fromProfile?: string; toProfile?: string } | undefined): {
+  from?: string;
+  to?: string;
+} {
+  return {
+    ...(switched?.fromProfile ? { from: switched.fromProfile } : {}),
+    ...(switched?.toProfile ? { to: switched.toProfile } : {}),
+  };
+}
+
 function logTurnBoundaryRecycle(sessionId: string, reason: string, liveBackgroundTasks: number) {
   process.stderr.write(
     `[acpx] queue owner recycling session ${sessionId} after turn (reason=${reason}); ` +
@@ -1309,6 +1462,8 @@ async function replaceSharedClientInPlace(params: {
   sessionOptions: SessionAgentOptions | undefined;
   liveBackgroundTasks: number;
   taskReaper?: OwnerTaskReaper;
+  /** brick 7312b7d5 K5 — after the old client closed and its tasks were reaped, before the chip clear. */
+  onEnded?: (reap: ReapReport | undefined, claudeGone: boolean) => Promise<void>;
 }): Promise<AcpClient | undefined> {
   const { options, reason } = params;
   const startedAt = Date.now();
@@ -1320,18 +1475,7 @@ async function replaceSharedClientInPlace(params: {
     return undefined;
   }
   // brick ad6ba1c2 §5.2 F — the old adapter's tasks, admitted before its client closes.
-  const snapshot = params.taskReaper?.snapshot();
-  await params.current.close().catch(() => {});
-  if (snapshot) {
-    const cause =
-      reason.kind === "settings" ? "a settings rebind" : `a switch to ${reason.profile}`;
-    const reaped = await reapAndLogOnOwnerExit(options.sessionId, cause, snapshot);
-    await clearChipIfStillOpen(
-      options.sessionId,
-      params.liveBackgroundTasks,
-      reaped?.taskProcesses ?? 0,
-    );
-  }
+  await closeAndReapOldClient(params);
   // The time this adds to the turn: building the client spawns nothing (the adapter
   // starts when the turn connects, as on any cold owner); closing the old one costs
   // nothing on a cold owner and one graceful adapter exit on a warm one.
@@ -1345,6 +1489,33 @@ async function replaceSharedClientInPlace(params: {
           `(by ${reason.trigger}); ${replaced}`,
   );
   return replacement;
+}
+
+/**
+ * brick ad6ba1c2 §5.2 F — the old adapter's tasks, admitted before its client closes; then (brick
+ * 7312b7d5 K5) the caller's report, BEFORE the chip-clearing empty `_claude/backgroundTasks` line.
+ */
+async function closeAndReapOldClient(params: {
+  options: QueueOwnerRuntimeOptions;
+  current: AcpClient;
+  reason: SharedClientRebindReason;
+  liveBackgroundTasks: number;
+  taskReaper?: OwnerTaskReaper;
+  onEnded?: (reap: ReapReport | undefined, claudeGone: boolean) => Promise<void>;
+}): Promise<void> {
+  const { reason } = params;
+  const sessionId = params.options.sessionId;
+  const snapshot = params.taskReaper?.snapshot();
+  const claudeGone = await params.current.close().then(
+    () => true,
+    () => false,
+  );
+  const cause = reason.kind === "settings" ? "a settings rebind" : `a switch to ${reason.profile}`;
+  const reaped = snapshot ? await reapAndLogOnOwnerExit(sessionId, cause, snapshot) : undefined;
+  await params.onEnded?.(reaped, claudeGone).catch(() => {});
+  if (snapshot) {
+    await clearChipIfStillOpen(sessionId, params.liveBackgroundTasks, reaped?.taskProcesses ?? 0);
+  }
 }
 
 function sharedClientRebuildFailedLine(
@@ -1447,13 +1618,24 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
   // from the record that client is built from. A settings verb no longer stops this owner: the
   // pre-turn check compares the fresh record with `boundSettings` and rebinds in place.
   let ownerSessionOptions = options.sessionOptions;
-  let boundSettings = settingsBindingFingerprint(sessionRecord);
   let sharedClient = await createQueueOwnerSharedClient(
     options,
     sessionRecord,
     ownerSessionOptions,
   );
   const backgroundTasks = createBackgroundTaskTracker();
+  // brick 7312b7d5 K3 — the binding (6e27669f's `boundSettings`), the LIVE memo, and a person's
+  // consent, all in this owner's memory. The pre-turn check and every consented bind ask it.
+  const settingsBinder = createOwnerSettingsBinder({
+    sessionId: options.sessionId,
+    initialRecord: sessionRecord,
+    liveTasks: () => backgroundTasks.list().tasks,
+    isRouted: async (model) =>
+      (await resolveOpenRouterRouteModel({ agentCommand: sessionRecord.agentCommand, model })) !==
+      undefined,
+    applyLive: async (setting) =>
+      await applyLiveSettingOnOwner(options.sessionId, () => sharedClient, setting),
+  });
   // brick ad6ba1c2 v3 — admission reads the LIVE set at reap time; no remembered state (§5.4).
   const ownerTaskReaper = createOwnerTaskReaper({
     getTaskSet: () => ({
@@ -1494,7 +1676,111 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
   // How often an idle owner ASKS its gate. Deliberately NOT the quiescence window:
   // before this, the two were one variable, so the only way to check more often was
   // to shorten the window — which relaxes the gate. See the call site.
-  const turnController = createQueueOwnerTurnController(options, () => sharedClient);
+  const turnController = createQueueOwnerTurnController(
+    options,
+    () => sharedClient,
+    (slot, value) => settingsBinder.noteLiveApplied(slot, value),
+  );
+
+  // brick 7312b7d5 K3.2 — callers of `bind_settings` waiting for an idle bind's outcome.
+  const bindReplies: Array<(reply: BindSettingsReply) => void> = [];
+  const settleBindReplies = (reply: BindSettingsReply): void => {
+    for (const resolve of bindReplies.splice(0)) {
+      resolve(reply);
+    }
+  };
+
+  /**
+   * Rebuild the shared client in place — a settings rebind or an account switch decided before a
+   * turn (brick 6e27669f / brick://3356183e) — and, when that ended live background tasks, say so
+   * everywhere (K5): the reason, which tasks a person consented to, and the reap.
+   */
+  const rebuildSharedClient = async (
+    reason: SharedClientRebindReason,
+  ): Promise<{ client?: AcpClient; backgroundTasks?: Record<string, unknown> }> => {
+    const record = await resolveSessionRecord(options.sessionId);
+    const fingerprint = settingsBindingFingerprint(record);
+    // Before ANY rebuild: a lock or selection switch that coincides with a
+    // pending set must not let a spawn-time `--model` win again.
+    if (fingerprint !== settingsBinder.bound()) {
+      ownerSessionOptions = withoutSettingsFlags(ownerSessionOptions);
+    }
+    const boundBefore = settingsBinder.bound();
+    const tasksBefore = backgroundTasks.list().tasks;
+    const consent = settingsBinder.consent();
+    let ended: { reap?: ReapReport; claudeGone: boolean } | undefined;
+    const replaced = await replaceSharedClientInPlace({
+      options,
+      current: sharedClient,
+      reason,
+      record,
+      sessionOptions: ownerSessionOptions,
+      liveBackgroundTasks: tasksBefore.length,
+      taskReaper: ownerTaskReaper,
+      onEnded: async (reap, claudeGone) => {
+        ended = { reap, claudeGone };
+        await reportBackgroundTasksEnded({
+          sessionId: options.sessionId,
+          ...rebuildKillReason(reason, record, tasksBefore, consent),
+          tasks: tasksBefore,
+          consentedTaskIds: consent?.taskIds,
+          reap,
+          ...(reason.kind === "settings" ? { setting: forcingSetting(boundBefore, record) } : {}),
+          ownerSurvives: true,
+        });
+      },
+    });
+    if (!replaced) {
+      return {};
+    }
+    settingsBinder.rebuilt(record);
+    stopObservingBackgroundTasks();
+    sharedClient = replaced;
+    backgroundTasks.reset();
+    stopObservingBackgroundTasks = sharedClient.observeInbound(observeBackgroundTasks);
+    return { client: replaced, ...consentedKillReply(consent, tasksBefore, ended) };
+  };
+
+  /** K3.2 — the bind a consent asked for, at idle or at a turn's end. The consent ends with it. */
+  const performConsentedBind = async (): Promise<BindSettingsReply> => {
+    const record = await resolveSessionRecord(options.sessionId);
+    const check = await settingsBinder.check(record);
+    if (check === "rebind") {
+      const rebuilt = await rebuildSharedClient({ kind: "settings" });
+      if (rebuilt.client) {
+        return {
+          bound: "now",
+          backgroundTasks: rebuilt.backgroundTasks ?? { queried: true, killed: false, tasks: [] },
+        };
+      }
+    }
+    settingsBinder.clearConsent();
+    return { bound: "now", backgroundTasks: unendedBindReply(record) };
+  };
+
+  /** K3.1 at the turn start. A consented idle bind a turn overtook is answered here. */
+  const preTurnSettingsCheck = async (record: SessionRecord): Promise<boolean | "folded"> => {
+    const check = await settingsBinder.check(record);
+    if (check === "rebind") {
+      return true;
+    }
+    if (bindReplies.length > 0) {
+      settingsBinder.clearConsent();
+      settleBindReplies({ bound: "now", backgroundTasks: unendedBindReply(record) });
+    }
+    return check === "folded" ? "folded" : false;
+  };
+
+  /** Nothing ended: already bound, bound without a rebuild, or deferred for a task outside the consent. */
+  const unendedBindReply = (record: SessionRecord): Record<string, unknown> => {
+    const deferred = settingsBindingFingerprint(record) !== settingsBinder.bound();
+    return {
+      queried: true,
+      killed: false,
+      tasks: backgroundTasks.list().tasks,
+      ...(deferred ? { appliesAt: "when-tasks-end" } : {}),
+    };
+  };
 
   // Deploy-staleness signal (Path 1, W13-24-10). Capture the owner's build token
   // at spawn; re-read it at each idle check. A difference means a deploy happened
@@ -1641,6 +1927,26 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
           ...backgroundTasks.list(),
           monitorCommands: backgroundTasks.monitorCommands(),
         }),
+        // brick 7312b7d5 K3.2 — busy: at that turn's end; idle: now (the idle wait is woken).
+        bindSettings: async (consent: BindSettingsConsent) => {
+          settingsBinder.setConsent(consent);
+          if (turnController.hasActiveTurn()) {
+            const ids = new Set(consent.taskIds);
+            return {
+              bound: "turn-end" as const,
+              backgroundTasks: {
+                queried: true,
+                killed: false,
+                appliesAt: "turn-end",
+                tasks: backgroundTasks.list().tasks.filter((task) => ids.has(task.taskId)),
+              },
+            };
+          }
+          return await new Promise<BindSettingsReply>((resolve) => {
+            bindReplies.push(resolve);
+            owner?.wakeIdleWait();
+          });
+        },
       },
       {
         maxQueueDepth,
@@ -1924,6 +2230,13 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         ownerExitReason = "session-close";
         break;
       }
+      // brick 7312b7d5 K3.2 — a consent handed over while idle binds NOW (the wait was woken).
+      if (!batch && bindReplies.length > 0) {
+        await idleDrain.stop();
+        settleBindReplies(await performConsentedBind());
+        idleDrain = await startIdleStreamDrain();
+        continue;
+      }
       if (!batch) {
         // A full idle window elapsed; subsequent waits use the steady cadence.
         isFirstTask = false;
@@ -2026,6 +2339,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
 
       const turnBatch = batch;
       const head = turnBatch[0];
+      const turnStartedAt = new Date().toISOString();
       midTurnCaptureActive = midTurnInjectionSupported;
       personMessageInTurn = false;
       try {
@@ -2041,8 +2355,8 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
               suppressSdkConsoleErrors: options.suppressSdkConsoleErrors,
               promptRetries: head.promptRetries ?? 0,
               sessionOptions: ownerSessionOptions,
-              settingsBindingDiffers: (record) =>
-                settingsBindingFingerprint(record) !== boundSettings,
+              // brick 7312b7d5 K3.1 — the kill-point check: fold, rebind, or defer.
+              settingsBindingDiffers: async (record) => await preTurnSettingsCheck(record),
               onClientAvailable: setActiveController,
               onClientClosed: clearActiveController,
               onPromptActive: async () => {
@@ -2051,31 +2365,18 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
               },
               liveBackgroundTaskCount: backgroundTasks.liveCount,
               replaceSharedClient: async (reason) => {
-                const record = await resolveSessionRecord(options.sessionId);
-                const fingerprint = settingsBindingFingerprint(record);
-                // Before ANY rebuild: a lock or selection switch that coincides with a
-                // pending set must not let a spawn-time `--model` win again.
-                if (fingerprint !== boundSettings) {
-                  ownerSessionOptions = withoutSettingsFlags(ownerSessionOptions);
+                const rebuilt = await rebuildSharedClient(reason);
+                if (rebuilt.client && bindReplies.length > 0) {
+                  settleBindReplies({
+                    bound: "now",
+                    backgroundTasks: rebuilt.backgroundTasks ?? {
+                      queried: true,
+                      killed: false,
+                      tasks: [],
+                    },
+                  });
                 }
-                const replaced = await replaceSharedClientInPlace({
-                  options,
-                  current: sharedClient,
-                  reason,
-                  record,
-                  sessionOptions: ownerSessionOptions,
-                  liveBackgroundTasks: backgroundTasks.liveCount(),
-                  taskReaper: ownerTaskReaper,
-                });
-                if (replaced) {
-                  boundSettings = fingerprint;
-                  stopObservingBackgroundTasks();
-                  sharedClient = replaced;
-                  backgroundTasks.reset();
-                  stopObservingBackgroundTasks =
-                    sharedClient.observeInbound(observeBackgroundTasks);
-                }
-                return replaced;
+                return rebuilt.client;
               },
               onFailoverSwitched: (newProfileId, trigger) => {
                 recycleOwnerAfterTask = true;
@@ -2087,6 +2388,17 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
                 }
               },
               onSessionCwdMissing: () => {
+                // brick 7312b7d5 K4 — DEFERS while background tasks live: every turn start refuses
+                // anyway, and the 0c593c10 release gate frees this owner once they have ended.
+                const live = backgroundTasks.liveCount();
+                if (live > 0) {
+                  process.stderr.write(
+                    `[acpx] queue owner keeps session ${options.sessionId} (reason=session-cwd-missing): ` +
+                      `${live} live background task(s); turns stay refused, and the owner is released ` +
+                      "once they have ended\n",
+                  );
+                  return;
+                }
                 // brick 45917618 §5.6: the folder is gone — let the warm adapter go, so the
                 // session is cold and any later spawn meets the spawn-site check too.
                 recycleOwnerAfterTask = true;
@@ -2183,6 +2495,10 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         ownerExitReason = "session-close";
         break;
       }
+      // brick 7312b7d5 K3.2 — a consent that arrived during this turn binds at its end.
+      if (bindReplies.length > 0 || settingsBinder.hasConsent()) {
+        settleBindReplies(await performConsentedBind());
+      }
       // If the advertised pathname disappeared during a turn, restore it only
       // after the authoritative local turn state is idle and no queued work
       // remains. This never cancels, kills, or replays active work.
@@ -2198,10 +2514,12 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
       // rebind for it. An outside change stays pending (bindTurnOwnWrites).
       const afterTurn = await resolveSessionRecord(options.sessionId).catch(() => undefined);
       if (afterTurn) {
-        boundSettings = bindTurnOwnWrites(
-          boundSettings,
-          afterTurn,
-          mergeSessionOptions(head.sessionOptions, ownerSessionOptions),
+        settingsBinder.setBound(
+          bindTurnOwnWrites(
+            settingsBinder.bound(),
+            afterTurn,
+            mergeSessionOptions(head.sessionOptions, ownerSessionOptions),
+          ),
         );
       }
       // Restart idle drain to capture teammate activity until next prompt
@@ -2235,6 +2553,13 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         // no reason. Non-verbose, like the idle-release line.
         ownerExitReason = recycleReason ?? "account-switch";
         logTurnBoundaryRecycle(options.sessionId, ownerExitReason, backgroundTasks.liveCount());
+        // brick 7312b7d5 K4/K5 — never silent: the reason reaches the UI and the spawner.
+        await reportBackgroundTasksEnded({
+          sessionId: options.sessionId,
+          ...(await recycleKillReason(options.sessionId, ownerExitReason, turnStartedAt)),
+          tasks: backgroundTasks.list().tasks,
+          ownerSurvives: false,
+        });
         ownerExitKind = "turn-boundary-recycle";
         break;
       }

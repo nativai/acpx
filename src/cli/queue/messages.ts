@@ -220,6 +220,22 @@ export type QueueScheduleCloseRequest = {
   onlyIfActiveTurn?: boolean;
 };
 
+// brick 7312b7d5 K3.2 — a person's consent to end the named live background tasks so that the owner
+// binds a settings change the verb has ALREADY written to the record. The consent lives in the
+// owner's memory only (an owner that exits drops it: a new owner has no tasks); the rebuild that
+// uses it consumes it. `slots` are binding-slot names (settings-binding.ts) → the consented value.
+export type BindSettingsConsent = {
+  taskIds: string[];
+  slots: Record<string, unknown>;
+};
+
+export type QueueBindSettingsRequest = {
+  type: "bind_settings";
+  requestId: string;
+  ownerGeneration?: number;
+  consent: BindSettingsConsent;
+};
+
 export type QueueRequest =
   | QueueSubmitRequest
   | QueueSubmitPromptBatchRequest
@@ -232,7 +248,8 @@ export type QueueRequest =
   | QueueQueryActiveTurnRequest
   | QueueQueryBackgroundTasksRequest
   | QueueDrainDeliveriesRequest
-  | QueueScheduleCloseRequest;
+  | QueueScheduleCloseRequest
+  | QueueBindSettingsRequest;
 
 export type QueueOwnerAcceptedMessage = {
   type: "accepted";
@@ -365,6 +382,20 @@ export type QueueOwnerScheduleCloseResultMessage = {
   activeTurn: boolean;
 };
 
+/**
+ * brick 7312b7d5 K3.2 — `now`: the owner was idle and has bound (rebuilt, tasks ended);
+ * `backgroundTasks` is C2's object with the reap. `turn-end`: a turn is running; the owner binds when
+ * it ends and reports through K5. `backgroundTasks` is opaque here: built by the owner, printed by the
+ * CLI, never interpreted on the way.
+ */
+export type QueueOwnerBindSettingsResultMessage = {
+  type: "bind_settings_result";
+  requestId: string;
+  ownerGeneration?: number;
+  bound: "now" | "turn-end";
+  backgroundTasks?: Record<string, unknown>;
+};
+
 export type QueueOwnerErrorMessage = {
   type: "error";
   requestId: string;
@@ -396,6 +427,7 @@ export type QueueOwnerMessage =
   | QueueOwnerBackgroundTasksResultMessage
   | QueueOwnerDrainResultMessage
   | QueueOwnerScheduleCloseResultMessage
+  | QueueOwnerBindSettingsResultMessage
   | QueueOwnerErrorMessage;
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -677,6 +709,7 @@ function parsePositiveTimeout(value: unknown): number | undefined {
   return Math.round(value);
 }
 
+// eslint-disable-next-line complexity -- flat type dispatcher; one case per request type (7312b7d5 added bind_settings)
 function parseTypedQueueRequest(
   request: Record<string, unknown>,
   context: QueueRequestContext,
@@ -698,6 +731,8 @@ function parseTypedQueueRequest(
       return parseSetDepthRequest(request, context);
     case "schedule_close":
       return parseScheduleCloseRequest(request, context);
+    case "bind_settings":
+      return parseBindSettingsRequest(request, context);
     default:
       return parsePayloadlessQueueRequest(request.type, context);
   }
@@ -1043,6 +1078,28 @@ function parseScheduleCloseRequest(
   };
 }
 
+function parseBindSettingsRequest(
+  request: Record<string, unknown>,
+  context: QueueRequestContext,
+): QueueBindSettingsRequest | null {
+  const consent = asRecord(request.consent);
+  const slots = asRecord(consent?.slots);
+  if (
+    !consent ||
+    !slots ||
+    !Array.isArray(consent.taskIds) ||
+    !consent.taskIds.every((id) => typeof id === "string" && id.length > 0)
+  ) {
+    return null;
+  }
+  return {
+    type: "bind_settings",
+    requestId: context.requestId,
+    ownerGeneration: context.ownerGeneration,
+    consent: { taskIds: consent.taskIds as string[], slots: { ...slots } },
+  };
+}
+
 function parseSetConfigOptionRequest(
   request: Record<string, unknown>,
   context: QueueRequestContext,
@@ -1186,6 +1243,7 @@ const QUEUE_OWNER_MESSAGE_PARSERS: Record<string, QueueOwnerMessageParser> = {
   set_depth_result: parseSetDepthResultOwnerMessage,
   drain_deliveries_result: parseDrainResultOwnerMessage,
   schedule_close_result: parseScheduleCloseResultOwnerMessage,
+  bind_settings_result: parseBindSettingsResultOwnerMessage,
   error: parseErrorOwnerMessage,
 };
 
@@ -1193,6 +1251,22 @@ function queueOwnerMessageParser(type: string): QueueOwnerMessageParser | undefi
   return Object.hasOwn(QUEUE_OWNER_MESSAGE_PARSERS, type)
     ? QUEUE_OWNER_MESSAGE_PARSERS[type]
     : undefined;
+}
+
+function parseBindSettingsResultOwnerMessage(
+  message: Record<string, unknown>,
+  context: QueueOwnerMessageContext,
+): QueueOwnerBindSettingsResultMessage | null {
+  if (message.bound !== "now" && message.bound !== "turn-end") {
+    return null;
+  }
+  const backgroundTasks = asRecord(message.backgroundTasks);
+  return {
+    type: "bind_settings_result",
+    ...context,
+    bound: message.bound,
+    ...(backgroundTasks ? { backgroundTasks } : {}),
+  };
 }
 
 function parseScheduleCloseResultOwnerMessage(

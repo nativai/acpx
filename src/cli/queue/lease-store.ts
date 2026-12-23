@@ -339,7 +339,7 @@ function protocolFeaturesField(value: unknown): { protocolFeatures?: readonly st
 }
 
 /** The request types this build's owners understand beyond `submit_prompt` (UMQ K3). */
-export const OWNER_PROTOCOL_FEATURES: readonly string[] = ["submit_prompt_batch"];
+export const OWNER_PROTOCOL_FEATURES: readonly string[] = ["submit_prompt_batch", "bind_settings"];
 
 /**
  * UMQ K3 — PERMANENT, not scaffolding. An owner started by an older acpx can live indefinitely
@@ -349,6 +349,16 @@ export const OWNER_PROTOCOL_FEATURES: readonly string[] = ["submit_prompt_batch"
  */
 export function ownerSupportsBatchSubmit(owner: QueueOwnerRecord | undefined | null): boolean {
   return owner?.protocolFeatures?.includes("submit_prompt_batch") === true;
+}
+
+/**
+ * brick 7312b7d5 Amendment A-3 — PERMANENT, like the batch flag: an owner whose lease lists
+ * `bind_settings` takes a consent AND holds a gated settings change back while background tasks
+ * live (K3.1). An owner built before 7312b7d5 does neither — it rebinds and ends the tasks at its
+ * next turn — so "the change waits" may be promised only for an owner that says so here.
+ */
+export function ownerSupportsSettingsDefer(owner: QueueOwnerRecord | undefined | null): boolean {
+  return owner?.protocolFeatures?.includes("bind_settings") === true;
 }
 
 /**

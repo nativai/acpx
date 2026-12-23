@@ -693,7 +693,12 @@ async function connectAndLoadSessionInner(
   // A loud failure had been traded for a silent falsehood.
   //
   // `applied` is an OUTCOME field. Stamp it from what the agent ACCEPTED.
-  recordAppliedOutputStyleOutcome(record, options.outputStyle, replayResult.declinedConfigOptions);
+  stampAppliedOutputStyleIfBuilt(
+    record,
+    reusingLoadedSession,
+    options.outputStyle,
+    replayResult.declinedConfigOptions,
+  );
 
   applyReconnectedModelState(
     record,
@@ -896,6 +901,25 @@ type RuntimeSessionLoadState = {
   /** The ACP mode advertisement of a session this wake CREATED (or forked) — the first-wake depth's fallback ladder. */
   sessionModes?: SessionModeState;
 };
+
+/**
+ * ⚠️ brick 7312b7d5 — STAMP `applied_output_style` ONLY WHEN THIS CONNECT BUILT THE QUERY. A reused,
+ * already-loaded session (a warm turn) was handed nothing new: its process still runs the style it was
+ * CREATED with. Before 7312b7d5 a warm turn never met a pending style (the owner always rebuilt first);
+ * now an owner DEFERS a style while background tasks live, and stamping the request there recorded a
+ * style the process does not run — `pending` went false, the setter gate stopped asking, and the chip
+ * lied (row T3 in test/background-task-setter-gate.test.ts). Do not "simplify" the condition away.
+ */
+function stampAppliedOutputStyleIfBuilt(
+  record: SessionRecord,
+  reusingLoadedSession: boolean,
+  requested: string | undefined,
+  declinedConfigOptions: readonly string[],
+): void {
+  if (!reusingLoadedSession) {
+    recordAppliedOutputStyleOutcome(record, requested, declinedConfigOptions);
+  }
+}
 
 async function loadOrCreateRuntimeSession(params: {
   client: AcpClient;

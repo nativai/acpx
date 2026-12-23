@@ -59,6 +59,7 @@
  * to the same attribution union, caps, composer and envelope as any other, and it declares
  * `requires-mitigation` because it cannot honestly claim neutrality for text it never inspects.
  */
+import { takeBackgroundTaskNotices } from "../session/background-task-notices.js";
 import { contextAlarmLineForTurnStart } from "../session/context-alarm-detector.js";
 import { takeRecordPersistNotice } from "../session/persistence/persist-health.js";
 import { seatUnnamedLineForTurnStart } from "../session/seat-name-turn-line.js";
@@ -272,11 +273,28 @@ const recordPersistProvider: TurnContextProvider = {
   resolve: (request) => takeRecordPersistNotice(request.sessionEnv.ACPX_SESSION_RECORD_ID),
 };
 
+/**
+ * Brick 7312b7d5 K5-3(b) — THE BACKGROUND-TASK LINES: when this owner ended the session's background
+ * tasks and survived (a settings rebind, a lock switch), or holds a setting back for them, the next
+ * prompt opens with `⟦BACKGROUND-TASKS-ENDED⟧` / `⟦SETTING-PENDING⟧` naming the reason and the tasks.
+ * Claude Code's own `<task-notification>` says only that they stopped.
+ *
+ * `requires-mitigation` like its siblings: it tells the agent to restart tasks it still needs, so
+ * read as the user's own words it WOULD change what the agent does. One synchronous map lookup, no
+ * I/O, consumed on read.
+ */
+const backgroundTasksProvider: TurnContextProvider = {
+  id: "background-tasks",
+  attribution: { kind: "requires-mitigation", evidence: `M1e/${TURN_CONTEXT_ENVELOPE_ID}` },
+  resolve: (request) => takeBackgroundTaskNotices(request.sessionEnv.ACPX_SESSION_RECORD_ID),
+};
+
 const SHIPPED_PROVIDERS: readonly TurnContextProvider[] = [
   contextAlarmProvider,
   atriumOsNoticeProvider,
   seatNameProvider,
   recordPersistProvider,
+  backgroundTasksProvider,
 ];
 
 let registeredProviders: readonly TurnContextProvider[] = SHIPPED_PROVIDERS;

@@ -54,6 +54,9 @@ import {
   type QueueQueryActiveTurnRequest,
   type QueueQueryBackgroundTasksRequest,
   type QueueOwnerScheduleCloseResultMessage,
+  type QueueOwnerBindSettingsResultMessage,
+  type QueueBindSettingsRequest,
+  type BindSettingsConsent,
   type QueueRequest,
   type QueueScheduleCloseRequest,
   type QueueSetConfigOptionRequest,
@@ -1452,6 +1455,65 @@ function scheduleCloseErrorDetail(error: unknown): string {
     return error.detailCode ?? error.message;
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+/** brick 7312b7d5 K3.2 — what handing a consent to the live owner produced. */
+export type BindSettingsOutcome =
+  | {
+      kind: "bound";
+      bound: "now" | "turn-end";
+      backgroundTasks?: Record<string, unknown>;
+    }
+  /** No owner to ask: nothing is live, so there is nothing to end. */
+  | { kind: "no-owner" }
+  /** The owner did not take it — above all an owner of an older acpx (`QUEUE_REQUEST_INVALID`). */
+  | { kind: "unsupported"; detail: string };
+
+/** K6/A5: idle wait ≤ 5 s + a client close (SDK worst case ≈ 7 s) + a reap ≤ 2 s, with margin. */
+export const BIND_SETTINGS_DEADLINE_MS = 20_000;
+
+/**
+ * brick 7312b7d5 K3.2 — `bind_settings` on the session's live owner. NEVER throws. Control path only
+ * (like `schedule_close`): an OLD owner answering this verb must be reported (`unsupported` →
+ * `consentDelivered:false`), never killed by the submit path's protocol-mismatch recovery.
+ */
+export async function tryBindSettingsOnRunningOwner(
+  sessionId: string,
+  consent: BindSettingsConsent,
+  deadlineMs: number = BIND_SETTINGS_DEADLINE_MS,
+): Promise<BindSettingsOutcome> {
+  const owner = await readQueueOwnerRecord(sessionId).catch(() => undefined);
+  if (!owner) {
+    return { kind: "no-owner" };
+  }
+  const request: QueueBindSettingsRequest = {
+    type: "bind_settings",
+    requestId: randomUUID(),
+    ownerGeneration: owner.ownerGeneration,
+    consent,
+  };
+  try {
+    const response = await submitControlToQueueOwner(
+      owner,
+      request,
+      (message): message is QueueOwnerBindSettingsResultMessage =>
+        message.type === "bind_settings_result",
+      deadlineMs,
+    );
+    if (!response) {
+      return { kind: "no-owner" }; // no socket to connect to
+    }
+    if (response.requestId !== request.requestId) {
+      return { kind: "unsupported", detail: "mismatched bind_settings response" };
+    }
+    return {
+      kind: "bound",
+      bound: response.bound,
+      ...(response.backgroundTasks ? { backgroundTasks: response.backgroundTasks } : {}),
+    };
+  } catch (error) {
+    return { kind: "unsupported", detail: scheduleCloseErrorDetail(error) };
+  }
 }
 
 /** brick ad6ba1c2 (Contract C4) — one hard deadline over connect AND answer. */
