@@ -46,6 +46,10 @@ const ATTEMPT_MS = 5_000;
 const RETRY_MS = 500;
 const SLOW_RETRY_MS = 2_000;
 const CLOCK_TICK_MS = 10;
+/** A payload ssh this old has its TCP socket, if it opens one at all. */
+const SOCKET_AFTER_MS = 500;
+/** 2222, the workbench's sshd, as `/proc/net/tcp` writes a port. */
+const WORKBENCH_SSH_PORT = ":08AE";
 const CLAUDE_STATE_METHOD = "_claude/sessionState";
 
 type Identity = { pid: number; startTicks: string };
@@ -59,6 +63,8 @@ type Client = Identity & {
   payload?: Identity;
   /** When its command was sent to the workbench (`uptimeMs`); the Stop's moment when it was not yet. */
   sentAt: number;
+  /** Its payload ssh does not share the seat's connection. Undefined: not known (yet), which counts as own. */
+  ownConnection?: boolean;
   goneSince?: number;
 };
 
@@ -68,6 +74,8 @@ type Answer = { left: number; unknown: number; stuck: string[] };
 type Seat = {
   client: Client;
   sentAt: number;
+  /** A cut client had a connection of its own: its command sits under pid 1 now. */
+  ownConnection: boolean;
   /** Calls were cut (or an attempt failed) since the last confirmed ending step. */
   due: boolean;
   busy: boolean;
@@ -244,6 +252,49 @@ function findLatePayload(client: Client): Identity | undefined {
   }
 }
 
+/** Socket inodes of the TCP connections to a workbench's sshd. Throws when they cannot be read. */
+function workbenchSockets(): Set<string> {
+  const tables = ["/proc/net/tcp", "/proc/net/tcp6"].filter((file) => fs.existsSync(file));
+  const rows = tables.flatMap((file) => fs.readFileSync(file, "utf8").split("\n").slice(1));
+  return new Set(
+    rows
+      .map((row) => row.trim().split(/\s+/u))
+      .filter((fields) => fields[2]?.endsWith(WORKBENCH_SSH_PORT))
+      .map((fields) => `socket:[${fields[9]}]`),
+  );
+}
+
+function linkOf(file: string): string {
+  try {
+    return fs.readlinkSync(file);
+  } catch {
+    return ""; // closed meanwhile
+  }
+}
+
+/**
+ * Whether a live payload ssh talks TCP itself. ⚠️ "No socket" says nothing about a young one: it opens a moment
+ * after the start. Undefined then, and when the process went while it was read.
+ */
+function hasOwnConnection(payload: Identity, now: number): boolean | undefined {
+  try {
+    const sockets = workbenchSockets();
+    const fds = `/proc/${payload.pid}/fd`;
+    if (fs.readdirSync(fds).some((fd) => sockets.has(linkOf(`${fds}/${fd}`)))) {
+      return true;
+    }
+    return now - Number(payload.startTicks) * CLOCK_TICK_MS >= SOCKET_AFTER_MS ? false : undefined;
+  } catch {
+    return isAlive(payload) ? true : undefined;
+  }
+}
+
+function noteConnection(client: Client, now: number): void {
+  if (client.payload && !client.ownConnection) {
+    client.ownConnection = hasOwnConnection(client.payload, now) ?? client.ownConnection;
+  }
+}
+
 function isCut(client: Client, now: number): boolean {
   if (client.payload && !isAlive(client.payload)) {
     return true;
@@ -297,6 +348,7 @@ async function runEndingStep(
     recordId,
     ((uptimeMs() - seat.sentAt) / 1_000).toFixed(3),
     ((uptimeMs() - stopAt) / 1_000).toFixed(3),
+    seat.ownConnection ? "1" : "0",
     ...(seat.last?.stuck ?? []),
   ];
   return await new Promise((resolve) => {
@@ -448,6 +500,7 @@ class StopCheck {
 
   private step(now: number): void {
     for (const client of this.open.splice(0)) {
+      noteConnection(client, now);
       if (isCut(client, now)) {
         this.addCut(client);
       } else if (!this.isBackground(now)) {
@@ -467,15 +520,25 @@ class StopCheck {
   }
 
   private addCut(client: Client): void {
+    // No payload: nothing was sent, whatever connection it would have used.
+    const ownConnection = client.payload !== undefined && client.ownConnection !== false;
     const seat = this.seats.get(client.seat);
     if (seat) {
+      seat.ownConnection ||= ownConnection;
       seat.sentAt = Math.min(seat.sentAt, client.sentAt);
       seat.due = true;
       seat.nextAt = 0;
       return;
     }
     const { sentAt } = client;
-    this.seats.set(client.seat, { client, sentAt, due: true, busy: false, nextAt: 0 });
+    this.seats.set(client.seat, {
+      client,
+      sentAt,
+      ownConnection,
+      due: true,
+      busy: false,
+      nextAt: 0,
+    });
   }
 
   private async attempt(seat: Seat): Promise<void> {
