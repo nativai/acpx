@@ -1,4 +1,5 @@
 import { InvalidArgumentError, type Command } from "commander";
+import { mapWithConcurrency } from "../async-control.js";
 import { isControlPod } from "../config/control-pod.js";
 import { SessionNotFoundError } from "../errors.js";
 import { describeAbandonedRecordSweep } from "../session/abandoned-record-sweep.js";
@@ -11,6 +12,7 @@ import {
   parseSeatRefOrThrow,
   readSeatStore,
   resolveSessionRecord,
+  resolveSessionRecordBody,
   seatBrickLinkFromRef,
   seatFromStore,
   SeatRowMissingError,
@@ -1277,15 +1279,18 @@ export function decideSeatClose(
  * first (AC16 ii). A DANGLING pointer — the record cannot be resolved at all —
  * ALSO vets as not-open: refusing would make the seat permanently uncloseable, with
  * no action the operator can take. Judgment call, flagged in PLAN.md §2.2's table.
+ *
+ * `loadRecord` is `seats list`'s: the same record without its conversation. `close` passes none.
  */
 async function vetActiveHolder(
   holderId: string | null,
+  loadRecord: (id: string) => Promise<SessionRecord> = resolveSessionRecord,
 ): Promise<{ id: string | null; open: boolean; dangling: boolean }> {
   if (holderId === null) {
     return { id: null, open: false, dangling: false };
   }
   try {
-    const record = await resolveSessionRecord(holderId);
+    const record = await loadRecord(holderId);
     // `record.closed` is `boolean | undefined` — anything other than `true` is open,
     // matching `seat-activate.ts`'s successor/predecessor checks elsewhere in this
     // programme (`successor.closed === true`).
@@ -1586,8 +1591,11 @@ type ActiveHolderState =
   | { readonly kind: "held-by-closed"; readonly holderId: string }
   | { readonly kind: "record-missing"; readonly holderId: string };
 
-async function resolveActiveHolderState(activeHolderId: string | null): Promise<ActiveHolderState> {
-  const vetted = await vetActiveHolder(activeHolderId);
+async function resolveActiveHolderState(
+  activeHolderId: string | null,
+  loadRecord?: (id: string) => Promise<SessionRecord>,
+): Promise<ActiveHolderState> {
+  const vetted = await vetActiveHolder(activeHolderId, loadRecord);
   if (vetted.id === null) {
     return { kind: "vacant" };
   }
@@ -1854,8 +1862,7 @@ type SeatListRow = {
 
 /** One pass over the index — never one scan PER SEAT, which would be O(seats ×
  * index size) on a box-sized store. */
-async function countHoldersBySeat(): Promise<Map<string, number>> {
-  const entries = await listSessionIndexEntries();
+function countHoldersBySeat(entries: readonly SessionIndexEntry[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const entry of entries) {
     if (entry.seatId === undefined) {
@@ -1866,6 +1873,13 @@ async function countHoldersBySeat(): Promise<Map<string, number>> {
   return counts;
 }
 
+/** Holder records read at the same time by `seats list`: one after the other, 4,110 seats took 193 s (brick 40fcb96b). */
+const SEAT_LIST_CONCURRENCY = 16;
+
+/**
+ * ⚠️ Open/closed comes from the holder's RECORD, not from the index entry this verb has already read: an index write
+ * follows its record write later, and is lost when the writer dies in between, so an entry can say the opposite.
+ */
 async function handleSeatsList(
   command: Command,
   config: ResolvedAcpxConfig,
@@ -1877,15 +1891,14 @@ async function handleSeatsList(
     const store = await readSeatStore(sessionDir);
     refuseUnhealthyStoreForRead(store);
     const filter = seatListFilterFlags(flags);
-    const counts = await countHoldersBySeat();
-    const rows: SeatListRow[] = [];
-    for (const [seatId, row] of store.seats) {
-      const closed = row.closedAt !== null && row.closedAt !== undefined;
-      if (!includeSeatInList(closed, filter)) {
-        continue;
-      }
-      rows.push(await buildSeatListRow(seatId, row, closed, counts.get(seatId) ?? 0));
-    }
+    const entries = await listSessionIndexEntries();
+    const counts = countHoldersBySeat(entries);
+    const listed = [...store.seats].filter(([, row]) =>
+      includeSeatInList(isSeatRowClosed(row), filter),
+    );
+    const rows = await mapWithConcurrency(listed, SEAT_LIST_CONCURRENCY, ([seatId, row]) =>
+      buildSeatListRow(seatId, row, counts.get(seatId) ?? 0, entries),
+    );
     rows.sort((a, b) => a.seatId.localeCompare(b.seatId));
     renderSeatList(format, rows, store.malformedSeatIds);
   });
@@ -1901,6 +1914,10 @@ function seatListFilterFlags(flags: { closed?: boolean; open?: boolean }): {
     onlyClosed: flags.closed === true && flags.open !== true,
     onlyOpen: flags.open === true && flags.closed !== true,
   };
+}
+
+function isSeatRowClosed(row: SeatRecord): boolean {
+  return row.closedAt !== null && row.closedAt !== undefined;
 }
 
 function includeSeatInList(
@@ -1919,16 +1936,18 @@ function includeSeatInList(
 async function buildSeatListRow(
   seatId: string,
   row: SeatRecord,
-  closed: boolean,
   holderCount: number,
+  entries: SessionIndexEntry[],
 ): Promise<SeatListRow> {
-  const holderState = await resolveActiveHolderState(row.activeHolderId);
+  const holderState = await resolveActiveHolderState(row.activeHolderId, (id) =>
+    resolveSessionRecordBody(id, entries),
+  );
   return {
     seatId,
     name: row.name,
     brickId: row.brickId,
     favorite: row.favorite === true,
-    closed,
+    closed: isSeatRowClosed(row),
     holderCount,
     holderState,
   };

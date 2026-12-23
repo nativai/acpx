@@ -156,7 +156,7 @@ export function isArchivedRecord(record: SessionRecord): boolean {
  * ORDINARY CLI PATHS that have nothing to do with the archive. Browsing is served
  * by the shard index instead (`acpx sessions archive --list`).
  */
-async function resolveArchivedSessionRecord(sessionId: string): Promise<SessionRecord | undefined> {
+async function loadArchivedSessionBody(sessionId: string): Promise<SessionRecord | undefined> {
   const archiveDir = sessionArchiveDirFor(sessionBaseDir());
   const filePath = path.join(archiveDir, `${encodeURIComponent(sessionId)}.json`);
   let payload: string;
@@ -174,6 +174,15 @@ async function resolveArchivedSessionRecord(sessionId: string): Promise<SessionR
     return undefined;
   }
   archivedRecords.add(record);
+  return record;
+}
+
+/** Hydrate, in place, a body `loadArchivedSessionBody` found: its log lies in the archive, plain or compressed. */
+async function hydrateArchivedSessionRecord(
+  record: SessionRecord,
+  sessionId: string,
+): Promise<SessionRecord> {
+  const archiveDir = sessionArchiveDirFor(sessionBaseDir());
   const logName = messagesLogFileName(record.acpxRecordId);
   try {
     // The log may be plain or `<log>.zst` (brick 1861b06d): read its VERIFIED logical
@@ -2018,16 +2027,16 @@ function inlineEntriesToPublish(
 }
 
 /**
- * The one record among `entries` whose body loads, hydrated; `undefined` when no body loads (every
+ * The one record among `entries` whose body loads; `undefined` when no body loads (every
  * entry's file absent or unparseable). Throws `ambiguous()` when more than one body loads, and
- * `SessionLookupError` when an entry's file cannot be read or the single body's messages log
- * cannot be hydrated (A-52, brick d6cc6af3): the record exists, so it is never a miss — nor can the
- * lookup claim a unique match while a matching entry is unreadable.
+ * `SessionLookupError` when an entry's file cannot be read (A-52, brick d6cc6af3): the record
+ * exists, so it is never a miss — nor can the lookup claim a unique match while a matching entry is
+ * unreadable.
  *
- * Bodies first, and only the winner is hydrated: a short suffix can match hundreds of entries, and
+ * Bodies only, and the caller hydrates the winner: a short suffix can match hundreds of entries, and
  * the old leg hydrated every one of them before it could say "ambiguous" (brick 38465e2c).
  */
-async function loadUniqueRecordFromIndexEntries(
+async function loadUniqueBodyFromIndexEntries(
   entries: SessionIndexEntry[],
   sessionId: string,
   ambiguous: () => Error,
@@ -2040,18 +2049,7 @@ async function loadUniqueRecordFromIndexEntries(
   if (bodies.length > 1) {
     throw ambiguous();
   }
-  if (bodies.length === 0) {
-    return undefined;
-  }
-  try {
-    return await hydrateSessionRecordMessages(bodies[0]);
-  } catch (error) {
-    throw new SessionLookupError(
-      sessionId,
-      messagesLogPath(sessionBaseDir(), bodies[0].acpxRecordId),
-      error,
-    );
-  }
+  return bodies[0];
 }
 
 /**
@@ -2130,11 +2128,11 @@ export async function resolveSessionRecord(sessionId: string): Promise<SessionRe
 }
 
 /**
- * The direct leg: `<operand>.json`, hydrated. `undefined` (fall back to the indexed search) only when the file is
- * absent or does not parse as a record; an existing record that cannot be READ or hydrated throws
+ * The direct leg: the body of `<operand>.json`. `undefined` (fall back to the indexed search) only when the file is
+ * absent or does not parse as a record; an existing record that cannot be READ throws
  * `SessionLookupError` (A-52, brick d6cc6af3) — it used to fall through and end as "Session not found".
  */
-async function resolveDirectSessionRecord(sessionId: string): Promise<SessionRecord | undefined> {
+async function loadDirectSessionBody(sessionId: string): Promise<SessionRecord | undefined> {
   const directPath = sessionFilePath(sessionId);
   let directPayload: string | undefined;
   try {
@@ -2149,31 +2147,56 @@ async function resolveDirectSessionRecord(sessionId: string): Promise<SessionRec
     }
   }
   // An unparseable record still falls back to the indexed search, as before: a parse failure is not an I/O error.
-  const directRecord = directPayload === undefined ? undefined : parseRecordPayload(directPayload);
-  if (!directRecord) {
-    return undefined;
-  }
-  const logPath = messagesLogPath(sessionBaseDir(), directRecord.acpxRecordId);
-  try {
-    return await hydrateSessionMessagesFromLog(directRecord, logPath);
-  } catch (error) {
-    throw new SessionLookupError(sessionId, logPath, error);
-  }
+  return directPayload === undefined ? undefined : parseRecordPayload(directPayload);
 }
 
 async function resolveSessionRecordFromDisk(sessionId: string): Promise<SessionRecord> {
   await ensureSessionDir();
+  const record = await locateSessionBody(sessionId, loadSessionIndexEntries);
+  if (isArchivedRecord(record)) {
+    return await hydrateArchivedSessionRecord(record, sessionId);
+  }
+  try {
+    return await hydrateSessionRecordMessages(record);
+  } catch (error) {
+    throw new SessionLookupError(
+      sessionId,
+      messagesLogPath(sessionBaseDir(), record.acpxRecordId),
+      error,
+    );
+  }
+}
 
-  const directRecord = await resolveDirectSessionRecord(sessionId);
+/**
+ * `resolveSessionRecord` for a caller that needs record FIELDS of many sessions and no conversation: the same record,
+ * found by the same legs, with the same not-found and lookup errors, but its messages log is not read (`messages` is only
+ * the inline tail: never write it back at a boundary, see `listSessionRecordBodies`). `entries` is the index the caller
+ * has read once; without it every id that is not in the hot folder would read the index again (brick 40fcb96b).
+ */
+export async function resolveSessionRecordBody(
+  sessionId: string,
+  entries: SessionIndexEntry[],
+): Promise<SessionRecord> {
+  return armedTargetVerdict() === undefined
+    ? await locateSessionBody(sessionId, async () => entries)
+    : await resolveSessionRecord(sessionId);
+}
+
+/** The resolver's legs, in order: `<id>.json`, the index (exact id, then suffix), the archive. Not hydrated. */
+async function locateSessionBody(
+  sessionId: string,
+  loadEntries: () => Promise<SessionIndexEntry[]>,
+): Promise<SessionRecord> {
+  const directRecord = await loadDirectSessionBody(sessionId);
   if (directRecord) {
     return directRecord;
   }
 
-  const entries = await loadSessionIndexEntries();
+  const entries = await loadEntries();
   const exactEntries = entries.filter(
     (entry) => entry.acpxRecordId === sessionId || entry.acpSessionId === sessionId,
   );
-  const exactRecord = await loadUniqueRecordFromIndexEntries(
+  const exactRecord = await loadUniqueBodyFromIndexEntries(
     exactEntries,
     sessionId,
     () => new SessionResolutionError(`Multiple sessions match id: ${sessionId}`),
@@ -2185,7 +2208,7 @@ async function resolveSessionRecordFromDisk(sessionId: string): Promise<SessionR
   const suffixEntries = entries.filter(
     (entry) => entry.acpxRecordId.endsWith(sessionId) || entry.acpSessionId.endsWith(sessionId),
   );
-  const suffixRecord = await loadUniqueRecordFromIndexEntries(
+  const suffixRecord = await loadUniqueBodyFromIndexEntries(
     suffixEntries,
     sessionId,
     () => new SessionResolutionError(`Session id is ambiguous: ${sessionId}`),
@@ -2197,7 +2220,7 @@ async function resolveSessionRecordFromDisk(sessionId: string): Promise<SessionR
   // LAST leg, tried only after every hot-dir leg above has failed. Ordering
   // matters: an id present in both directories must resolve to the HOT one, and
   // the archiver's record-moves-last rule guarantees that window never exists.
-  const archived = await resolveArchivedSessionRecord(sessionId);
+  const archived = await loadArchivedSessionBody(sessionId);
   if (archived) {
     return archived;
   }

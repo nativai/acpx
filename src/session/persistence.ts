@@ -38,6 +38,7 @@ export {
   readRawRecordClosedState,
   resolvePruneSessionIds,
   resolveSessionRecord,
+  resolveSessionRecordBody,
   resolveTemplateSelector,
   rollbackTemplateSlug,
   sessionBaseDir,
