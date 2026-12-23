@@ -56,10 +56,12 @@ export const REVIEWED: Record<string, string> = {
   "session/persistence/identity-file-lock.ts": C3,
   "cli/session/queue-owner-runtime.ts": `/proc/self/stat: ${OWN_PROCESS}`,
   "cli/session/session-control.ts": `walks this process's own parent chain: ${OWN_PROCESS}`,
+  "cli/session/session-jobs-script.ts":
+    'the text of a script. In the workbench it reads that pod\'s table. In this one it takes only processes with exactly its own session\'s record id in their environ, without the agent\'s tree, another queue owner, ssh and the browser; it ends only ids it was given, whose own seat is this one, by pid and start ticks (`test/session-jobs-script.test.ts`, rows "own shell", "no proof" and "a detached job")',
+  "cli/session/workbench-clients.ts":
+    "runs in the owner, in the session's own pod, or in `acpx jobs end` where there is no owner: it takes only `workbench-exec` clients with exactly its own record id in their environ, and their ssh by pid and start ticks (`test/workbench-stop-clients.test.ts`); it signals none of them",
   "cli/session/workbench-end-script.ts":
-    "the text of a script that runs in the WORKBENCH and reads that pod's table, never this host's: it ends a process only with exactly the stopped session's record id in its environ, an sshd as its parent and its caller's pipe closed, and checks pid and start ticks before every signal (`test/workbench-end-script.test.ts` rows 3 to 5 and 21 to 24)",
-  "cli/session/workbench-stop.ts":
-    "runs in the owner, in the session's own pod: it takes only `workbench-exec` clients with exactly its own record id in their environ, and their ssh by pid and start ticks (`test/workbench-stop-clients.test.ts`); it signals none of them, only its own helper child",
+    "the text of a script, in two parts. The ending step runs in the WORKBENCH only and reads that pod's table: it ends a process only with exactly the stopped session's record id in its environ, an sshd as its parent and its caller's pipe closed (`test/workbench-end-script.test.ts` rows 3 to 5 and 21 to 24). The shared part reads the table for `session-jobs-script.ts` too, there also this host's: it picks nothing itself, and checks pid and start ticks before every signal",
   "pod/placement.ts": `PID 1's environ for pod facts (A-26): ${OWN_PROCESS}`,
   "process-identity.ts": PRIMITIVE,
   "process-liveness.ts": PRIMITIVE,

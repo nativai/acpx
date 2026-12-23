@@ -43,17 +43,22 @@ export type EndingArgs = {
   stuck: string[];
 };
 
-/** The seat's own workbench; undefined where this box has none per seat. */
+const SEAT_KEY = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+
+/**
+ * The seat's own workbench; undefined only where there can be none: not on a dev box, or no seat key.
+ * ⚠️ A MISSING `ACPX_WORKBENCH_HOST_TEMPLATE` IS NO SIGN OF THAT. A login shell on the control pod lacks it, and
+ * "nothing runs" was said there of a workbench with two jobs (staging, 12-23). `workbench-exec --seat` does without.
+ */
 export function seatRoute(seatId: string): WorkbenchRoute | undefined {
-  const template = process.env.ACPX_WORKBENCH_HOST_TEMPLATE;
-  if (!template?.trim() || process.platform !== "linux") {
+  if (boxNamespace() === undefined || !SEAT_KEY.test(seatId)) {
     return undefined;
   }
-  const { PATH, HOME } = process.env;
+  const { PATH, HOME, ACPX_WORKBENCH_HOST_TEMPLATE } = process.env;
   return {
     command: "workbench-exec",
     seat: seatId,
-    env: { PATH, HOME, ACPX_WORKBENCH_HOST_TEMPLATE: template },
+    env: { PATH, HOME, ACPX_WORKBENCH_HOST_TEMPLATE },
   };
 }
 

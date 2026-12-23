@@ -436,6 +436,7 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
 
   test("13: no client, no workbench → both lines, no call, no added wait", async () => {
     await withRig(CONFIRMS, async (rig) => {
+      fs.writeFileSync(path.join(rig.dir, "pods"), "#");
       await rig.prompt("sleep 30000");
       await waitFor(() => (rig.story().includes("active") ? true : undefined), "the turn");
       await rig.stop();
@@ -737,27 +738,23 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
     });
   }
 
-  test("28: without an owner the same verb answers from here; an own task is over then", async () => {
-    await withRig(
-      CONFIRMS,
-      async (rig) => {
-        fs.writeFileSync(path.join(rig.dir, "jobs.sh"), REAL);
-        const pid = await leaveJob(rig, rig.seat());
-        const list = async () =>
-          (
-            JSON.parse(
-              await rig.cli(["--format", "json", "jobs", "list", "--session-id", rig.id]),
-            ) as EndJobsResult
-          ).jobs;
-        const found = (await list()).jobs.find((job) => job.id.split(":")[2] === String(pid));
-        assert.ok(found);
-        const ids = ["--job", found.id, "--job", "task:gone"];
-        await rig.cli(["--format", "json", "jobs", "end", "--session-id", rig.id, ...ids]);
-        assert.equal(isAlive(pid), false);
-        assert.deepEqual(rig.lists(), [], "no owner, no line");
-      },
-      PER_SEAT,
-    );
+  test("28: without an owner, and in a shell without the workbench address, the same verb answers from here; an own task is over then", async () => {
+    await withRig(CONFIRMS, async (rig) => {
+      fs.writeFileSync(path.join(rig.dir, "jobs.sh"), REAL);
+      const pid = await leaveJob(rig, rig.seat());
+      const list = async () =>
+        (
+          JSON.parse(
+            await rig.cli(["--format", "json", "jobs", "list", "--session-id", rig.id]),
+          ) as EndJobsResult
+        ).jobs;
+      const found = (await list()).jobs.find((job) => job.id.split(":")[2] === String(pid));
+      assert.ok(found);
+      const ids = ["--job", found.id, "--job", "task:gone"];
+      await rig.cli(["--format", "json", "jobs", "end", "--session-id", rig.id, ...ids]);
+      assert.equal(isAlive(pid), false);
+      assert.deepEqual(rig.lists(), [], "no owner, no line");
+    });
   });
 
   test("29: a stopped agent that wakes by itself is cut at once; its next message ends the hold", async () => {
@@ -779,6 +776,20 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
         "wake-after 200",
       ]);
       await waitFor(() => (rig.story().includes("OWN-TURN-DONE") ? true : undefined), "its end");
+    });
+  });
+
+  test("29b: it wakes while the Stop still holds the turn's end → cut as well", async () => {
+    await withRig("sleep 100", async (rig) => {
+      await rig.runCommand();
+      fs.writeFileSync(path.join(rig.dir, "wake-on-cancel"), "");
+      await rig.stop();
+      const idle = await idleAt(rig);
+      const wakes = rig.stream().filter((frame) => frame.method === "_claude/sessionState");
+      assert.deepEqual(states(rig), ["running", "idle"]);
+      assert.ok(Date.parse(String(wakes[0].params?.at)) < idle, "precondition: before the marker");
+      await settle(500);
+      assert.equal(rig.story().includes("OWN-TURN-DONE"), false);
     });
   });
 
@@ -882,6 +893,39 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
           .some((frame) => JSON.stringify(frame).includes("task_completed"));
         return !isListed || ended ? true : undefined;
       }, "the row to leave");
+    });
+  });
+
+  test("33: Stop in the turn's first moment → its prompt line stands before the Stop's, never after", async () => {
+    await withRig(CONFIRMS, async (rig) => {
+      let accepted = false;
+      const press = async (afterMs: number) => {
+        await settle(afterMs);
+        const said = await rig.cli([
+          "--format",
+          "json",
+          "claude",
+          "cancel",
+          "--session-id",
+          rig.id,
+        ]);
+        accepted ||= (JSON.parse(said) as { cancelled: boolean }).cancelled;
+      };
+      // Presses from before the turn begins until well into it: the first accepted one is as early as it can be.
+      const presses = Array.from({ length: 12 }, (_, index) => press(index * 150));
+      await rig.prompt("sleep 30000");
+      await Promise.all(presses);
+      if (!accepted) {
+        await rig.stop();
+      }
+      await idleAt(rig);
+      const methods = rig.stream().map((frame) => frame.method);
+      assert.equal(methods.filter((method) => method === "session/prompt").length, 1);
+      assert.ok(
+        methods.indexOf("session/prompt") < methods.indexOf("acpx/stop"),
+        methods.join(" "),
+      );
+      assert.equal(methods.filter((method) => method === "acpx/stop").length, 1, "one Stop");
     });
   });
 });

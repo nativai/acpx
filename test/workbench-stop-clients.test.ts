@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { findWorkbenchClients } from "../src/cli/session/workbench-stop.js";
+import { findWorkbenchClients } from "../src/cli/session/workbench-clients.js";
 import { readEntry, waitFor } from "./reap-rig.js";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acpx-stop-clients-"));

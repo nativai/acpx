@@ -7,15 +7,18 @@
  */
 export const STAYS_STOPPED_UNTIL_NEXT_MESSAGE = true;
 
-/** The Claude adapter sends it on each change while no prompt runs, never during one. */
+/**
+ * The Claude adapter sends it on each change while no prompt runs, never during one. ⚠️ So do not ask here whether a
+ * turn of ours runs: after a Stop ours lasts up to 6 s longer than the prompt, and an own turn in that time is cut too.
+ */
 const CLAUDE_STATE_METHOD = "_claude/sessionState";
 
 export type OwnTurnHold = {
   observe: (message: unknown) => void;
   /** The agent works on its own now. */
   running: () => boolean;
-  /** An accepted Stop, or an End while no turn runs. */
-  hold: () => void;
+  /** A Stop (`undo`: it was not accepted after all), or an End while no turn runs. */
+  hold: () => { undo: () => void };
   /** The owner takes a prompt: the hold is over, and what runs from here on is a turn of ours. */
   promptTaken: () => void;
   cutNow: () => Promise<void>;
@@ -32,7 +35,6 @@ function stateLine(message: unknown): { sessionId: string; state: unknown } | un
 }
 
 export function createOwnTurnHold(params: {
-  turnRuns: () => boolean;
   cut: (acpSessionId: string) => Promise<void>;
 }): OwnTurnHold {
   let held = false;
@@ -49,13 +51,19 @@ export function createOwnTurnHold(params: {
         return;
       }
       runningSession = said.state === "running" ? said.sessionId : undefined;
-      if (held && !params.turnRuns()) {
+      if (held) {
         void cutNow().catch(() => {});
       }
     },
     running: () => runningSession !== undefined,
     hold: () => {
+      const before = held;
       held = STAYS_STOPPED_UNTIL_NEXT_MESSAGE;
+      return {
+        undo: () => {
+          held = before;
+        },
+      };
     },
     promptTaken: () => {
       held = false;

@@ -1706,7 +1706,6 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     }
   };
   const ownTurns = createOwnTurnHold({
-    turnRuns: () => turnController.hasActiveTurn(),
     cut: async (acpSessionId) => await sharedClient.cancelOwnTurn(acpSessionId),
   });
   const observeBackgroundTasks = (message: unknown) => {
@@ -1987,6 +1986,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
             return false;
           }
           workbenchStop.press();
+          const held = ownTurns.hold(); // before the cancel: what it ends can wake the agent at once
           const accepted = turnRuns
             ? await turnController.requestCancel()
             : await ownTurns.cutNow().then(
@@ -1995,9 +1995,9 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
               );
           if (!accepted) {
             workbenchStop.drop();
+            held.undo();
             return false;
           }
-          ownTurns.hold();
           if (turnRuns) {
             await applyPendingCancel();
           } else {

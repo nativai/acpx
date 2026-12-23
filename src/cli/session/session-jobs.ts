@@ -152,7 +152,7 @@ export function createSessionJobs(params: {
     seatRoute(seatId) ? await workbenchPod(seatId) : "none";
 
   const whyNoAnswer = async (): Promise<WorkbenchLook> => {
-    // ⚠️ Not `pod()`: where the box has no workbench per seat, "none" would say of a silent one that it is gone.
+    // ⚠️ Not `pod()`: off a dev box that says "none", and a silent workbench would read as gone.
     const now = await workbenchPod(seatId); // it may have ended meanwhile
     return { state: now === "none" || now === "starting" ? now : "no-answer" };
   };

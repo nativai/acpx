@@ -1811,7 +1811,11 @@ class MockAgent implements Agent {
   }
 
   async cancel(params: { sessionId: SessionId }): Promise<void> {
-    this.endOwnTurn?.();
+    if (this.endOwnTurn) {
+      this.endOwnTurn();
+    } else if (existsSync("../wake-on-cancel")) {
+      this.wakeAfter(params.sessionId, 500, 6_000); // what the cancel ended wakes the agent
+    }
     const session = this.sessions.get(params.sessionId);
     if (this.options.parkConcurrentPrompts) {
       this.recordOperation({ method: "session/cancel", sessionId: params.sessionId });
