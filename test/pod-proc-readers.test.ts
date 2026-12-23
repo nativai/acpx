@@ -56,6 +56,10 @@ export const REVIEWED: Record<string, string> = {
   "session/persistence/identity-file-lock.ts": C3,
   "cli/session/queue-owner-runtime.ts": `/proc/self/stat: ${OWN_PROCESS}`,
   "cli/session/session-control.ts": `walks this process's own parent chain: ${OWN_PROCESS}`,
+  "cli/session/workbench-end-script.ts":
+    "the text of a script that runs in the WORKBENCH and reads that pod's table, never this host's: it ends a process only with exactly the stopped session's record id in its environ, an sshd as its parent and its caller's pipe closed, and checks pid and start ticks before every signal (`test/workbench-end-script.test.ts` rows 3 to 5 and 21 to 24)",
+  "cli/session/workbench-stop.ts":
+    "runs in the owner, in the session's own pod: it takes only `workbench-exec` clients with exactly its own record id in their environ, and their ssh by pid and start ticks (`test/workbench-stop-clients.test.ts`); it signals none of them, only its own helper child",
   "pod/placement.ts": `PID 1's environ for pod facts (A-26): ${OWN_PROCESS}`,
   "process-identity.ts": PRIMITIVE,
   "process-liveness.ts": PRIMITIVE,

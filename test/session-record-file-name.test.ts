@@ -564,6 +564,9 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   "cli/session/agent-folders-migrate.ts::mergeDirectory": NOT("the agent-folders tree"),
   "cli/session/agent-folders-migrate.ts::classifyDirectory": NOT("the agent-folders tree"),
   "cli/session/owner-exit-transcript-reap.ts::listLiveGroupMembers": PROC,
+  "cli/session/workbench-stop.ts::hasOwnConnection": NOT(
+    "`/proc/<pid>/fd` of a stopped `workbench-exec` client's ssh, to see whether it holds a TCP connection of its own",
+  ),
   "config/transcript-dedup.ts::writerHoldsOpen": PROC,
   "config/transcript-dedup.ts::processHoldsWriter": PROC,
   "config/transcript-dedup.ts::findMatchingExitTailFile": NOT("a transcript directory"),
