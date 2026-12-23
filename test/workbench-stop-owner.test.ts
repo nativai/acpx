@@ -785,9 +785,9 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
       fs.writeFileSync(path.join(rig.dir, "wake-on-cancel"), "");
       await rig.stop();
       const idle = await idleAt(rig);
-      const wakes = rig.stream().filter((frame) => frame.method === "_claude/sessionState");
+      const wake = rig.stream().find((frame) => frame.method === "_claude/sessionState");
       assert.deepEqual(states(rig), ["running", "idle"]);
-      assert.ok(Date.parse(String(wakes[0].params?.at)) < idle, "precondition: before the marker");
+      assert.ok(Date.parse(String(wake?.params?.at)) < idle, "precondition: before the marker");
       await settle(500);
       assert.equal(rig.story().includes("OWN-TURN-DONE"), false);
     });
