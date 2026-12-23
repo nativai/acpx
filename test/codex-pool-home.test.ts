@@ -86,7 +86,9 @@ row(
     const config = path.join(pod.codexHome, "config.toml");
     assert.equal(fs.readFileSync(config, "utf8"), 'model = "made-up"\n');
     assert.equal(fs.statSync(config).mode & 0o777, 0o600);
-    assert.deepEqual(pod.runs(), [{ sessionsSeen: 0, sessionsLinked: false, home: pod.codexHome }]);
+    assert.deepEqual(pod.runs(), [
+      { sessionsSeen: 0, sessionsLinked: false, home: pod.codexHome, scripts: [] },
+    ]);
     await prepare(pod);
     assert.equal(pod.runs().length, 1, "prepared again although done");
     assert.equal(fs.readFileSync(path.join(pod.shared, "sessions", "old.jsonl"), "utf8"), "old\n");
@@ -122,6 +124,29 @@ row(
     await prepare(pod);
     assert.equal(linkedHome(pod)["auth.json"], path.join(pod.published, "auth.json"));
     assert.equal(pod.runs().length, 1);
+  },
+);
+
+row(
+  "pool pod: every file of the published files/ is in ~/.codex under its own name before Codex first starts; a box without files/ gets none",
+  async (pod) => {
+    const helpers = path.join(pod.published, "files");
+    fs.mkdirSync(helpers);
+    fs.writeFileSync(path.join(helpers, "read-file-mcp.mjs"), "export const one = 1;\n");
+    fs.writeFileSync(path.join(helpers, "second.js"), "two\n");
+    await prepare(pod);
+    const copy = path.join(pod.codexHome, "read-file-mcp.mjs");
+    assert.equal(fs.readFileSync(copy, "utf8"), "export const one = 1;\n");
+    assert.equal(fs.readFileSync(path.join(pod.codexHome, "second.js"), "utf8"), "two\n");
+    assert.ok(fs.lstatSync(copy).isFile(), "a copy, not a link");
+    assert.equal(fs.statSync(copy).mode & 0o777, 0o600);
+    assert.deepEqual(pod.runs()[0]?.scripts, ["read-file-mcp.mjs", "second.js"]);
+
+    fs.rmSync(helpers, { recursive: true });
+    fs.rmSync(pod.codexHome, { recursive: true }); // a new pod
+    await prepare(pod);
+    assert.equal(Object.keys(linkedHome(pod)).length, 3);
+    assert.deepEqual(pod.runs()[1]?.scripts, []);
   },
 );
 

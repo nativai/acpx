@@ -17,7 +17,12 @@ export type CodexPod = {
   /** Written when the adapter is started as an adapter, i.e. a session would reach Codex. */
   startedFile: string;
   env: Record<string, string | undefined>;
-  runs: () => Array<{ sessionsSeen: number; sessionsLinked: boolean; home: string }>;
+  runs: () => Array<{
+    sessionsSeen: number;
+    sessionsLinked: boolean;
+    home: string;
+    scripts: string[];
+  }>;
 };
 
 const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -59,7 +64,8 @@ if (process.argv[2] !== "cli" || process.argv[3] !== "app-server") {
 const home = process.env.CODEX_HOME, sessions = path.join(home, "sessions");
 fs.appendFileSync(at("runs"), JSON.stringify({
   sessionsSeen: fs.readdirSync(sessions).length,
-  sessionsLinked: fs.lstatSync(sessions).isSymbolicLink(), home }) + "\\n");
+  sessionsLinked: fs.lstatSync(sessions).isSymbolicLink(), home,
+  scripts: fs.readdirSync(home).filter((name) => /\\.m?js$/.test(name)).sort() }) + "\\n");
 const state = fs.readFileSync(at("state"), "utf8");
 if (state === "hang") {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });

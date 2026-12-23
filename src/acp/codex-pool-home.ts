@@ -17,7 +17,7 @@ import { isCodexAcpCommand } from "./codex-compat.js";
  *   auth.json         → link to atrium's published copy, `~/.acpx/control/codex/auth.json` (no renewal key in it)
  *   sessions/         → link to the box's shared conversations, `~/.acpx/codex/sessions`
  *   generated_images/ → link to `~/.acpx/codex/generated_images`
- *   config.toml       a copy of the box's; state_*.sqlite this pod's own databases
+ *   config.toml       a copy of the box's, with the helper files it names; state_*.sqlite this pod's own databases
  *
  * ⚠️ THE DATABASES ARE MADE BEFORE `sessions` IS LINKED, NEVER AFTER. A Codex without databases reads every stored
  * conversation before it answers (8 GB on devbox). Started once over an EMPTY folder it marks them `complete`,
@@ -218,17 +218,32 @@ async function linkFolder(folder: string, target: string): Promise<void> {
   await fs.symlink(target, folder);
 }
 
-/** A box without a `config.toml` publishes none, and Codex runs without one. */
+/**
+ * The box's `config.toml`, and beside it the helper files it names (`files/`): devbox's config starts one from
+ * `~/.codex`, and without that file Codex loses the helper without a word. A box without either publishes none.
+ */
 async function copyConfig(published: string, home: string): Promise<void> {
-  const target = path.join(home, "config.toml");
-  try {
-    await fs.copyFile(path.join(published, "config.toml"), target);
-    await fs.chmod(target, 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw error;
-    }
+  const helpers = path.join(published, "files");
+  const names = await orIfMissing(fs.readdir(helpers), []);
+  const copies = [
+    [path.join(published, "config.toml"), path.join(home, "config.toml")],
+    ...names.map((name) => [path.join(helpers, name), path.join(home, name)]),
+  ] as Array<[string, string]>;
+  for (const [source, target] of copies) {
+    await orIfMissing(
+      fs.copyFile(source, target).then(() => fs.chmod(target, 0o600)),
+      undefined,
+    );
   }
+}
+
+async function orIfMissing<T>(work: Promise<T>, otherwise: T): Promise<T> {
+  return await work.catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") {
+      return otherwise;
+    }
+    throw error;
+  });
 }
 
 /**
