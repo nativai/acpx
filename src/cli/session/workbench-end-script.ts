@@ -3,7 +3,7 @@
  * stopped client's own `workbench-exec`. Python because the workbench image guarantees it (its idle loop
  * uses it).
  *
- *   python3 -c <script> <record id> <window start> <time of the Stop> <owner's clock now> [<pid>:<start ticks> …]
+ *   python3 -c <script> <record id> <s since it was sent> <s since the Stop> [<pid>:<start ticks> …]
  *
  * It ends the calls of ONE session whose caller is gone, and prints one JSON line:
  *   {"v":1,"ended":<calls>,"left":<processes>,"unknown":<calls>,"stuck":["<pid>:<start ticks>", …]}
@@ -17,14 +17,15 @@
  * session leader and INHERITS the variable, the pipe and its EOF: only the parent tells it from the
  * root. Rows "setsid child" and "server left behind" in test/workbench-end-script.test.ts.
  *
- * THE CLOCKS. The window is measured on the owner's clock, a call's start on this pod's. This script starts
- * 0 to 5 s after the owner sent its clock, so a difference outside −0.5 to 5 s is a wrong clock and moves the
- * window. Without it a cut command falls outside the window and "nothing found" reads as "ended".
+ * ⚠️ NO WALL CLOCK, on either side. Two pods' clocks can differ, and a difference cannot be told from travel
+ * time: either one would put a cut command outside the window, and "nothing found" reads as "ended". So the
+ * owner sends durations, and a call's age here is this pod's uptime minus its start ticks. The durations are
+ * older by the attempt's travel, at most `ENDING_STEP_LIMIT_S`: the window is wider by that. Row "no wall clock".
  *
- * WHEN THE CONNECTION ITSELF BROKE the cut root sits under pid 1, like such a server. The step sees that
- * case by its own sshd, which is then younger than the Stop. Only then it looks under pid 1 too: a leader
- * whose output is a pipe nobody outside its session holds is the cut command (a finished call's server
- * cannot hold one: its caller would still be waiting). Any other one is `unknown`, never "nothing found".
+ * WHEN THE CONNECTION ITSELF BROKE the cut root sits under pid 1, like such a server. The step sees that by its
+ * own sshd, which started after that root did. Only such a process is looked at under pid 1: a leader whose
+ * output is a pipe nobody outside its session holds is the cut command (a finished call's server cannot hold
+ * one: its caller would still be waiting). Any other one is `unknown`, never "nothing found".
  *
  * ⚠️ DO NOT DROP THE FREEZE. TERM alone lets a shell whose `sleep` died first run its next command,
  * which can be the next deletion. Row "freeze".
@@ -32,24 +33,25 @@
  * 🛑 environ and argv are match-only: nothing of them is printed.
  */
 
+/** The longest an attempt can live, on its way or running, its owner gone or not. */
+export const ENDING_STEP_LIMIT_S = 6;
+
 /** Marks an ending step's own processes, so another attempt skips them. */
 export const ENDING_STEP_ENV = "ACPX_WORKBENCH_ENDING_STEP";
 
 export const WORKBENCH_END_SCRIPT = String.raw`
 import fcntl, json, os, signal, struct, sys, termios, time
 
-RECORD, LO, STOP = os.fsencode(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
-skew = time.time() - float(sys.argv[4])
-if not -0.5 <= skew <= 5: LO, STOP = LO + skew, STOP + skew
-HI = STOP + 10
-STUCK = dict(a.split(":") for a in sys.argv[5:])
+RECORD, SENT_AGO, STOP_AGO = os.fsencode(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+OLDEST, YOUNGEST = SENT_AGO + 2 + ${ENDING_STEP_LIMIT_S}, STOP_AGO - 10
+STUCK = dict(a.split(":") for a in sys.argv[4:])
 STARTING_S, SETTLE_S, TERM_S, KILL_S = 3.0, 0.3, 2.0, 1.0 # SETTLE_S: a hang-up that is still on its way
 TICKS = os.sysconf("SC_CLK_TCK")
 
 def read(path):
     with open(path, "rb") as f: return f.read()
 
-BOOT = time.time() - float(read("/proc/uptime").split()[0])
+UPTIME = float(read("/proc/uptime").split()[0])
 
 class Proc:
     def __init__(self, pid):
@@ -101,16 +103,18 @@ def judge(p):
     except OSError: return "waited" # EAGAIN: the pipe has a writer
     finally: os.close(fd)
 
-def born(p): return BOOT + int(p.start) / TICKS
+def age(p): return UPTIME - int(p.start) / TICKS
 
 def is_sshd(p): return p is not None and p.comm.startswith("sshd")
 
 MINE = look(os.getppid())
-RECONNECTED = is_sshd(MINE) and born(MINE) >= STOP - 1
+
+def outlived_its_connection(p):
+    return p.ppid == 1 and is_sshd(MINE) and int(MINE.start) > int(p.start)
 
 def may_be_call(p, table):
-    return (p.pid == p.sid and p.sid != os.getsid(0) and not is_sshd(p) and LO <= born(p) <= HI
-            and (is_sshd(table.get(p.ppid)) or RECONNECTED and p.ppid == 1))
+    return (p.pid == p.sid and p.sid != os.getsid(0) and not is_sshd(p) and YOUNGEST <= age(p) <= OLDEST
+            and (is_sshd(table.get(p.ppid)) or outlived_its_connection(p)))
 
 def pipes(pid, fds=None):
     found = set()
@@ -156,7 +160,7 @@ class Stuck:
 
 began, calls, stuck = time.monotonic(), {}, Stuck()
 while True:
-    table, age = scan(), time.monotonic() - began
+    table, waiting = scan(), time.monotonic() - began
     starting = unknown = waited = 0
     for p in table.values():
         if p.pid in calls or not may_be_call(p, table): continue
@@ -173,7 +177,7 @@ while True:
             left.append(p)
             if now >= c.kill_at: send(p, signal.SIGKILL)
             busy = busy or now < c.kill_at + KILL_S
-    if not busy and (not starting or age > STARTING_S) and (not unknown + waited or age > SETTLE_S): break
+    if not busy and (not starting or waiting > STARTING_S) and (not unknown + waited or waiting > SETTLE_S): break
     time.sleep(0.03)
 print(json.dumps({"v": 1, "ended": len(calls), "left": len(left), "unknown": unknown + starting,
                   "stuck": ["%d:%s" % (p.pid, p.start) for p in left]}))

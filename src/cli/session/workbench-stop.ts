@@ -12,7 +12,11 @@ import {
 import { appendStreamTextSync, SessionEventWriter } from "../../session/events.js";
 import { resolveSessionRecord } from "../../session/persistence.js";
 import type { AcpJsonRpcMessage, SessionRecord } from "../../types.js";
-import { ENDING_STEP_ENV, WORKBENCH_END_SCRIPT } from "./workbench-end-script.js";
+import {
+  ENDING_STEP_ENV,
+  ENDING_STEP_LIMIT_S,
+  WORKBENCH_END_SCRIPT,
+} from "./workbench-end-script.js";
 
 /**
  * brick be6af6a4 — a person's Stop also ends the command the agent waits for in its WORKBENCH.
@@ -39,12 +43,8 @@ const BACKGROUND_AFTER_MS = 1_000;
 /** A killed client's stdin keeper closes the pipe within ~1 s when only the client itself was killed. */
 const KEEPER_LAG_MS = 1_500;
 const ATTEMPT_MS = 5_000;
-/** Bounds an attempt whose owner exited before its own `ATTEMPT_MS` ran out. */
-const ORPHAN_LIMIT_S = 6;
 const RETRY_MS = 500;
 const SLOW_RETRY_MS = 2_000;
-/** A call counts when it started in the workbench up to this long before its client sent it (clocks differ). */
-const WINDOW_BEFORE_MS = 2_000;
 const CLOCK_TICK_MS = 10;
 const CLAUDE_STATE_METHOD = "_claude/sessionState";
 
@@ -57,7 +57,7 @@ type Client = Identity & {
   seat: string;
   env: NodeJS.ProcessEnv;
   payload?: Identity;
-  /** When its command was sent to the workbench (ms since epoch); the Stop's time when it was not yet. */
+  /** When its command was sent to the workbench (`uptimeMs`); the Stop's moment when it was not yet. */
   sentAt: number;
   goneSince?: number;
 };
@@ -109,9 +109,9 @@ function isAlive(id: Identity): boolean {
   }
 }
 
-function startedAt(entry: ProcEntry): number {
-  const uptimeMs = Number(fs.readFileSync("/proc/uptime", "utf8").split(" ")[0]) * 1_000;
-  return Date.now() - uptimeMs + Number(entry.startTicks) * CLOCK_TICK_MS;
+/** Milliseconds since boot: every time in this module. The clock start ticks are on, and nobody can set it. */
+function uptimeMs(): number {
+  return Number(fs.readFileSync("/proc/uptime", "utf8").split(" ")[0]) * 1_000;
 }
 
 function clientArgv(entry: ProcEntry): string[] | undefined {
@@ -201,7 +201,7 @@ function describeClient(
     seat: seatOption(argv.slice(2)),
     env,
     ...(payload ? { payload: { pid: payload.pid, startTicks: payload.startTicks } } : {}),
-    sentAt: payload ? startedAt(payload) : stopAt,
+    sentAt: payload ? Number(payload.startTicks) * CLOCK_TICK_MS : stopAt,
   };
 }
 
@@ -287,7 +287,7 @@ async function runEndingStep(
   const args = [
     "-s",
     "KILL",
-    String(ORPHAN_LIMIT_S),
+    String(ENDING_STEP_LIMIT_S), // for the attempt whose owner exits before `ATTEMPT_MS`
     client.command,
     ...(client.seat ? ["--seat", client.seat] : []),
     "--",
@@ -295,9 +295,8 @@ async function runEndingStep(
     "-c",
     WORKBENCH_END_SCRIPT,
     recordId,
-    ((seat.sentAt - WINDOW_BEFORE_MS) / 1_000).toFixed(3),
-    (stopAt / 1_000).toFixed(3),
-    (Date.now() / 1_000).toFixed(3),
+    ((uptimeMs() - seat.sentAt) / 1_000).toFixed(3),
+    ((uptimeMs() - stopAt) / 1_000).toFixed(3),
     ...(seat.last?.stuck ?? []),
   ];
   return await new Promise((resolve) => {
@@ -377,7 +376,7 @@ class StopCheck {
   /** Waits for the confirmation, at most `HOLD_MS` after the Stop. Returns the warning if it did not come. */
   async holdTurnEnd(): Promise<string | undefined> {
     this.answered();
-    while (!this.confirmed && Date.now() < this.stopAt + HOLD_MS) {
+    while (!this.confirmed && uptimeMs() < this.stopAt + HOLD_MS) {
       await pause(POLL_MS);
     }
     if (this.confirmed) {
@@ -392,7 +391,7 @@ class StopCheck {
 
   /** The turn is over. */
   answered(): void {
-    this.answeredAt ??= Date.now();
+    this.answeredAt ??= uptimeMs();
   }
 
   get isRunning(): boolean {
@@ -435,8 +434,8 @@ class StopCheck {
   }
 
   private async watch(): Promise<void> {
-    while (!this.confirmed && !this.abandoned && !this.isOver(Date.now())) {
-      this.step(Date.now());
+    while (!this.confirmed && !this.abandoned && !this.isOver(uptimeMs())) {
+      this.step(uptimeMs());
       await pause(POLL_MS);
     }
     this.finish();
@@ -489,8 +488,8 @@ class StopCheck {
     const clean = answer !== undefined && answer.left + answer.unknown === 0;
     const moreCut = seat.nextAt === 0;
     seat.due = !clean || moreCut;
-    const retryMs = Date.now() < this.stopAt + HOLD_MS ? RETRY_MS : SLOW_RETRY_MS;
-    seat.nextAt = moreCut ? 0 : Date.now() + retryMs;
+    const retryMs = uptimeMs() < this.stopAt + HOLD_MS ? RETRY_MS : SLOW_RETRY_MS;
+    seat.nextAt = moreCut ? 0 : uptimeMs() + retryMs;
     seat.busy = false;
   }
 
@@ -503,7 +502,7 @@ class StopCheck {
       const outcome = this.confirmed ? "ended" : "NOT confirmed";
       process.stderr.write(
         `[acpx] stop: the workbench command(s) session ${this.recordId} waited for: ${outcome} ` +
-          `${Date.now() - this.stopAt} ms after the stop\n`,
+          `${Math.round(uptimeMs() - this.stopAt)} ms after the stop\n`,
       );
     }
     if (this.warned) {
@@ -529,10 +528,20 @@ export function createWorkbenchStop(params: {
       params.onLine();
     }
   };
+  const forgetFinished = () => {
+    for (const check of checks) {
+      if (!check.isRunning) {
+        checks.delete(check);
+      }
+    }
+  };
   return {
     press: () => {
+      if (process.platform !== "linux") {
+        return; // no /proc, no workbench
+      }
       try {
-        const stopAt = Date.now();
+        const stopAt = uptimeMs();
         const clients = findWorkbenchClients(params.recordId, stopAt);
         if (clients.length === 0) {
           return;
@@ -543,11 +552,7 @@ export function createWorkbenchStop(params: {
           return;
         }
         current ??= new StopCheck(params.recordId, stopAt, say);
-        for (const check of checks) {
-          if (!check.isRunning) {
-            checks.delete(check);
-          }
-        }
+        forgetFinished();
         checks.add(current);
         current.add(waitedFor, stopAt);
       } catch (error) {
