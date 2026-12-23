@@ -161,6 +161,14 @@ const WRITER_OPEN_SITES = new Map<string, { count: number; reason: string }>([
         "the dedup delivery terminal (before the turn writer opens), the turn's own writer, the standalone writer after the turn writer closed, CHILD sessions' writers",
     },
   ],
+  [
+    "cli/session/workbench-stop.ts",
+    {
+      count: 1,
+      reason:
+        "the outcome line of a Stop at the owner's exit: no turn runs any more, the idle drain's writer has just been closed, and the owner still holds its lease (`test/workbench-stop-owner.test.ts` rows 20 and 20b); between turns the line goes through the idle drain's own writer",
+    },
+  ],
 ]);
 
 function* tsFiles(dir: string): Generator<string> {
