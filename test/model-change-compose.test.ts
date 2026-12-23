@@ -121,10 +121,15 @@ async function withRig(run: (rig: Rig) => Promise<void>): Promise<void> {
   seedCatalogue(f);
   const api = await startFakeApiServer({ namespace: "dev-devbox", token: "tok-1", pods: [] });
   const atrium = await startStubAtrium((request: RecordedRequest) => {
-    const body = request.body as { delivery_id?: string };
+    const body = request.body as { delivery_id?: string } | undefined; // none on the GET probe
     return {
       status: 202,
-      body: { delivery_id: body.delivery_id, from: SESSION_URL, to: "recipient", status: "queued" },
+      body: {
+        delivery_id: body?.delivery_id,
+        from: SESSION_URL,
+        to: "recipient",
+        status: "queued",
+      },
     };
   });
   writeAtriumJson(f, { internalUrl: atrium.url });
