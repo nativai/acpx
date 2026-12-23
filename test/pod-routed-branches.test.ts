@@ -23,6 +23,7 @@ import { startFakeApiServer, type ApiScript, type PodSeed } from "./pod-kit/fake
 import { startFakeBroker, type BrokerScript } from "./pod-kit/fake-broker.js";
 import { rawHttp } from "./pod-raw-http.js";
 import { makeSessionRecord, writeSessionRecordFile } from "./runtime-test-helpers.js";
+import { removeTempHomeSync } from "./temp-home.js";
 
 // A6.1 — the routed-ensure / routed-if-pod branches (C1.2) on A1's placement step: unit rows with
 // injected dependencies, the pod lookup against a fake API server (C3.3's `unknown` rule), and the
@@ -316,6 +317,39 @@ test("P1: a Pi session is placed `auto` with ACPX_PI_PLACEMENT=pool and `home` w
     assert.equal(await placementOf("codex", fileEnv), "home");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// brick c216661f: atrium's published state through the real session branch.
+test("Codex: a session is placed `auto` while atrium publishes pool, `home` before and after; Pi and Claude do not move with it", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acpx-codex-routed-"));
+  const file = path.join(root, ".acpx", "control", "codex", "state.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const placementOf = async (kind: string) => {
+    const h = harness({
+      record: { acpxRecordId: SESSION, agentCommand: `node /opt/${kind}/dist/index.js` },
+      harnessOf: () => kind,
+      env: { PATH: "/usr/bin", ACPX_STATE_HOME: root, ACPX_PI_PLACEMENT: "home" },
+    });
+    await routedBranchHandlers(h.deps)["routed-ensure"](
+      decisionFor(["claude", "prompt", "--session-id", SESSION, "x"]),
+      ctx(),
+    );
+    return h.runs[0]?.target.placement;
+  };
+  try {
+    const seen: Array<Array<string | undefined>> = [];
+    for (const placement of ["home", "pool", "home"]) {
+      fs.writeFileSync(file, JSON.stringify({ schema: 1, placement }));
+      seen.push([await placementOf("codex"), await placementOf("pi"), await placementOf("claude")]);
+    }
+    assert.deepEqual(seen, [
+      ["home", "home", "auto"],
+      ["auto", "home", "auto"],
+      ["home", "home", "auto"],
+    ]);
+  } finally {
+    removeTempHomeSync(root);
   }
 });
 

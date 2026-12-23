@@ -25,6 +25,7 @@ const C3 = "lock-holder or lease judgement: C3.2 / C3.3 rules, not the A-67 bull
 export const REVIEWED: Record<string, string> = {
   "acp/auth-env.ts": `PID 1's environ for pod facts: ${OWN_PROCESS}`,
   "acp/client-process.ts": `WSL detection: ${OWN_PROCESS}`,
+  "acp/codex-pool-home.ts": `/proc/self/mountinfo, is ~/.codex a mount: ${OWN_PROCESS}`,
   "acp/terminal-manager.ts": "probes the terminals THIS process started (its own children)",
   "capacity/build.ts": CAPACITY,
   "capacity/cgroup.ts": CAPACITY,

@@ -571,6 +571,8 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   "acp/claude-managed-policy.ts::claudeManagedSettingsFiles": NOT(
     "Claude Code's managed-settings drop-in directory",
   ),
+  "acp/codex-pool-home.ts::assertDatabasesComplete": NOT("the pod's own ~/.codex"),
+  "acp/codex-pool-home.ts::copyConfig": NOT("the published Codex helper files"),
   "acp/harness-config-dir.ts::releaseHarnessConfigDir": NOT("harness holder directories"),
   "acp/harness-config-dir.ts::piConfigDirsUnder": NOT("harness config directories"),
   "acp/harness-config-dir.ts::findFileWithSuffix": NOT("a harness config directory"),

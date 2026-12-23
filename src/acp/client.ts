@@ -144,6 +144,7 @@ import {
   waitForSpawn,
 } from "./client-process.js";
 import { isCodexAcpCommand } from "./codex-compat.js";
+import { prepareCodexPoolHome } from "./codex-pool-home.js";
 import {
   assertControlAgentCommandAllowed,
   assertControlSessionCwdAllowed,
@@ -1693,6 +1694,9 @@ export class AcpClient {
     // OpenRouter shim takes it as a parameter. `test/agent-credential-env.test.ts`
     // spawns a real child and asserts the names are absent from what it received.
     await this.applyProfileEnv(spawnOptions.env);
+    // brick c216661f: HERE and not in `applyProfileAuth`, which a Codex session without a profile (nearly all
+    // of them) never reaches. A no-op for any other adapter and outside a pool pod.
+    await prepareCodexPoolHome({ command: spawnCommand, args, env: spawnOptions.env });
     // B3: the per-session harness config dir — primer + model pin + catalogue
     // fragment, one directory (CONCEPTION §5.3). GATED PER HARNESS off the
     // descriptor's `primerChannel === "config-file"`, so only pi receives it and

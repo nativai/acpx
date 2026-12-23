@@ -4,7 +4,11 @@
  * (`sessionTarget`: `home` / `auto`) and the capacity answer (`placementAsked`), so sessions and one-shots
  * switch together.
  *
- *   codex  always home-only in phase 1 (its home is mounted directly in home-placed pods; K8).
+ *   codex  home-only UNLESS ATRIUM PUBLISHED `pool` FOR THIS BOX (brick c216661f, contract §4a): the file
+ *          `~/.acpx/control/codex/state.json` reads `{"schema":1,"placement":"pool",…}`. Atrium alone reads the
+ *          box's switch and writes `pool` only while the published login and the shared conversations are good;
+ *          missing, unreadable, another schema or any other placement ⇒ home. A pool pod prepares its own
+ *          Codex home from the same folder (`src/acp/codex-pool-home.ts`).
  *   pi     home-only UNLESS THE BOX SAYS P1 IS ON IT: pi writes its session JSONL under its data and session
  *          directory even for a one-shot `exec` (`PI_CODING_AGENT_DIR` is pi's data dir; a missing session
  *          dir hangs pi), and a pool pod has a read-write Pi store only where the box's `pi store` setting
@@ -29,15 +33,19 @@
  * check, and do not read `ACPX_PI_PLACEMENT` or the file at a call site: a second reader is how sessions,
  * one-shots and the capacity answer would disagree. `test/pod-home-only.test.ts` holds the rows, including "the release alone never moves Pi".
  *
- * LIGHT MODULE: no acpx imports (`routed-branches.ts` and `utility-branch.ts` load it before the placement
- * step); `node:fs` only, for the file.
+ * LIGHT MODULE (`routed-branches.ts` and `utility-branch.ts` load it before the placement step): `node:fs`,
+ * `node:path` and `session-base-dir.ts`, which imports nothing of acpx itself.
  */
 
 import { readFileSync } from "node:fs";
+import path from "node:path";
+import { acpxStateRoot } from "../session/persistence/session-base-dir.js";
 
 export type BoxFacts = {
   /** Block P1 (the Pi store for pool pods) is on THIS box. */
   p1OnBox: boolean;
+  /** Atrium published `pool` for Codex on THIS box. */
+  codexOnPool: boolean;
 };
 
 /** The P1 per-box signal's name (contract §2). Exported for the tests and the warning only. */
@@ -47,10 +55,11 @@ export const PI_PLACEMENT_ENV = "ACPX_PI_PLACEMENT";
 export const PI_PLACEMENT_FILE = "/etc/nativai/release-pins/pi-placement";
 
 let warnedUnknownPlacement = false;
+let warnedUnknownCodexState = false;
 
 /**
- * This box's facts: `p1OnBox` is the P1 signal (see the header) read NOW, from the env or else the file. The
- * only other input is a test seam, honoured solely under `node --test` (`NODE_TEST_CONTEXT`, the precedent of
+ * This box's facts, both read NOW (see the header): `codexOnPool` from atrium's `state.json`, `p1OnBox` from the
+ * P1 signal, the env or else the file. The only other input is a test seam, honoured solely under `node --test` (`NODE_TEST_CONTEXT`, the precedent of
  * `ACPX_POD_TEST_HOME`): `ACPX_TEST_P1_ON_BOX=1`.
  *
  * ⚠️ AN UNKNOWN VALUE IS "NOT ON THE BOX", NEVER "POOL". A typo (`Pool`, `on`) fails toward the placement that
@@ -62,12 +71,51 @@ export function readBoxFacts(
   env: NodeJS.ProcessEnv = process.env,
   warn: (line: string) => void = (line) => process.stderr.write(line),
 ): BoxFacts {
+  return { p1OnBox: piOnPool(env, warn), codexOnPool: codexOnPool(env, warn) };
+}
+
+function piOnPool(env: NodeJS.ProcessEnv, warn: (line: string) => void): boolean {
   const signal = placementSignal(env);
   if (signal.value === "pool") {
-    return { p1OnBox: true };
+    return true;
   }
   warnUnknownPlacementOnce(signal, warn);
-  return { p1OnBox: Boolean(env.NODE_TEST_CONTEXT) && env.ACPX_TEST_P1_ON_BOX === "1" };
+  return Boolean(env.NODE_TEST_CONTEXT) && env.ACPX_TEST_P1_ON_BOX === "1";
+}
+
+/** What atrium publishes for Codex (contract §2): written on the control pod, read-only in every agent pod. */
+export function codexStateFile(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(acpxStateRoot(env), "control", "codex", "state.json");
+}
+
+/** ⚠️ The rules of Pi's file hold here too: never cached, and anything but an exact `pool` is home. */
+function codexOnPool(env: NodeJS.ProcessEnv, warn: (line: string) => void): boolean {
+  const file = codexStateFile(env);
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return false;
+  }
+  const placement = publishedPlacement(text);
+  if (placement !== "pool" && placement !== "home" && !warnedUnknownCodexState) {
+    warnedUnknownCodexState = true;
+    warn(
+      `[acpx] warning: ${file} names no placement "pool" or "home" in schema 1; ` +
+        `treating it as "home" (Codex sessions stay in home-placed pods)\n`,
+    );
+  }
+  return placement === "pool";
+}
+
+/** `placement` of a schema-1 state; `undefined` for any other schema or shape. */
+function publishedPlacement(text: string): unknown {
+  try {
+    const state = JSON.parse(text) as { schema?: unknown; placement?: unknown } | null;
+    return state?.schema === 1 ? state.placement : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 type PlacementSignal = { source: string; value: string | undefined };
@@ -104,9 +152,10 @@ function warnUnknownPlacementOnce(signal: PlacementSignal, warn: (line: string) 
   );
 }
 
-/** Tests only: forget that the once-per-process warning was written. */
-export function resetPiPlacementWarningForTests(): void {
+/** Tests only: forget that the once-per-process warnings were written. */
+export function resetPlacementWarningsForTests(): void {
   warnedUnknownPlacement = false;
+  warnedUnknownCodexState = false;
 }
 
 /** True for a harness that may run only in a home-placed pod on this box. */
@@ -114,5 +163,5 @@ export function isHomeOnlyHarness(
   harness: string | undefined,
   box: BoxFacts = readBoxFacts(),
 ): boolean {
-  return harness === "codex" || (harness === "pi" && !box.p1OnBox);
+  return (harness === "codex" && !box.codexOnPool) || (harness === "pi" && !box.p1OnBox);
 }

@@ -39,6 +39,7 @@ import {
   isModelFloorUnmetError,
   isSessionResumeRequiredError,
   PermissionPromptUnavailableError,
+  CodexStartRefusedError,
   PiSessionStoreUnwritableError,
   SessionClosedError,
   SessionCwdMissingError,
@@ -699,13 +700,14 @@ export function deliveryErrorFrom(error: unknown): DeliveryEventError {
   // no outcome row for, i.e. "outcome unknown — resending may duplicate it". ⚠️ The SAME terminal at a
   // sleeping session's FIRST WAKE (O-7): there the refusal arrives wrapped in `SessionMaterialisationError`
   // (`reconnect.ts` `connectAndLoadSession`, which also restores the sleeping record — the wrap stays, it is
-  // what keeps `wakeRefused` true). ONLY this one wrapped error is looked through; every other materialisation
+  // what keeps `wakeRefused` true). ONLY these two wrapped errors are looked through; every other materialisation
   // failure keeps `SESSION_MATERIALISATION_FAILED`. Rows: `test/pi-session-store-fail-closed.test.ts`.
-  const piStoreRefusal = piStoreRefusalOf(error);
-  if (piStoreRefusal) {
+  // `CodexStartRefusedError` (brick c216661f) is the same case for Codex in a pool pod.
+  const startRefusal = harnessStartRefusalOf(error);
+  if (startRefusal) {
     return {
       code: 0,
-      message: `${QUEUE_TURN_START_FAILED_MESSAGE}: ${piStoreRefusal.name}: ${piStoreRefusal.message}`,
+      message: `${QUEUE_TURN_START_FAILED_MESSAGE}: ${startRefusal.name}: ${startRefusal.message}`,
       detailCode: QUEUE_TURN_START_FAILED_DETAIL_CODE,
     };
   }
@@ -775,14 +777,14 @@ function recordPersistErrorOf(error: unknown): unknown {
   return isRecordPersistError(cause) ? cause : undefined;
 }
 
-/** `PiSessionStoreUnwritableError` itself, or as the one error a first wake's materialisation wrapped. */
-function piStoreRefusalOf(error: unknown): PiSessionStoreUnwritableError | undefined {
-  if (error instanceof PiSessionStoreUnwritableError) {
-    return error;
-  }
-  return error instanceof SessionMaterialisationError &&
-    error.wrapped instanceof PiSessionStoreUnwritableError
-    ? error.wrapped
+/** A harness refused before its spawn: the error itself, or the one a first wake's materialisation wrapped. */
+function harnessStartRefusalOf(
+  error: unknown,
+): PiSessionStoreUnwritableError | CodexStartRefusedError | undefined {
+  const refusal = error instanceof SessionMaterialisationError ? error.wrapped : error;
+  return refusal instanceof PiSessionStoreUnwritableError ||
+    refusal instanceof CodexStartRefusedError
+    ? refusal
     : undefined;
 }
 

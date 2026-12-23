@@ -22,7 +22,7 @@ import { isBoxWideFileInAgentPod } from "./foreign-write-guard.js";
 export const POD_NO_SQLITE_REASON = "pod_no_sqlite";
 
 /** Which database a caller was about to open — for the refusal line only. */
-export type SqliteDatabaseName = "spawn-ledger" | "ui-prefs" | "wakeups";
+export type SqliteDatabaseName = "spawn-ledger" | "ui-prefs" | "wakeups" | "codex-state";
 
 export class PodNoSqliteError extends AcpxOperationalError {
   constructor(readonly database: SqliteDatabaseName) {

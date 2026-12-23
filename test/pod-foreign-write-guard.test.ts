@@ -212,7 +212,8 @@ const LOCK_ACQUIRE =
 /**
  * The files that take an identity lock DIRECTLY and are allowed to in an agent pod, each for a reason that
  * is a per-SESSION file bound to the session's own pod (C3.2: "Locks two pods can hold: a session's record
- * lock; its lease guard; the fork-source stage lock") — plus the primitive itself.
+ * lock; its lease guard; the fork-source stage lock") — plus the primitive itself, and one lock that no other
+ * pod can hold at all: it lies in the pod's own home, not in the state home.
  */
 const SESSION_LOCKS = new Map<string, string>([
   ["session/persistence/identity-file-lock.ts", "the primitive"],
@@ -220,6 +221,7 @@ const SESSION_LOCKS = new Map<string, string>([
   ["cli/queue/lease-mutation.ts", "the session's lease guard"],
   ["acp/fork-source-staging.ts", "the fork-source stage lock"],
   ["session/events.ts", "the session's stream lock (one writing pod, C10)"],
+  ["acp/codex-pool-home.ts", "a pool pod's own ~/.codex (its lock lies beside it, pod-local)"],
 ]);
 
 /** True for a direct lock taker that is neither registered as a per-session lock nor guarded. */

@@ -4,23 +4,28 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  codexStateFile,
   isHomeOnlyHarness,
   PI_PLACEMENT_ENV,
   PI_PLACEMENT_FILE,
   readBoxFacts,
-  resetPiPlacementWarningForTests,
+  resetPlacementWarningsForTests,
 } from "../src/pod/home-only.js";
 import { utilityKeyFor } from "../src/pod/utility-branch.js";
+import { removeTempHomeSync } from "./temp-home.js";
 
 // A-44 / A-45: the ONE function that says which harnesses are home-only on this box — read by the utility
 // pod's key and by a session's placement. The condition is a PER-BOX fact (P1 on the box), never an acpx release.
 
-const NO_P1 = { p1OnBox: false };
-const P1 = { p1OnBox: true };
+const NO_P1 = { p1OnBox: false, codexOnPool: false };
+const P1 = { p1OnBox: true, codexOnPool: false };
 
-test("home-only: codex always; pi until P1 is on the box; claude, the terminal harness, utility and unknown never", () => {
+test("home-only: codex until atrium publishes pool; pi until P1 is on the box; claude, the terminal harness, utility and unknown never", () => {
   assert.equal(isHomeOnlyHarness("codex", NO_P1), true);
   assert.equal(isHomeOnlyHarness("codex", P1), true, "codex stays home with P1");
+  const codexPool = { p1OnBox: false, codexOnPool: true };
+  assert.equal(isHomeOnlyHarness("codex", codexPool), false);
+  assert.equal(isHomeOnlyHarness("pi", codexPool), true, "codex moving does not move Pi");
   assert.equal(isHomeOnlyHarness("pi", NO_P1), true);
   assert.equal(isHomeOnlyHarness("pi", P1), false, "with P1's fact, Pi leaves the home set");
   for (const harness of ["claude", "claude-pty", "utility", "gemini", undefined]) {
@@ -70,7 +75,7 @@ test("P1 signal: ACPX_PI_PLACEMENT=pool puts P1 on the box; absent, empty and ho
   assert.equal(PI_PLACEMENT_ENV, "ACPX_PI_PLACEMENT");
   const lines: string[] = [];
   const warn = (line: string) => lines.push(line);
-  resetPiPlacementWarningForTests();
+  resetPlacementWarningsForTests();
   assert.deepEqual(readBoxFacts({ ACPX_PI_PLACEMENT: "pool" }, warn), P1);
   // No test seam needed and none consulted: the production signal works outside node --test too.
   assert.deepEqual(readBoxFacts({ NODE_TEST_CONTEXT: "", ACPX_PI_PLACEMENT: "pool" }, warn), P1);
@@ -83,7 +88,7 @@ test("P1 signal: ACPX_PI_PLACEMENT=pool puts P1 on the box; absent, empty and ho
 test("P1 signal: any other value is NOT pool and warns once per process, naming the variable and the value", () => {
   const lines: string[] = [];
   const warn = (line: string) => lines.push(line);
-  resetPiPlacementWarningForTests();
+  resetPlacementWarningsForTests();
   for (const garbage of ["Pool", "pool ", "POOL", "on", "true", "1", "auto", "pod"]) {
     assert.deepEqual(readBoxFacts({ ACPX_PI_PLACEMENT: garbage }, warn), NO_P1, garbage);
   }
@@ -99,7 +104,7 @@ test("P1 signal: any other value is NOT pool and warns once per process, naming 
   );
 });
 
-test("P1 signal: sessions and one-shots get the same answer from the same env — codex never moves", () => {
+test("P1 signal: sessions and one-shots get the same answer from the same env — Pi's signal never moves codex", () => {
   for (const [value, piKey, piHome] of [
     [undefined, "util-home", true],
     ["", "util-home", true],
@@ -202,7 +207,7 @@ test("P1 file: env and file disagree — the env wins, even empty, and the file 
     );
     // "Not read": a garbage FILE would warn if it were read; with the env present nothing is said.
     f.write("garbage");
-    resetPiPlacementWarningForTests();
+    resetPlacementWarningsForTests();
     const lines: string[] = [];
     readBoxFacts({ ...f.env, ACPX_PI_PLACEMENT: "home" }, (line) => lines.push(line));
     assert.deepEqual(lines, [], "the file was read although the env was set");
@@ -215,7 +220,7 @@ test("P1 file: a garbage file value is home and warns once, naming the FILE", ()
   const f = placementFile();
   try {
     f.write("Pool");
-    resetPiPlacementWarningForTests();
+    resetPlacementWarningsForTests();
     const lines: string[] = [];
     assert.deepEqual(
       readBoxFacts(f.env, (line) => lines.push(line)),
@@ -273,5 +278,107 @@ test("P1 file: sessions, one-shots read the SAME file answer from the same env",
     }
   } finally {
     rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+// ─── Codex (brick c216661f, contract §4a): atrium's published state.json decides, read at every call ───
+
+function codexState(): {
+  env: NodeJS.ProcessEnv;
+  file: string;
+  answer: (warn?: (line: string) => void) => { key: string; home: boolean };
+  cleanup: () => void;
+} {
+  const root = mkdtempSync(path.join(tmpdir(), "acpx-codex-state-"));
+  const env: NodeJS.ProcessEnv = { ...NO_FILE, ACPX_STATE_HOME: root };
+  const file = codexStateFile(env);
+  assert.equal(file, path.join(root, ".acpx", "control", "codex", "state.json"));
+  mkdirSync(path.dirname(file), { recursive: true });
+  return {
+    env,
+    file,
+    answer: (warn = () => {}) => {
+      const box = readBoxFacts(env, warn);
+      return { key: utilityKeyFor("codex", box), home: isHomeOnlyHarness("codex", box) };
+    },
+    cleanup: () => removeTempHomeSync(root),
+  };
+}
+
+const HOME_ANSWER = { key: "util-home", home: true };
+const POOL_ANSWER = { key: "util-pool", home: false };
+const state = (over: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    schema: 1,
+    placement: "pool",
+    passExpiresAt: "2026-12-30T00:00:00.000Z",
+    conversations: "shared",
+    updatedAt: "2026-12-22T00:00:00.000Z",
+    ...over,
+  });
+
+test("Codex placement: only schema 1 with placement `pool` is pool; missing, unreadable, unknown schema or value is home, for sessions and one-shots alike", () => {
+  const c = codexState();
+  try {
+    assert.deepEqual(c.answer(), HOME_ANSWER, "no file");
+    writeFileSync(c.file, state());
+    assert.deepEqual(c.answer(), POOL_ANSWER, "the positive control");
+    for (const [label, text] of [
+      ["home", state({ placement: "home", reason: "the pass is about to end" })],
+      ["schema 2", state({ schema: 2 })],
+      ["schema as text", state({ schema: "1" })],
+      ["no schema", state({ schema: undefined })],
+      ["Pool", state({ placement: "Pool" })],
+      ["no placement", state({ placement: undefined })],
+      ["an empty file", ""],
+      ["half a file", state().slice(0, 30)],
+      ["null", "null"],
+      ["a bare word", "pool"],
+    ] as const) {
+      writeFileSync(c.file, text);
+      assert.deepEqual(c.answer(), HOME_ANSWER, label);
+    }
+    writeFileSync(c.file, state());
+    chmodSync(c.file, 0o000);
+    assert.deepEqual(c.answer(), HOME_ANSWER, "unreadable (uid 1000)");
+    rmSync(c.file, { force: true });
+    mkdirSync(c.file);
+    assert.deepEqual(c.answer(), HOME_ANSWER, "a directory where the file should be");
+  } finally {
+    c.cleanup();
+  }
+});
+
+test("Codex placement: a change of the file takes effect at the next call, both ways (no cache)", () => {
+  const c = codexState();
+  try {
+    const seen = ["home", "pool", "home", "pool"].map((placement) => {
+      writeFileSync(c.file, state({ placement }));
+      return c.answer().home;
+    });
+    assert.deepEqual(seen, [true, false, true, false]);
+  } finally {
+    c.cleanup();
+  }
+});
+
+test("Codex placement: an unknown state warns once per process, naming the file; home, pool and no file say nothing", () => {
+  const c = codexState();
+  try {
+    resetPlacementWarningsForTests();
+    const lines: string[] = [];
+    const warn = (line: string) => lines.push(line);
+    c.answer(warn);
+    for (const placement of ["home", "pool"]) {
+      writeFileSync(c.file, state({ placement }));
+      c.answer(warn);
+    }
+    assert.equal(lines.length, 0, lines.join(""));
+    writeFileSync(c.file, state({ placement: "on" }));
+    c.answer(warn);
+    c.answer(warn);
+    assert.equal(lines.filter((line) => line.includes(c.file)).length, 1, lines.join(""));
+  } finally {
+    c.cleanup();
   }
 });

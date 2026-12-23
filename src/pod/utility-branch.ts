@@ -38,7 +38,7 @@ type UtilityKey = import("./routed-call.js").UtilityKey;
  *      bridge (`probe-records.ts`). Only `output-styles` and `model-catalogue` have such a form.
  *   3. Everything else a one-shot does — what records cannot answer, `exec`, `flow run`,
  *      `sessions list` without `--local` — is ONE routed call (C2) to the box's utility pod of the
- *      agent's placement (`ag-util-pool`, or `ag-util-home` for Codex and the terminal harness).
+ *      agent's placement (`ag-util-pool`, or `ag-util-home` for a home-only harness).
  *   4. That is the only start a one-shot has (A-7): the call's target is a utility pod and nothing
  *      else — `routed-call.ts` refuses any other (`UtilityScopeError`, nothing sent, broker not asked).
  *      Which pod: the harness's (`utilityKeyFor`), except that while the broker will not place at the pool
@@ -68,8 +68,8 @@ export const UTILITY_PROBE_DEADLINE_MS = 30_000;
 export const UTILITY_RUN_DEADLINE_MS = 15 * 60_000;
 export const UTILITY_TIMEOUT_GRACE_MS = 15_000;
 
-// Which harnesses go to the HOME utility pod is `isHomeOnlyHarness` (`home-only.ts`, A-44): codex always, pi
-// until P1 is on THIS box — a per-box fact, never an acpx release.
+// Which harnesses go to the HOME utility pod is `isHomeOnlyHarness` (`home-only.ts`, A-44): codex until
+// atrium publishes `pool`, pi until P1 is on THIS box — per-box facts, never an acpx release.
 
 export function utilityKeyFor(
   harness: string | undefined,
