@@ -702,8 +702,9 @@ test("NA5 GA1: a mid-turn output-style change keeps the prompt queued behind the
     assert.equal(warm.code, 0, warm.stderr);
     const owner = ownerPidOf(rig);
 
-    const long = cli(rig, ["prompt", "--session-id", rig.id, "sleep 3000"]);
-    await waitFor("turn 1 starting", 30_000, () => promptIndex(readOps(rig), "sleep 3000") >= 0);
+    // Long enough for the `set` below to arrive in this turn: one CLI start alone took 4.6 s on a loaded box.
+    const long = cli(rig, ["prompt", "--session-id", rig.id, "sleep 20000"]);
+    await waitFor("turn 1 starting", 30_000, () => promptIndex(readOps(rig), "sleep 20000") >= 0);
 
     const set = await cli(rig, ["set", "outputStyle", "Explanatory", "--session-id", rig.id]);
     assert.equal(set.code, 0, `${set.stdout}\n${set.stderr}`);
