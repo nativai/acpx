@@ -34,13 +34,13 @@ type List = typeof WITH_DEFAULT;
 
 type Rig = { f: Fixture; env: NodeJS.ProcessEnv; offer: (list: List) => void };
 
-function rig(list: List): Rig {
+function rig(list: List, extra: NodeJS.ProcessEnv = {}): Rig {
   const f = makeBox({ requestMib: 4000 });
   const file = path.join(f.root, "model-list.json");
   const offer = (next: List) => fs.writeFileSync(file, JSON.stringify(next));
   offer(list);
   const command = `${f.agent} --codex-acp --model-list ${JSON.stringify(file)}`;
-  return { f, offer, env: { ...f.env, ACPX_CODEX_ACP_COMMAND: command } };
+  return { f, offer, env: { ...f.env, ACPX_CODEX_ACP_COMMAND: command, ...extra } };
 }
 
 /** Pod mode without a pod file: a create writes the record only and starts nothing (C1.3). */
@@ -59,7 +59,9 @@ function pod(f: Fixture, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   };
 }
 
-/** Waits until the session's owner (started with `--ttl 1`) has let its adapter go, as an idle release does. */
+const QUICK_RELEASE = { ACPX_OWNER_IDLE_RELEASE_MS: "1000" };
+
+/** Waits until the session's owner has let its idle adapter go. */
 async function released(r: Rig, id: string): Promise<void> {
   const deadline = Date.now() + 60_000;
   for (;;) {
@@ -215,9 +217,9 @@ describe("c476", { concurrency: 4 }, () => {
   row(
     "c476: a model named later on a default session is a named one — served, then refused once retired",
     async () => {
-      const r = rig(WITH_DEFAULT);
+      const r = rig(WITH_DEFAULT, QUICK_RELEASE);
       const id = await sessions(r, "pod", ["new"]);
-      await turn(r, id, ["--ttl", "1"]);
+      await turn(r, id);
       await turn(r, id, ["--model", NAMED]);
       assert.deepEqual(served(r), [DEFAULT, NAMED]);
       assert.deepEqual(pinOf(r, id), [NAMED, NAMED, "explicit"]);
@@ -231,9 +233,9 @@ describe("c476", { concurrency: 4 }, () => {
   row(
     "c476: the default is retired under a session that already ran — it goes on, and the record says with what",
     async () => {
-      const r = rig(WITH_DEFAULT);
+      const r = rig(WITH_DEFAULT, QUICK_RELEASE);
       const id = await sessions(r, "pod", ["new"]);
-      await turn(r, id, ["--ttl", "1"]);
+      await turn(r, id);
       await released(r, id);
       r.offer(WITHOUT_DEFAULT);
       await turn(r, id);
