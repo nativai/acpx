@@ -26,6 +26,11 @@ function defaultRequest(model: string | undefined): RegExpExecArray | null {
   return DEFAULT_REQUEST.exec(model?.trim() ?? "");
 }
 
+/** No model at all, or the word for it. */
+function unnamedModel(model: string | undefined): RegExpExecArray | null {
+  return defaultRequest(model?.trim() || "default");
+}
+
 function effortOf(modelId: string): string | undefined {
   return EFFORT_SUFFIX.exec(modelId)?.[1];
 }
@@ -55,15 +60,11 @@ export function withDefaultModelForNewSession(
   agentCommand: string,
   sessionOptions: SessionAgentOptions | undefined,
 ): SessionAgentOptions | undefined {
-  if (!isBuiltInCodexCommand(agentCommand)) {
+  const unnamed = unnamedModel(sessionOptions?.model);
+  if (!unnamed || !isBuiltInCodexCommand(agentCommand)) {
     return sessionOptions;
   }
-  const model = sessionOptions?.model?.trim() || "default";
-  const request = defaultRequest(model);
-  if (!request) {
-    return sessionOptions;
-  }
-  const effort = askedEffort(sessionOptions) ?? request[1]?.toLowerCase();
+  const effort = askedEffort(sessionOptions) ?? unnamed[1]?.toLowerCase();
   return {
     ...sessionOptions,
     model: effort ? withEffort(DEFAULT_CODEX_MODEL, effort) : DEFAULT_CODEX_MODEL,
@@ -95,6 +96,14 @@ export function servedCodexDefault(pin: string, models: SessionModelState): stri
   return chosen;
 }
 
+/** {@link codexDefaultSource} of a new session's options. */
+export function codexDefaultOf(
+  agentCommand: string,
+  options: SessionAgentOptions | undefined,
+): "default" | undefined {
+  return codexDefaultSource(agentCommand, options?.modelSource);
+}
+
 /** {@link codexDefaultSource} of a stored session's pin. */
 export function codexDefaultPin(record: SessionRecord): "default" | undefined {
   return codexDefaultSource(record.agentCommand, record.acpx?.session_options?.model_source);
@@ -106,7 +115,7 @@ export function withAppliedDefault(
   options: SessionAgentOptions | undefined,
   effectiveModelId: string | undefined,
 ): SessionAgentOptions | undefined {
-  return effectiveModelId && codexDefaultSource(agentCommand, options?.modelSource)
+  return effectiveModelId && codexDefaultOf(agentCommand, options)
     ? { ...options, model: effectiveModelId }
     : options;
 }
@@ -119,7 +128,7 @@ export function requestedTurnModel(
   record: SessionRecord,
   options: SessionAgentOptions | undefined,
 ): string | undefined {
-  return codexDefaultSource(record.agentCommand, options?.modelSource)
+  return codexDefaultOf(record.agentCommand, options)
     ? (record.acpx?.session_options?.model ?? options?.model)
     : options?.model;
 }

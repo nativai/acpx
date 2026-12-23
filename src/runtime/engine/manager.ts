@@ -18,7 +18,7 @@ import {
   trimConversationForRuntime,
 } from "../../session/conversation-model.js";
 import {
-  codexDefaultSource,
+  codexDefaultOf,
   withAppliedDefault,
   withDefaultModelForNewSession,
 } from "../../session/default-model.js";
@@ -743,7 +743,7 @@ export class AcpRuntimeManager {
       client,
       sessionId: session.sessionId,
       requestedModel: requestedSessionOptions?.model,
-      modelSource: codexDefaultSource(agentCommand, requestedSessionOptions?.modelSource),
+      modelSource: codexDefaultOf(agentCommand, requestedSessionOptions),
       models: session.sessionResult.models,
       advertisedConfigOptions: session.sessionResult.configOptions,
       agentCommand,
