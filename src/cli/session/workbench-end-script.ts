@@ -3,7 +3,7 @@
  * stopped client's own `workbench-exec`. Python because the workbench image guarantees it (its idle loop
  * uses it).
  *
- *   python3 -c <script> <record id> <s since it was sent> <s since the Stop> [<pid>:<start ticks> …]
+ *   python3 -c <script> <record id> <s since it was sent> <s since the Stop> <own connection: 0|1> [<pid>:<start ticks> …]
  *
  * It ends the calls of ONE session whose caller is gone, and prints one JSON line:
  *   {"v":1,"ended":<calls>,"left":<processes>,"unknown":<calls>,"stuck":["<pid>:<start ticks>", …]}
@@ -22,10 +22,14 @@
  * owner sends durations, and a call's age here is this pod's uptime minus its start ticks. The durations are
  * older by the attempt's travel, at most `ENDING_STEP_LIMIT_S`: the window is wider by that. Row "no wall clock".
  *
- * WHEN THE CONNECTION ITSELF BROKE the cut root sits under pid 1, like such a server. The step sees that by its
- * own sshd, which started after that root did. Only such a process is looked at under pid 1: a leader whose
- * output is a pipe nobody outside its session holds is the cut command (a finished call's server cannot hold
- * one: its caller would still be waiting). Any other one is `unknown`, never "nothing found".
+ * ⚠️ UNDER PID 1 NOTHING IS EVER ENDED. A cut root sits there when its connection is gone, but so does a server
+ * the command or a finished call left, and once the root itself is gone no mark tells the two apart (its output
+ * pipe does not: a `setsid` child inherits that too). Such a leader is `unknown`. It is looked at only when the
+ * cut root can be there, so that a left server causes no warning otherwise:
+ *   - the connection broke: this step's own sshd started after that process;
+ *   - `own connection` is 1: a cut client did not share the connection (sshd allows 10 calls on one), so
+ *     its command moved under pid 1 the moment the client was killed.
+ * Rows 22 to 24.
  *
  * ⚠️ DO NOT DROP THE FREEZE. TERM alone lets a shell whose `sleep` died first run its next command,
  * which can be the next deletion. Row "freeze".
@@ -44,7 +48,8 @@ import fcntl, json, os, signal, struct, sys, termios, time
 
 RECORD, SENT_AGO, STOP_AGO = os.fsencode(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
 OLDEST, YOUNGEST = SENT_AGO + 2 + ${ENDING_STEP_LIMIT_S}, STOP_AGO - 10
-STUCK = dict(a.split(":") for a in sys.argv[4:])
+OWN_CONNECTION = sys.argv[4] == "1"
+STUCK = dict(a.split(":") for a in sys.argv[5:])
 STARTING_S, SETTLE_S, TERM_S, KILL_S = 3.0, 0.3, 2.0, 1.0 # SETTLE_S: a hang-up that is still on its way
 TICKS = os.sysconf("SC_CLK_TCK")
 
@@ -109,27 +114,12 @@ def is_sshd(p): return p is not None and p.comm.startswith("sshd")
 
 MINE = look(os.getppid())
 
-def outlived_its_connection(p):
-    return p.ppid == 1 and is_sshd(MINE) and int(MINE.start) > int(p.start)
+def lost_its_connection(p):
+    return p.ppid == 1 and (OWN_CONNECTION or is_sshd(MINE) and int(MINE.start) > int(p.start))
 
 def may_be_call(p, table):
     return (p.pid == p.sid and p.sid != os.getsid(0) and not is_sshd(p) and YOUNGEST <= age(p) <= OLDEST
-            and (is_sshd(table.get(p.ppid)) or outlived_its_connection(p)))
-
-def pipes(pid, fds=None):
-    found = set()
-    try:
-        for fd in fds or os.listdir("/proc/%d/fd" % pid):
-            try: found.add(os.readlink("/proc/%d/fd/%s" % (pid, fd)))
-            except OSError: pass
-    except OSError: pass
-    return {name for name in found if name.startswith("pipe:")}
-
-def owns_output(p, table):
-    mine = pipes(p.pid, ["1", "2"])
-    for q in table.values():
-        if mine and q.sid != p.sid: mine -= pipes(q.pid)
-    return bool(mine)
+            and (is_sshd(table.get(p.ppid)) or lost_its_connection(p)))
 
 class Call:
     def __init__(self, root):
@@ -165,7 +155,7 @@ while True:
     for p in table.values():
         if p.pid in calls or not may_be_call(p, table): continue
         verdict = judge(p)
-        if verdict == "end" and not is_sshd(table.get(p.ppid)) and not owns_output(p, table): verdict = "unknown"
+        if verdict == "end" and not is_sshd(table.get(p.ppid)): verdict = "unknown"
         if verdict == "end": calls[p.pid] = Call(p)
         elif verdict == "starting": starting += 1
         elif verdict == "unknown": unknown += 1

@@ -136,6 +136,8 @@ type EndOptions = {
   /** Seconds since the cut client sent its command, and since the Stop, as the owner measured them. */
   sentAgo?: number;
   stopAgo?: number;
+  /** A cut client had a connection of its own. */
+  ownConnection?: boolean;
   via?: Connection;
   stuck?: string[];
 };
@@ -143,7 +145,8 @@ type EndOptions = {
 async function end(record: string, options: EndOptions = {}): Promise<Answer> {
   const { sshd, output } = options.via ?? (await connect());
   const ago = [options.sentAgo ?? 60, options.stopAgo ?? 0].map(String);
-  const step = [WORKBENCH_END_SCRIPT, record, ...ago, ...(options.stuck ?? [])];
+  const own = options.ownConnection ? "1" : "0";
+  const step = [WORKBENCH_END_SCRIPT, record, ...ago, own, ...(options.stuck ?? [])];
   const closed = new Promise((resolve) => {
     sshd.once("close", resolve);
   });
@@ -381,36 +384,53 @@ test("21: A leaves a setsid server and returns while B runs → B ends, the serv
   assert.deepEqual([alive(pid), alive(b.sid)], [true, false]);
 });
 
-test("22: the connection broke — output still the call's pipe → ended; own output → unknown, untouched", async () => {
-  const [record, other] = [randomUUID(), randomUUID()];
-  const [cut, own] = [file("cut"), file("own")];
-  const older = await connect();
-  const first = await call(loop(cut), record);
-  const second = await call(`exec >/dev/null 2>&1; ${loop(own)}`, other);
-  await Promise.all([appears(cut), appears(own)]);
-  await Promise.all([first.disconnect(), second.disconnect()]);
-  // The opposite: over a connection that was there before the call, nothing under pid 1 is looked at.
-  assert.deepEqual(await end(record, { via: older }), answer(0));
-  assert.ok(alive(first.sid));
-  assert.deepEqual(await end(record), answer(1));
-  assert.equal(alive(first.sid), false);
-  assert.deepEqual(await end(other), answer(0, 0, 1));
-  assert.ok(alive(second.sid));
+test("22: the connection broke, the root is under pid 1 → unknown, untouched, whatever its output is", async () => {
+  for (const output of ["", "exec >/dev/null 2>&1; "]) {
+    const record = randomUUID();
+    const log = file("cut");
+    const older = await connect();
+    const run = await call(`${output}${loop(log)}`, record);
+    await appears(log);
+    await run.disconnect();
+    // The opposite: over a connection that was there before the call, nothing under pid 1 is looked at.
+    assert.deepEqual(await end(record, { via: older }), answer(0));
+    assert.deepEqual(await end(record), answer(0, 0, 1));
+    assert.ok(alive(run.sid));
+  }
 });
 
-test("22b: a server a finished call left behind → untouched; not even counted on the call's own connection", async () => {
+test("23: the connection broke, the command ended by itself, its setsid child holds its output → never ended", async () => {
   const record = randomUUID();
   const server = file("server");
-  const own = await connect();
-  const done = await call(
-    `setsid sh -c 'echo $$ > ${server}; exec sleep 300' >/dev/null 2>&1 &`,
-    record,
-  );
+  const run = await call(`setsid sh -c 'echo $$ > ${server}; exec sleep 300' & sleep 2`, record);
   const pid = Number(await appears(server));
   sids.add(pid);
-  await waitFor(() => (alive(done.sid) ? undefined : true), "the call to end");
-  await done.disconnect();
-  assert.deepEqual(await end(record, { via: own }), answer(0));
-  assert.deepEqual(await end(record), answer(0, 0, 1), "after a break it cannot be told apart");
+  await run.disconnect();
+  assert.deepEqual(await end(record), answer(0, 0, 1), "the command itself, still running");
+  await waitFor(() => (alive(run.sid) ? undefined : true), "the command to end");
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    assert.deepEqual(await end(record), answer(0, 0, 1));
+    assert.ok(alive(pid), `attempt ${attempt}`);
+  }
+});
+
+test("24: a cut client had its own connection, the step comes over an older one → unknown with the flag; without it a left server is no reason to warn", async () => {
+  const [record, other] = [randomUUID(), randomUUID()];
+  const [log, server] = [file("own"), file("server")];
+  const shared = [await connect(), await connect(), await connect()];
+  const run = await call(loop(log), record);
+  const done = await call(
+    `setsid sh -c 'echo $$ > ${server}; exec sleep 300' >/dev/null 2>&1 &`,
+    other,
+  );
+  await appears(log);
+  const pid = Number(await appears(server));
+  sids.add(pid);
+  await waitFor(() => (alive(done.sid) ? undefined : true), "the finished call to end");
+  await run.disconnect();
+  assert.deepEqual(await end(record, { via: shared[0], ownConnection: true }), answer(0, 0, 1));
+  assert.ok(alive(run.sid));
+  assert.deepEqual(await end(other, { via: shared[1] }), answer(0));
+  assert.deepEqual(await end(other, { via: shared[2], ownConnection: true }), answer(0, 0, 1));
   assert.ok(alive(pid));
 });

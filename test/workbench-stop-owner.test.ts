@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { createServer } from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -24,12 +25,14 @@ const MOCK_AGENT_PATH = fileURLToPath(new URL("./mock-agent.js", import.meta.url
 const STAND_IN = `#!/usr/bin/env bash
 rig="$(dirname "$(dirname "$0")")" # an ending step gets none of our environment
 if [[ -n "\${ACPX_WORKBENCH_ENDING_STEP:-}" ]]; then
-  echo "$(date +%s%3N) broker=$NV_WBX_BROKER_URL record=\${ACPX_SESSION_RECORD_ID:-none} $1" >> "$rig/calls"
+  echo "$(date +%s%3N) broker=$NV_WBX_BROKER_URL record=\${ACPX_SESSION_RECORD_ID:-none} own=$8 $1" >> "$rig/calls"
   . "$rig/ending.sh"
   exit
 fi
 setsid sh -c 'echo $$ > "$0/remote"; while :; do sleep 0.1; done' "$rig" >/dev/null 2>&1 &
-"$rig/ssh" -c 'echo $$ > "$0"; while :; do sleep 0.05; done' "$rig/payload" bash -s &
+own=""
+[ -e "$rig/own-connection" ] && own="exec 9<>/dev/tcp/127.0.0.1/2222; " # a TCP socket of its own
+"$rig/ssh" -c "$own"'echo $$ > "$0"; while :; do sleep 0.05; done' "$rig/payload" bash -s &
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || true' INT TERM HUP
 while :; do wait "$pid"; kill -0 "$pid" 2>/dev/null || break; done
@@ -330,6 +333,18 @@ const filed = async (rig: Rig, line: string) =>
   );
 const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Something that accepts on 2222: the workbench's own sshd where there is one. */
+async function listenOn2222(): Promise<() => void> {
+  const server = net.createServer(() => {});
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", (error: NodeJS.ErrnoException) =>
+      error.code === "EADDRINUSE" ? resolve() : reject(error),
+    );
+    server.listen(2222, "127.0.0.1", resolve);
+  });
+  return () => server.close();
+}
+
 describe("a person's Stop and the command in the workbench", { concurrency: 4 }, () => {
   test("11: the idle marker comes only after the ending step confirmed", async () => {
     await withRig(`sleep 1.5; date +%s%3N > "$rig/confirmed"; ${CONFIRMS}`, async (rig) => {
@@ -343,7 +358,7 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
       );
       assert.equal(isAlive(remote(rig)), false);
       assert.equal(rig.calls().length, 1);
-      assert.match(rig.calls()[0], /broker=http:\/\/127\.0\.0\.1:9 record=none --$/u);
+      assert.match(rig.calls()[0], /broker=http:\/\/127\.0\.0\.1:9 record=none own=0 --$/u);
       const told = rig.story();
       assert.deepEqual([told.includes(WARNING), told.includes(ENDED)], [false, false]);
     });
@@ -456,6 +471,26 @@ describe("a person's Stop and the command in the workbench", { concurrency: 4 },
         await settle(1_500);
         assert.equal(rig.calls().length, known ? 0 : 1);
       });
+    });
+  }
+
+  for (const own of [true, false]) {
+    test(`25: a client ${own ? "with its own connection sets" : "over the shared connection does not set"} the flag`, async () => {
+      const stopListening = await listenOn2222();
+      try {
+        await withRig(CONFIRMS, async (rig) => {
+          if (own) {
+            fs.writeFileSync(path.join(rig.dir, "own-connection"), "");
+          }
+          await rig.runCommand();
+          await rig.stop();
+          await idleAt(rig);
+          assert.equal(rig.calls().length, 1);
+          assert.ok(rig.calls()[0].includes(` own=${own ? 1 : 0} `), rig.calls()[0]);
+        });
+      } finally {
+        stopListening();
+      }
     });
   }
 
