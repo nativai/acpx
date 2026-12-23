@@ -425,14 +425,21 @@ test("reactive failover still switches, and its recycle line counts the task it 
         /queue owner recycling session \S+ after turn \(reason=account-switch; switched to target by failover\); killing 1 live background task\(s\)/u,
       );
       // brick 7312b7d5 K5 (N4) — never silent: the UI and the spawner are told why.
-      const ended = (await readText(sessionFile(rig, id, ".messages.ndjson")))
-        .split("\n")
-        .filter((line) => line.includes('"acpx_event"'))
-        .map(
-          (line) =>
-            (JSON.parse(line) as { Agent?: { acpx_event?: Record<string, unknown> } }).Agent
-              ?.acpx_event,
-        );
+      // The owner writes this entry just AFTER the owner.log line read above, so wait for it.
+      const readEnded = async () =>
+        (await readText(sessionFile(rig, id, ".messages.ndjson")))
+          .split("\n")
+          .filter((line) => line.includes('"acpx_event"'))
+          .map(
+            (line) =>
+              (JSON.parse(line) as { Agent?: { acpx_event?: Record<string, unknown> } }).Agent
+                ?.acpx_event,
+          );
+      let ended = await readEnded();
+      for (const deadline = Date.now() + 10_000; ended.length === 0 && Date.now() < deadline; ) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        ended = await readEnded();
+      }
       assert.equal(
         ended.length,
         1,
