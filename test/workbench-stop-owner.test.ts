@@ -296,9 +296,14 @@ async function withRig(
     await cli(["claude", "sessions", "close", "--session-id", id]).catch(() => {});
     // Groups, not pids: each holds a `sleep` besides. The "remote" command and a spawned client lead theirs.
     const remote = Number(read(path.join(dir, "remote")).trim());
-    for (const group of [remote, ...spawned.map((child) => child.pid ?? 0)]) {
-      killGroup(group);
-    }
+    const groups = [remote, ...spawned.map((child) => child.pid ?? 0)].filter((pid) => pid > 1);
+    groups.forEach(killGroup);
+    // A killed process can still be read for a moment on a loaded box, and `removeTempHome` refuses at once.
+    await waitFor(
+      () => (allEntries().some((entry) => groups.includes(entry.pgid)) ? undefined : true),
+      "the killed stand-ins to be gone",
+      10_000,
+    );
     probe.close();
     await waitFor(
       () => (hanging(dir) ? undefined : true),
