@@ -78,7 +78,11 @@ import {
   trySetModelOnRunningOwner,
   trySetModeOnRunningOwner,
 } from "../queue/ipc.js";
-import { readQueueOwnerRecord, type CloserTaskContext } from "../queue/lease-store.js";
+import {
+  lookAtOwnerTasks,
+  readQueueOwnerRecord,
+  type CloserTaskContext,
+} from "../queue/lease-store.js";
 import type { LiveBackgroundTask } from "./background-task-tracker.js";
 import { DEFAULT_CLOSE_DRAIN_TIMEOUT_MS, type SetterBackgroundTaskConsent } from "./contracts.js";
 import type {
@@ -1188,6 +1192,9 @@ export async function closeSession(
   // v3.1: an unforced close's drain may REFUSE here (throws, before anything is touched).
   const drain = await drainCustodyBeforeClose(record.acpxRecordId, options);
 
+  // brick c099bd3d — look for the task processes BEFORE `close_session`: Claude Code ends them on it,
+  // and a command that is gone by the stop's own look could no longer be told from one never found.
+  const early = await lookAtOwnerTasks(record.acpxRecordId, drainedOwner, consented);
   await tryCloseSessionOnRunningOwner({ sessionId: record.acpxRecordId }).catch(() => {
     // Preserve local close semantics even if best-effort ACP session shutdown fails.
   });
@@ -1199,6 +1206,7 @@ export async function closeSession(
     record.acpxRecordId,
     drainedOwner,
     taskContext,
+    early,
   );
   const adapterKill = await killRecordedAdapter(record);
   if (options.verbose && !adapterKill.signalled && adapterKill.reason !== "no-pid") {

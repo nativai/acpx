@@ -1,6 +1,7 @@
 import {
   followUntilQuietSync,
   formatSurvivors,
+  joinSnapshots,
   reapSnapshot,
   signalSnapshot,
   snapshotSessionTree,
@@ -24,11 +25,18 @@ import { resolveSessionRecord } from "../../session/persistence.js";
  * ⚠️ NO REMEMBERED STATE (v3 §5.4). v2 memoized every session under claude at each task-set change,
  * foreground tool shells included, and later killed a FOREGROUND call's deliberate daemon on a
  * release of a still-open session (TE ADV-DAEMON). The proofs are session-unique and box-wide, so a
- * task a `claude` crash orphaned still proves itself here (path I) without a memo.
+ * task a `claude` crash orphaned still proves itself here (path I) without a memo. The one exception,
+ * `lookBeforeClose`, remembers PROVEN task processes only, and only once the session is being closed.
  */
 export type OwnerTaskReaper = {
   /** Sync. Admission for this owner's live background tasks (its own session spared). */
   snapshot: () => ReapSnapshot;
+  /**
+   * brick c099bd3d — called right before the ACP `session/close`, on which Claude Code ends its
+   * background commands: every later `snapshot()` knows what ran then, so a command that ended on the
+   * close is not logged as one no proof matched.
+   */
+  lookBeforeClose: () => void;
 };
 
 export function createOwnerTaskReaper(params: {
@@ -37,15 +45,20 @@ export function createOwnerTaskReaper(params: {
   procRoot?: string;
 }): OwnerTaskReaper {
   const exclude = new Set([process.pid]);
+  let beforeClose: ReapSnapshot | undefined;
+  const look = () =>
+    snapshotSessionTree({
+      bg: params.getTaskSet(),
+      acpSessionId: params.getAcpSessionId(),
+      ownerPid: process.pid,
+      exclude,
+      procRoot: params.procRoot,
+    });
   return {
-    snapshot: () =>
-      snapshotSessionTree({
-        bg: params.getTaskSet(),
-        acpSessionId: params.getAcpSessionId(),
-        ownerPid: process.pid,
-        exclude,
-        procRoot: params.procRoot,
-      }),
+    snapshot: () => joinSnapshots(beforeClose, look()),
+    lookBeforeClose: () => {
+      beforeClose = look();
+    },
   };
 }
 

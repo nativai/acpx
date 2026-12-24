@@ -41,3 +41,10 @@ export const GHOST_TASK: LiveBackgroundTask = {
   description: "ghost job",
   toolName: "Bash",
 };
+
+/** A live sub-agent: it runs inside claude, so no process can prove it. */
+export const AGENT_TASK: LiveBackgroundTask = {
+  taskId: "a1f0c9d2e",
+  taskType: "local_agent",
+  description: "look something up",
+};

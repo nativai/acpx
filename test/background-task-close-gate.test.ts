@@ -1144,3 +1144,118 @@ test("T-RACE-4 (v3.1): a task appearing AFTER the commit is reaped AND named sta
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// brick c099bd3d — Claude Code ends its background commands on `close_session`, before the stop looks.
+// The rig answers `close_session` only once they are gone, so the order is certain.
+// ---------------------------------------------------------------------------
+
+type ForcedClose = {
+  stderr: string;
+  ownerLog: string;
+  outcomes: Array<[string, string]>;
+  late: string[];
+  reap: Record<string, unknown>;
+  rig: Rig;
+};
+
+async function forceClose(
+  mode: string,
+  check: (closed: ForcedClose) => void | Promise<void>,
+): Promise<void> {
+  await withHome(async (homeDir) => {
+    const sessionId = `${mode}${RUN}`;
+    await writeRecord(homeDir, sessionId);
+    const rig = await startOwnerRig(homeDir, mode, sessionId);
+    try {
+      const args = ["--format", "json", "sessions", "close", "--session-id", sessionId];
+      const closed = await runCli([...args, "--kill-background-tasks"], homeDir);
+      assert.equal(closed.code, 0, closed.stderr);
+      const line = jsonLines(closed.stdout).find((entry) => entry.action === "session_closed");
+      assert.ok(line, closed.stdout);
+      assert.equal(await recordClosed(homeDir, sessionId), true);
+      const bg = line.backgroundTasks as {
+        tasks: Array<{ taskId: string; outcome: string; startedDuringClose?: boolean }>;
+        reap: Record<string, unknown>;
+      };
+      assert.ok(
+        TASK_KEYS.every((key) => !aliveAs(rig.pids[key], rig.ticks[key])),
+        "a task process outlived the close",
+      );
+      await check({
+        stderr: closed.stderr,
+        ownerLog: fs.readFileSync(rig.stderrFile, "utf8"),
+        outcomes: bg.tasks.map((task) => [task.taskId, task.outcome]),
+        late: bg.tasks.filter((task) => task.startedDuringClose).map((task) => task.taskId),
+        reap: bg.reap,
+        rig,
+      });
+    } finally {
+      rig.kill();
+    }
+  });
+}
+
+const ALL_FOUR_ENDED = { measured: true, taskProcesses: 4, survivors: 0, survivorPids: [] };
+
+test("c099bd3d (a, f): a Bash command, a Monitor and a sub-agent that end ON close_session read ended, and neither side warns", async (t) => {
+  if (!linux) {
+    t.skip("linux /proc");
+    return;
+  }
+  await forceClose("ends-on-close", ({ outcomes, reap, stderr, ownerLog }) => {
+    assert.deepEqual(outcomes, [
+      ["b343f35rh", "ended"],
+      ["b2g1k6brj", "ended"],
+      ["a1f0c9d2e", "ended"],
+    ]);
+    assert.deepEqual(reap, ALL_FOUR_ENDED);
+    assert.doesNotMatch(stderr, /proof matched/);
+    assert.doesNotMatch(ownerLog, /proof matched|reaped/, "nothing was left for the owner to reap");
+  });
+});
+
+test("c099bd3d (c): a listed command no look can tie to a process stays unverified, beside two that ended", async (t) => {
+  if (!linux) {
+    t.skip("linux /proc");
+    return;
+  }
+  await forceClose("ends-ghost", ({ outcomes, stderr, ownerLog }) => {
+    assert.deepEqual(outcomes, [
+      ["b343f35rh", "ended"],
+      ["b2g1k6brj", "ended"],
+      ["bghost0001", "unverified"],
+    ]);
+    assert.match(stderr, /proof matched 2 of 3 live background tasks/);
+    assert.match(ownerLog, /proof matched 2 of 3 live background tasks/);
+  });
+});
+
+test("c099bd3d (d): one command ends on close_session, one starts during the close — both ended, the second named late", async (t) => {
+  if (!linux) {
+    t.skip("linux /proc");
+    return;
+  }
+  await forceClose("ends-late", ({ outcomes, late, reap }) => {
+    assert.deepEqual(outcomes, [
+      ["b343f35rh", "ended"],
+      ["b2g1k6brj", "ended"],
+    ]);
+    assert.deepEqual(late, ["b2g1k6brj"]);
+    assert.deepEqual(reap, ALL_FOUR_ENDED);
+  });
+});
+
+test("c099bd3d: the owner itself is gone after close_session — what was seen before it is still judged", async (t) => {
+  if (!linux) {
+    t.skip("linux /proc");
+    return;
+  }
+  await forceClose("dies-on-close", ({ outcomes, reap }) => {
+    assert.deepEqual(outcomes, [
+      ["b343f35rh", "ended"],
+      ["b2g1k6brj", "ended"],
+    ]);
+    assert.deepEqual(reap, ALL_FOUR_ENDED);
+  });
+});

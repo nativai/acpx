@@ -1841,6 +1841,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
     if (!sharedClient.supportsCloseSession() || !namesAgentSession(latestRecord.acpSessionId)) {
       return false; // UMQ K7: a record that never ran has no backend session to close
     }
+    ownerTaskReaper.lookBeforeClose();
     await withTimeout(sharedClient.closeSession(latestRecord.acpSessionId), timeoutMs);
     return true;
   };

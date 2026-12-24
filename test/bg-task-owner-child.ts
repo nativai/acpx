@@ -31,6 +31,13 @@
 //                 next read on (the in-drain CHECK): a task started during the drain
 //   late          (v3.1 T-RACE-4) no task to the gate nor to the in-drain CHECK, then both tasks from the
 //                 third read on (the closer's pre-snapshot re-query): a task started after the commit
+//   ends-on-close (brick c099bd3d) `close_session` ends both task trees, as Claude Code's shutdown does,
+//                 and is answered only once they are GONE; the owner then lists no task. Also lists a
+//                 sub-agent, which has no process
+//   ends-ghost    the same, plus the unprovable Bash task
+//   ends-late     the owner lists the Bash task only, `close_session` ends it, and the Monitor is listed
+//                 from then on: one task ended by the shutdown, one started during the close
+//   dies-on-close `close_session` ends the tasks and claude, then this owner is SIGKILLed unanswered
 //   crash         the fake claude dies FIRST (both task shells reparent out of the tree), then the
 //                 exit reap (O3b, path I: box-wide proofs, no memo)
 import { spawn } from "node:child_process";
@@ -48,8 +55,13 @@ import {
   reapAndLogOnOwnerExit,
 } from "../src/cli/session/owner-task-reap.js";
 import { installQueueOwnerFatalShutdown } from "../src/cli/session/queue-owner-runtime.js";
-import { scanProcTable } from "../src/process-tree-reap.js";
-import { FIXTURE_MONITOR_COMMAND, FIXTURE_TASKS, GHOST_TASK } from "./bg-task-fixtures.js";
+import { isLiveState, scanProcTable } from "../src/process-tree-reap.js";
+import {
+  AGENT_TASK,
+  FIXTURE_MONITOR_COMMAND,
+  FIXTURE_TASKS,
+  GHOST_TASK,
+} from "./bg-task-fixtures.js";
 
 const [mode, outFile, sessionId, taskRoot] = process.argv.slice(2);
 if (!mode || !outFile || !sessionId || !taskRoot) {
@@ -138,6 +150,7 @@ type TaskSchedule = (read: number) => LiveBackgroundTask[];
 function stubHandlers(
   log: (what: string) => void,
   tasks: LiveBackgroundTask[] | TaskSchedule,
+  onClose: () => Promise<void>,
 ): QueueOwnerControlHandlers {
   let reads = 0;
   const live = (): LiveBackgroundTask[] => {
@@ -148,6 +161,7 @@ function stubHandlers(
     cancelPrompt: async () => false,
     closeSession: async () => {
       log("close_session");
+      await onClose();
       return true;
     },
     setSessionMode: async () => {},
@@ -163,14 +177,65 @@ function stubHandlers(
   };
 }
 
-async function runOwner(tasks: LiveBackgroundTask[] | TaskSchedule): Promise<void> {
+/** SIGKILLs the processes and returns once none of them is live: the order is certain, not timed. */
+async function endAndWait(pids: number[]): Promise<void> {
+  for (const pid of pids) {
+    process.kill(pid, "SIGKILL");
+  }
+  const deadline = Date.now() + 15_000;
+  const live = () => {
+    const { byPid } = scanProcTable();
+    return pids.some((pid) => isLiveState(byPid.get(pid)?.state ?? "X"));
+  };
+  while (live()) {
+    if (Date.now() > deadline) {
+      throw new Error("bg-task-owner-child: a killed rig process never went");
+    }
+    await sleep(10);
+  }
+}
+
+const bashPids = (pids: RigPids) => [pids.shellPid, pids.sleepPid];
+const taskPids = (pids: RigPids) => [...bashPids(pids), pids.monShellPid, pids.monSleepPid];
+
+/** An owner whose `close_session` acts like Claude Code's shutdown; `after` is what it lists then. */
+async function runClosingOwner(
+  before: LiveBackgroundTask[],
+  after: LiveBackgroundTask[],
+  shutdown: (pids: RigPids) => Promise<void>,
+): Promise<void> {
+  let closing = false;
+  const live = () => (closing ? after : before);
+  await runOwner(live, async (pids) => {
+    await shutdown(pids);
+    closing = true;
+  });
+}
+
+async function runOwner(
+  tasks: LiveBackgroundTask[] | TaskSchedule,
+  shutdown?: (pids: RigPids) => Promise<void>,
+): Promise<void> {
   const lease = await tryAcquireQueueOwnerLease(sessionId);
   if (!lease) {
     throw new Error("bg-task-owner-child: could not acquire the lease");
   }
   const pids = await spawnClaudeWithTasks();
   // The owner's own handler (path G) reaps what IS running: both rig tasks.
-  const reaper = reaperFor(typeof tasks === "function" ? FIXTURE_TASKS : tasks);
+  // With a shutdown, its set follows the owner's list like the production tracker's.
+  const reaper = createOwnerTaskReaper({
+    getTaskSet: () => ({
+      tasks: typeof tasks !== "function" ? tasks : shutdown ? tasks(0) : FIXTURE_TASKS,
+      monitorCommands: MONITOR_COMMANDS,
+    }),
+    getAcpSessionId: () => sessionId,
+  });
+  const onClose = async () => {
+    if (shutdown) {
+      reaper.lookBeforeClose();
+      await shutdown(pids);
+    }
+  };
   let owner: SessionQueueOwner | undefined;
   installQueueOwnerFatalShutdown({
     sessionId: sessionId,
@@ -179,7 +244,9 @@ async function runOwner(tasks: LiveBackgroundTask[] | TaskSchedule): Promise<voi
     getTaskReaper: () => reaper,
   });
   const log = (what: string) => emit({ request: what });
-  owner = await SessionQueueOwner.start(lease, stubHandlers(log, tasks), { maxQueueDepth: 4 });
+  owner = await SessionQueueOwner.start(lease, stubHandlers(log, tasks, onClose), {
+    maxQueueDepth: 4,
+  });
   // Every drain the closer sends lands here: the gate must send none on a refusal.
   const drainable = owner as unknown as { drainDeliveries: (...args: unknown[]) => unknown };
   const drain = drainable.drainDeliveries.bind(owner);
@@ -270,6 +337,19 @@ const modes: Record<string, () => Promise<void>> = {
       read === 1 ? [] : FIXTURE_TASKS.filter((t) => t.toolName === "Monitor"),
     ),
   late: async () => await runOwner((read) => (read <= 2 ? [] : FIXTURE_TASKS)),
+  "ends-on-close": async () =>
+    await runClosingOwner([...FIXTURE_TASKS, AGENT_TASK], [], (pids) => endAndWait(taskPids(pids))),
+  "ends-ghost": async () =>
+    await runClosingOwner([...FIXTURE_TASKS, GHOST_TASK], [], (pids) => endAndWait(taskPids(pids))),
+  "ends-late": async () => {
+    const [bash, monitor] = FIXTURE_TASKS;
+    await runClosingOwner([bash], [monitor], (pids) => endAndWait(bashPids(pids)));
+  },
+  "dies-on-close": async () =>
+    await runClosingOwner(FIXTURE_TASKS, [], async (pids) => {
+      await endAndWait([...taskPids(pids), pids.claudePid]);
+      process.kill(process.pid, "SIGKILL");
+    }),
   "old-owner": runOldOwner,
   fatal: async () => await runFatal(true),
   "fatal-noreap": async () => await runFatal(false),

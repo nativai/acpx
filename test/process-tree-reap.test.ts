@@ -14,6 +14,7 @@ import {
   reapAndLogOnOwnerExit,
 } from "../src/cli/session/owner-task-reap.js";
 import {
+  joinSnapshots,
   normalizeCommandForMatch,
   reapSnapshot,
   signalSnapshot,
@@ -1063,5 +1064,145 @@ test("N-FORK (owner signal handler, path G, no closer): the bounded follow betwe
       [],
       "a fork escaped the signal handler",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// brick c099bd3d — two looks at one session (`joinSnapshots`)
+// ---------------------------------------------------------------------------
+
+const BG1: BackgroundTaskSet = { tasks: [bashTask("BG1")], monitorCommands: [] };
+const BG1_TASK = { ...bashTask("BG1"), description: "" };
+
+/** SIGKILLs `pids` and waits until none is live. */
+async function endNow(rig: Rig, pids: number[]): Promise<void> {
+  for (const pid of pids) {
+    process.kill(pid, "SIGKILL");
+  }
+  await waitFor(() => (pids.some((pid) => alive(rig, pid)) ? undefined : true), "the kill");
+}
+
+test("c099bd3d join: a command gone between the looks is ended; the later look alone cannot say so", async (t) => {
+  if (!linux) {
+    t.skip("linux /proc");
+    return;
+  }
+  await withRig([{ name: "bg", stdout: "task:BG1", script: "sleep 300 & wait" }], async (rig) => {
+    const child = await sleepOf(rig, rig.pids.bg);
+    const early = closerSnapshot(rig, BG1);
+    await endNow(rig, [rig.pids.bg, child]);
+    const late = closerSnapshot(rig, BG1);
+    assert.equal(taskOutcome(BG1_TASK, await reapSnapshot(late), true), "unverified", "control");
+    const report = await reapSnapshot(joinSnapshots(early, late));
+    assert.equal(taskOutcome(BG1_TASK, report, true), "ended");
+    assert.deepEqual([report.taskProcesses, report.survivors], [2, 0]);
+  });
+});
+
+test("c099bd3d join: a process seen early whose shell is gone and which no proof ties any more is followed and ended — or, if it cannot be, a survivor", async (t) => {
+  if (!linux) {
+    t.skip("linux /proc");
+    return;
+  }
+  for (const canEnd of [true, false]) {
+    await withRig(
+      [{ name: "bg", stdout: "task:BG1", script: "sleep 300 >/dev/null 2>&1 & wait" }],
+      async (rig) => {
+        const child = await sleepOf(rig, rig.pids.bg);
+        const early = closerSnapshot(rig, BG1);
+        await endNow(rig, [rig.pids.bg]);
+        const late = closerSnapshot(rig, BG1);
+        assert.deepEqual(late.members, [], "control: the later look finds nothing");
+        const options = canEnd ? {} : { graceMs: 100, signal: (() => {}) as Signaller };
+        const report = await reapSnapshot(joinSnapshots(early, late), options);
+        assert.equal(alive(rig, child), !canEnd);
+        assert.deepEqual(report.survivorPids, canEnd ? [] : [child]);
+        assert.equal(taskOutcome(BG1_TASK, report, true), canEnd ? "ended" : "unverified");
+      },
+    );
+  }
+});
+
+test("c099bd3d join: a command cut loose into its own session goes on — not signalled, and its task is NOT ended", async (t) => {
+  if (!linux) {
+    t.skip("linux /proc");
+    return;
+  }
+  const script = "setsid sleep 300 >/dev/null 2>&1 & wait";
+  await withRig([{ name: "bg", stdout: "task:BG1", script }], async (rig) => {
+    const loose = await waitFor(
+      () =>
+        allEntries().find((e) => e.ppid === rig.pids.bg && e.sid === e.pid && e.comm === "sleep")
+          ?.pid,
+      "the setsid sleep",
+    );
+    rig.track(loose);
+    const early = closerSnapshot(rig, BG1);
+    await endNow(rig, [rig.pids.bg]);
+    const report = await reapSnapshot(joinSnapshots(early, closerSnapshot(rig, BG1)));
+    assert.ok(alive(rig, loose), "never signalled: it is no member");
+    assert.equal(report.survivors, 0);
+    assert.equal(taskOutcome(BG1_TASK, report, true), "unverified");
+  });
+});
+
+/** A /proc of our own: `pid → [sid, startTicks, holds the task file]`. */
+function fakeProc(dir: string, table: Record<number, [number, number, boolean]>): string {
+  const root = path.join(dir, "proc");
+  fs.rmSync(root, { recursive: true, force: true });
+  for (const [pid, [sid, ticks, holds]] of Object.entries(table)) {
+    fs.mkdirSync(path.join(root, pid, "fd"), { recursive: true });
+    fs.mkdirSync(path.join(root, pid, "fdinfo"));
+    const rest = `S 7 ${sid} ${sid} ${"0 ".repeat(15)}${ticks} 0`;
+    fs.writeFileSync(path.join(root, pid, "stat"), `${pid} (sleep) ${rest}`);
+    if (holds) {
+      fs.symlinkSync("/tmp/claude-1000/p/S/tasks/BG1.output", path.join(root, pid, "fd", "1"));
+      fs.writeFileSync(path.join(root, pid, "fdinfo", "1"), "flags:\t0102001\n");
+    }
+  }
+  return root;
+}
+
+test("c099bd3d join: a pid or session number given to someone else between the looks is never signalled", async () => {
+  await withDir(async (dir) => {
+    const look = (table: Parameters<typeof fakeProc>[1]) =>
+      snapshotSessionTree({
+        bg: BG1,
+        acpSessionId: "S",
+        ownerPid: undefined,
+        procRoot: fakeProc(dir, table),
+      });
+    const reapAfter = async (table: Parameters<typeof fakeProc>[1]) => {
+      const early = look({ 9: [9, 1, false], 500: [500, 10, true], 501: [500, 11, false] });
+      assert.deepEqual(
+        early.members.map((member) => member.pid),
+        [500, 501],
+      );
+      const signalled: number[] = [];
+      const report = await reapSnapshot(
+        joinSnapshots(early, look({ 9: [9, 1, false], ...table })),
+        {
+          graceMs: 0,
+          killWaitMs: 0,
+          signal: (pid) => void signalled.push(pid),
+        },
+      );
+      return { signalled, outcome: taskOutcome(BG1_TASK, report, true) };
+    };
+    // Both numbers belong to a new session with a new leader: ours is over.
+    assert.deepEqual(await reapAfter({ 500: [500, 90, false], 501: [500, 91, false] }), {
+      signalled: [],
+      outcome: "ended",
+    });
+    // Someone lives under our session number, no leader and nobody we saw: ours or not, nobody knows.
+    assert.deepEqual(await reapAfter({ 502: [500, 92, false] }), {
+      signalled: [],
+      outcome: "unverified",
+    });
+    // Control: a process we did see still holds the number, so a new one beside it is ours too.
+    assert.deepEqual(await reapAfter({ 501: [500, 11, false], 502: [500, 92, false] }), {
+      signalled: [501, 502, 501, 502],
+      outcome: "unverified",
+    });
   });
 });

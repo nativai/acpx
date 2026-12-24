@@ -84,6 +84,15 @@ export type ReapSnapshot = {
   /** Live process-backed tasks in `BG` (Bash, Monitor) and those a proof matched. */
   processTaskIds: string[];
   provenTaskIds: string[];
+  /**
+   * Processes a task started that left its session (`setsid … &`) while their parent still showed whose
+   * they are. Not admitted, never signalled.
+   */
+  strays: ReapMember[];
+  /** Set by {@link joinSnapshots} only: members the early look saw that had ended by the later one. */
+  endedBefore?: ReapMember[];
+  /** Set by {@link joinSnapshots} only: never signalled, but alive at the end = the task goes on. */
+  watched?: ReapMember[];
 };
 
 export type SurvivorDetail = { pid: number; comm: string; startTicks: string };
@@ -473,6 +482,7 @@ function emptyBase(input: SnapshotInput, procRoot: string): SnapshotBase {
     members: [],
     processTaskIds: (input.bg?.tasks ?? []).filter(isProcessBackedTask).map((t) => t.taskId),
     provenTaskIds: [],
+    strays: [],
   };
 }
 
@@ -506,6 +516,7 @@ function measuredSnapshot(
   }
   const snapshot: ReapSnapshot = { ...base, measured: true };
   snapshot.members = followMembers(snapshot, scan, undefined);
+  snapshot.strays = strayDescendants(snapshot, scan);
   snapshot.provenTaskIds = [
     ...new Set([...snapshot.sessions, ...snapshot.singles].map((unit) => unit.taskId)),
   ];
@@ -643,6 +654,76 @@ function followMembers(
   return [...members.values()];
 }
 
+/** Live descendants of the members that are no members themselves; nested owners are pruned (D12). */
+function strayDescendants(snapshot: ReapSnapshot, scan: ProcScan): ReapMember[] {
+  const found = new Map(snapshot.members.map((member) => [member.pid, member]));
+  const children = childrenByParent(scan);
+  for (const member of snapshot.members) {
+    const root = scan.byPid.get(member.pid) as ProcEntry;
+    addDescendants(found, root, member.taskId, { children, snapshot });
+  }
+  const memberPids = new Set(snapshot.members.map((member) => member.pid));
+  return [...found.values()].filter((entry) => !memberPids.has(entry.pid));
+}
+
+function uniqueMembers(members: ReapMember[]): ReapMember[] {
+  return [...new Map(members.map((member) => [memberKey(member), member])).values()];
+}
+
+/**
+ * brick c099bd3d — one snapshot out of two looks at the same session: `early`, taken before the ACP
+ * `close_session`, on which Claude Code ends its background commands itself, and `late`, taken right
+ * before the owner is stopped. A command that ended in between was proven by the early look and is
+ * nowhere in the late one.
+ *
+ * ⚠️ TIME PASSES BETWEEN THE LOOKS, so an early sid alone names nothing: its number may be another
+ * session's by now. An early session is followed on only while a process SEEN in it (pid + start ticks)
+ * still lives in it, which is what keeps the number taken (module header). Members of that number
+ * that neither look can attribute are watched, not signalled: alive at the end, the task is not
+ * reported as ended.
+ */
+export function joinSnapshots(early: ReapSnapshot | undefined, late: ReapSnapshot): ReapSnapshot {
+  if (!early?.measured || !late.measured) {
+    return late;
+  }
+  const scan = scanProcTable(late.procRoot);
+  if (!scan.measured) {
+    return { ...late, measured: false, skipped: "identity-unverified" };
+  }
+  const base: ReapSnapshot = { ...late, ownerSid: late.ownerSid ?? early.ownerSid };
+  const alive = early.members.filter((member) => {
+    const entry = scan.byPid.get(member.pid);
+    return entry?.startTicks === member.startTicks && !isSkipped(entry, base);
+  });
+  const liveSids = new Set(alive.map((member) => scan.byPid.get(member.pid)?.sid));
+  const lateSids = new Set(late.sessions.map((session) => session.sid));
+  const earlyOnly = early.sessions.filter((session) => !lateSids.has(session.sid));
+  const joined: ReapSnapshot = {
+    ...base,
+    sessions: [...late.sessions, ...earlyOnly.filter((session) => liveSids.has(session.sid))],
+    processTaskIds: [...new Set([...early.processTaskIds, ...late.processTaskIds])],
+    provenTaskIds: [...new Set([...early.provenTaskIds, ...late.provenTaskIds])],
+  };
+  // An early member outside every followed session (its parent or leader is gone) is followed itself.
+  const covered = new Set(followMembers(joined, scan, undefined).map(memberKey));
+  joined.singles = [...late.singles, ...alive.filter((member) => !covered.has(memberKey(member)))];
+  joined.members = followMembers(joined, scan, undefined);
+  const followed = new Set(joined.members.map(memberKey));
+  const unattributed = earlyOnly
+    .filter((session) => !liveSids.has(session.sid) && sessionStillOurs(session, scan))
+    .flatMap((session) =>
+      sessionMembers(session, joined, scan).map((entry) => toMember(entry, session.taskId)),
+    );
+  const isFollowed = (member: ReapMember) => followed.has(memberKey(member));
+  joined.endedBefore = uniqueMembers([...early.members, ...late.members]).filter(
+    (member) => !isFollowed(member),
+  );
+  joined.watched = uniqueMembers([...early.strays, ...late.strays, ...unattributed]).filter(
+    (member) => !isFollowed(member),
+  );
+  return joined;
+}
+
 /** The members alive right now (a fresh stat scan). */
 export function liveMembers(snapshot: ReapSnapshot, ended?: Set<number>): ReapMember[] {
   if (!snapshot.measured) {
@@ -775,6 +856,11 @@ async function termUntilEmpty(run: ReapRun, graceMs: number): Promise<ReapMember
   return members;
 }
 
+function seenAtAdmission(snapshot: ReapSnapshot): Map<string, ReapMember> {
+  const members = [...(snapshot.endedBefore ?? []), ...snapshot.members];
+  return new Map(members.map((member) => [memberKey(member), member]));
+}
+
 /**
  * SIGTERM every member → poll every 100 ms up to `graceMs`, TERMing members first seen later → SIGKILL
  * the rest → wait `killWaitMs` → final follow pass. `taskProcesses` counts every (pid, start) seen as
@@ -792,7 +878,7 @@ export async function reapSnapshot(
     snapshot,
     signaller: options.signal ?? realSignaller,
     ended: new Set(),
-    seen: new Map(snapshot.members.map((member) => [memberKey(member), member])),
+    seen: seenAtAdmission(snapshot),
     termed: new Set(),
   };
   const remaining = await termUntilEmpty(run, options.graceMs ?? REAP_GRACE_MS);
@@ -814,6 +900,9 @@ function reportFor(
   taskProcesses: number,
   survivors: ReapMember[],
 ): ReapReport {
+  const stillWatched = (snapshot.watched ?? []).filter((member) =>
+    isSameLiveProcess(snapshot.procRoot, member.pid, member.startTicks),
+  );
   return {
     measured: true,
     taskProcesses,
@@ -822,7 +911,7 @@ function reportFor(
     survivorDetails: survivors.map(({ pid, comm, startTicks }) => ({ pid, comm, startTicks })),
     processTaskIds: snapshot.processTaskIds,
     provenTaskIds: snapshot.provenTaskIds,
-    survivingTaskIds: [...new Set(survivors.map((member) => member.taskId))],
+    survivingTaskIds: [...new Set([...survivors, ...stillWatched].map((member) => member.taskId))],
   };
 }
 

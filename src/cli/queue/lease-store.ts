@@ -35,6 +35,7 @@ import {
 import { isProcessAlive, isProcessDefinitelyDead } from "../../process-liveness.js";
 import { terminateVerifiedProcess } from "../../process-signal.js";
 import {
+  joinSnapshots,
   reapSnapshot,
   snapshotSessionTree,
   unmeasuredReap,
@@ -1586,26 +1587,71 @@ function isSuccessor(
  * Stops a session's queue owner — and says whether it did (CONCEPT §8.4, port of openclaw/acpx
  * 44a0a18e). With `expectedOwner` (the generation a close drained and sent `close_session` to, or
  * `null` when there was none), a DIFFERENT generation now in the lease is a successor and is never
- * signalled; a released lease is waited on (local) without a signal.
+ * signalled; a released lease is waited on (local) without a signal. `early` is the close's
+ * {@link lookAtOwnerTasks}: its processes are followed to the end too.
  */
 export async function terminateQueueOwnerForSession(
   sessionId: string,
   expectedOwner?: QueueOwnerRecord | null,
   tasks?: CloserTaskContext,
+  early?: ReapSnapshot,
 ): Promise<QueueOwnerStopOutcome> {
   const owner = await readQueueOwnerRecord(sessionId);
   if (!owner) {
     if (expectedOwner) {
       // The owner released its own lease: its own exit path reaps (§5.2 E).
       await waitForReleasedOwner(expectedOwner);
-      return { stopped: true, reason: "released", reap: unmeasuredReap("no-owner") };
+      const reap = await reapWithoutOwner(expectedOwner, tasks, early);
+      return { stopped: true, reason: "released", reap };
     }
     return { stopped: true, reason: "no-owner", reap: unmeasuredReap("no-owner") };
   }
   if (isSuccessor(expectedOwner, owner)) {
     return { stopped: false, reason: "successor", reap: unmeasuredReap("no-owner") };
   }
-  return await stopJudgedOwner(sessionId, owner, tasks);
+  return await stopJudgedOwner(sessionId, owner, tasks, early);
+}
+
+/**
+ * brick c099bd3d — a close's EARLY look, taken before `close_session` (on which Claude Code ends its
+ * background commands itself). Reads only. Undefined when the owner is not provably this pid
+ * namespace's, or there is no live task: the close then knows what its later look finds.
+ */
+export async function lookAtOwnerTasks(
+  sessionId: string,
+  owner: QueueOwnerRecord | null,
+  tasks: CloserTaskContext,
+): Promise<ReapSnapshot | undefined> {
+  if (!owner || !tasks.bg?.tasks.length) {
+    return undefined;
+  }
+  try {
+    const { signalIdentity } = await judgeLease(sessionId, owner);
+    return signalIdentity ? snapshotOwnerTasks(owner.pid, signalIdentity, tasks) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The owner went away during the close. What the early look saw is still followed to its end, but only
+ * once the owner and its process group (the adapter, claude) are gone; without that look, no census.
+ */
+async function reapWithoutOwner(
+  owner: QueueOwnerRecord,
+  tasks: CloserTaskContext | undefined,
+  early: ReapSnapshot | undefined,
+): Promise<ReapReport> {
+  if (!early || !isProcessDefinitelyDead(owner.pid) || hasLiveProcessGroup(owner.pid)) {
+    return unmeasuredReap("no-owner");
+  }
+  const late = snapshotSessionTree({
+    bg: tasks?.bg,
+    acpSessionId: tasks?.acpSessionId,
+    ownerPid: undefined,
+    excludeSelfAncestry: true,
+  });
+  return await reapSnapshot(joinSnapshots(early, late));
 }
 
 /**
@@ -1637,17 +1683,22 @@ async function stopJudgedOwner(
   sessionId: string,
   owner: QueueOwnerRecord,
   tasks: CloserTaskContext | undefined,
+  early: ReapSnapshot | undefined,
 ): Promise<QueueOwnerStopOutcome> {
   const judgement = await judgeLease(sessionId, owner);
   if (judgement.liveness.recoverable) {
     await reapJudgedLease(sessionId, owner, judgement.liveness);
-    return { stopped: true, reason: "already-gone", reap: unmeasuredReap("no-owner") };
+    const reap = await reapWithoutOwner(owner, tasks, early);
+    return { stopped: true, reason: "already-gone", reap };
   }
   if (!judgement.signalIdentity) {
     const reason = judgement.skipReason ?? "identity-unverified";
     return { stopped: false, reason, reap: unmeasuredReap(reason) };
   }
-  const snapshot = snapshotOwnerTasks(owner.pid, judgement.signalIdentity, tasks);
+  const snapshot = joinSnapshots(
+    early,
+    snapshotOwnerTasks(owner.pid, judgement.signalIdentity, tasks),
+  );
   const { gone } = await stopVerifiedOwner(sessionId, owner, judgement.signalIdentity);
   if (!gone) {
     return { stopped: false, reason: "survived", reap: unmeasuredReap("owner-survived") };
