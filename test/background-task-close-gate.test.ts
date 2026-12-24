@@ -1259,3 +1259,27 @@ test("c099bd3d: the owner itself is gone after close_session — what was seen b
     assert.deepEqual(reap, ALL_FOUR_ENDED);
   });
 });
+
+// The tester's five false "ended" on bc34f011: the task's own processes are gone, a daemon it started is not.
+for (const [mode, what] of [
+  ["leaves-between", "started between the two looks"],
+  ["leaves-trap", "started by the command's TERM trap"],
+  ["leaves-stray", "started by a stray of the command that then exits"],
+  ["leaves-dies", "started between the two looks, and the owner dies"],
+  ["leaves-before", "started before the close, its parent long gone"],
+]) {
+  test(`c099bd3d (c): a daemon ${what} — the command is NOT reported ended, and the daemon is not signalled`, async (t) => {
+    if (!linux) {
+      t.skip("linux /proc");
+      return;
+    }
+    await forceClose(mode, ({ outcomes, rig }) => {
+      const left = rig.lines().find((line) => "left" in line)?.left;
+      assert.ok(typeof left === "number", "the rig never left its daemon");
+      const comm = parseProcStat(fs.readFileSync(`/proc/${left}/stat`, "utf8"))?.comm;
+      assert.equal(comm, "sleep", "the daemon must live on");
+      process.kill(left, "SIGKILL");
+      assert.deepEqual(outcomes[0], ["b343f35rh", "unverified"]);
+    });
+  });
+}

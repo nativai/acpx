@@ -39,6 +39,7 @@ import {
   reapSnapshot,
   snapshotSessionTree,
   unmeasuredReap,
+  withholdEndedForLeftovers,
   type BackgroundTaskSet,
   type ReapReport,
   type ReapSnapshot,
@@ -1615,14 +1616,14 @@ export async function terminateQueueOwnerForSession(
 /**
  * brick c099bd3d — a close's EARLY look, taken before `close_session` (on which Claude Code ends its
  * background commands itself). Reads only. Undefined when the owner is not provably this pid
- * namespace's, or there is no live task: the close then knows what its later look finds.
+ * namespace's or its task set is unknown: the close then knows what its later look finds.
  */
 export async function lookAtOwnerTasks(
   sessionId: string,
   owner: QueueOwnerRecord | null,
   tasks: CloserTaskContext,
 ): Promise<ReapSnapshot | undefined> {
-  if (!owner || !tasks.bg?.tasks.length) {
+  if (!owner || !tasks.bg) {
     return undefined;
   }
   try {
@@ -1651,7 +1652,8 @@ async function reapWithoutOwner(
     ownerPid: undefined,
     excludeSelfAncestry: true,
   });
-  return await reapSnapshot(joinSnapshots(early, late));
+  const snapshot = joinSnapshots(early, late);
+  return await withholdEndedForLeftovers(await reapSnapshot(snapshot), snapshot);
 }
 
 /**
@@ -1703,7 +1705,8 @@ async function stopJudgedOwner(
   if (!gone) {
     return { stopped: false, reason: "survived", reap: unmeasuredReap("owner-survived") };
   }
-  const reap = await reapAfterOwnerStop(snapshot, true);
+  const reaped = await reapAfterOwnerStop(snapshot, true);
+  const reap = early ? await withholdEndedForLeftovers(reaped, snapshot) : reaped;
   // Cleanup only on proven death, and only of the generation we stopped.
   await reapJudgedLease(sessionId, owner);
   return { stopped: true, reason: "stopped", reap };

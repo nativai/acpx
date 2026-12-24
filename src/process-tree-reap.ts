@@ -68,6 +68,8 @@ export type ReapMember = { pid: number; startTicks: string; comm: string; taskId
 type AdmittedSession = { sid: number; leaderStartTicks: string; taskId: string };
 type AdmittedSingle = { pid: number; startTicks: string; taskId: string };
 
+type TaskOrigin = { startTicks: number; marked: boolean };
+
 export type ReapSnapshot = {
   measured: boolean;
   skipped?: ReapSkipReason;
@@ -89,6 +91,10 @@ export type ReapSnapshot = {
    * they are. Not admitted, never signalled.
    */
   strays: ReapMember[];
+  /** S, as given: the value that marks this session's commands (see {@link withholdEndedForLeftovers}). */
+  acpSessionId?: string;
+  /** Per proven task: nothing it started is older than `startTicks`; `marked`: it carries the mark. */
+  origins: Map<string, TaskOrigin>;
   /** Set by {@link joinSnapshots} only: members the early look saw that had ended by the later one. */
   endedBefore?: ReapMember[];
   /** Set by {@link joinSnapshots} only: never signalled, but alive at the end = the task goes on. */
@@ -483,6 +489,8 @@ function emptyBase(input: SnapshotInput, procRoot: string): SnapshotBase {
     processTaskIds: (input.bg?.tasks ?? []).filter(isProcessBackedTask).map((t) => t.taskId),
     provenTaskIds: [],
     strays: [],
+    acpSessionId: input.acpSessionId,
+    origins: new Map(),
   };
 }
 
@@ -520,6 +528,7 @@ function measuredSnapshot(
   snapshot.provenTaskIds = [
     ...new Set([...snapshot.sessions, ...snapshot.singles].map((unit) => unit.taskId)),
   ];
+  snapshot.origins = taskOrigins(snapshot, scan, scan.byPid.get(input.ownerPid ?? 0));
   return snapshot;
 }
 
@@ -703,6 +712,7 @@ export function joinSnapshots(early: ReapSnapshot | undefined, late: ReapSnapsho
     sessions: [...late.sessions, ...earlyOnly.filter((session) => liveSids.has(session.sid))],
     processTaskIds: [...new Set([...early.processTaskIds, ...late.processTaskIds])],
     provenTaskIds: [...new Set([...early.provenTaskIds, ...late.provenTaskIds])],
+    origins: new Map([...late.origins, ...early.origins]),
   };
   // An early member outside every followed session (its parent or leader is gone) is followed itself.
   const covered = new Set(followMembers(joined, scan, undefined).map(memberKey));
@@ -830,7 +840,8 @@ type ReapRun = {
   termed: Set<string>;
 };
 
-const memberKey = (member: ReapMember): string => `${member.pid}:${member.startTicks}`;
+const memberKey = (member: { pid: number; startTicks: string }): string =>
+  `${member.pid}:${member.startTicks}`;
 
 /** One pass: follow, record every member seen, TERM any not yet TERMed. Returns the live members. */
 function termPass(run: ReapRun): ReapMember[] {
@@ -913,6 +924,179 @@ function reportFor(
     provenTaskIds: snapshot.provenTaskIds,
     survivingTaskIds: [...new Set([...survivors, ...stillWatched].map((member) => member.taskId))],
   };
+}
+
+// ---------------------------------------------------------------------------
+// What a command left behind (brick c099bd3d)
+// ---------------------------------------------------------------------------
+
+/** Claude Code sets it, to its session id, on every command it starts; claude itself has none. */
+const SESSION_MARK = "CLAUDE_CODE_SESSION_ID";
+/** Two clean looks in a row this far apart, or a leftover still there after the limit. */
+const LEFTOVER_LOOK_GAP_MS = 100;
+const LEFTOVER_LIMIT_MS = 1_000;
+
+/** Match only. An environment that cannot be read, or is empty, answers nothing. */
+function sessionMark(procRoot: string, pid: number, acpSessionId: string | undefined) {
+  const environ = readText(`${procRoot}/${pid}/environ`, "latin1");
+  if (!environ || acpSessionId === undefined) {
+    return "unknown";
+  }
+  return environ.split("\0").includes(`${SESSION_MARK}=${acpSessionId}`) ? "ours" : "other";
+}
+
+/**
+ * A task's own shell is a child of claude (the owner's session); its start bounds everything it
+ * started. With that shell gone or not seen, only the owner's start does.
+ */
+function taskOrigins(
+  snapshot: ReapSnapshot,
+  scan: ProcScan,
+  owner: ProcEntry | undefined,
+): Map<string, TaskOrigin> {
+  const fallback = snapshot.ownerSid === undefined ? 0 : Number(owner?.startTicks ?? 0);
+  const isOwnShell = (session: AdmittedSession) => {
+    const parent = scan.byPid.get(scan.byPid.get(session.sid)?.ppid ?? 0);
+    return parent !== undefined && parent.sid === snapshot.ownerSid;
+  };
+  const originOf = (taskId: string): TaskOrigin => {
+    const sessions = snapshot.sessions.filter((session) => session.taskId === taskId);
+    const singles = snapshot.singles.filter((single) => single.taskId === taskId);
+    const starts = sessions.filter(isOwnShell).map((shell) => Number(shell.leaderStartTicks));
+    const pids = [...sessions.map((session) => session.sid), ...singles.map(({ pid }) => pid)];
+    return {
+      startTicks: starts.length > 0 ? Math.min(...starts) : fallback,
+      marked: pids.some(
+        (pid) => sessionMark(snapshot.procRoot, pid, snapshot.acpSessionId) === "ours",
+      ),
+    };
+  };
+  return new Map(snapshot.provenTaskIds.map((taskId) => [taskId, originOf(taskId)]));
+}
+
+/** The live ancestors of `entry`, nearest first, below pid 1. */
+function ancestors(entry: ProcEntry, scan: ProcScan): ProcEntry[] {
+  const chain: ProcEntry[] = [];
+  let parent = scan.byPid.get(entry.ppid);
+  while (parent && parent.pid > 1 && chain.length < MAX_ANCESTRY_DEPTH) {
+    chain.push(parent);
+    parent = scan.byPid.get(parent.ppid);
+  }
+  return chain;
+}
+
+/** Another agent's owner, or anything it runs: its tasks are its own (D12). */
+function belongsToNestedOwner(entry: ProcEntry, scan: ProcScan, snapshot: ReapSnapshot): boolean {
+  const pids = [entry.pid, entry.sid, ...ancestors(entry, scan).map((parent) => parent.pid)];
+  return pids.some((pid) => pid > 1 && snapshot.isNestedOwner(pid));
+}
+
+/**
+ * Whether `entry`, no older than a task that started at `since`, may come from it.
+ * ⚠️ Every agent pod runs an `agent-sshd` per connection whose environment nobody may read, so an
+ * unreadable one must not count by itself. What a command started has the command above it, or, once
+ * orphaned, pid 1: a living ancestor OLDER than the task rules the task out.
+ */
+function mayComeFrom(
+  entry: ProcEntry,
+  since: number,
+  mark: "ours" | "other" | "unknown",
+  scan: ProcScan,
+): boolean {
+  if (mark === "unknown") {
+    return !ancestors(entry, scan).some((parent) => Number(parent.startTicks) < since);
+  }
+  return mark === "ours";
+}
+
+/** The tasks among `suspects` that `entry` may come from; none once it has ended. */
+function tasksLeaving(
+  entry: ProcEntry,
+  suspects: string[],
+  scan: ProcScan,
+  snapshot: ReapSnapshot,
+): string[] {
+  if (suspects.length === 0 || isSkipped(entry, snapshot)) {
+    return [];
+  }
+  const mark = sessionMark(snapshot.procRoot, entry.pid, snapshot.acpSessionId);
+  const found = suspects.filter((id) => mayComeFrom(entry, startOf(id, snapshot), mark, scan));
+  // Read again: a process that ended during the pass has no environment either.
+  const counts =
+    found.length > 0 &&
+    isSameLiveProcess(snapshot.procRoot, entry.pid, entry.startTicks) &&
+    !belongsToNestedOwner(entry, scan, snapshot);
+  return counts ? found : [];
+}
+
+function startOf(taskId: string, snapshot: ReapSnapshot): number {
+  return snapshot.origins.get(taskId)?.startTicks ?? 0;
+}
+
+/** Of `taskIds`, those that may still have a process: one this session's commands left. One pass. */
+function tasksWithLeftovers(snapshot: ReapSnapshot, taskIds: readonly string[]): Set<string> {
+  const scan = scanProcTable(snapshot.procRoot);
+  if (!scan.measured) {
+    return new Set(taskIds);
+  }
+  const tiedTo = new Map(snapshot.watched?.map((member) => [memberKey(member), member.taskId]));
+  const left = new Set<string>();
+  for (const entry of scan.byPid.values()) {
+    const tied = tiedTo.get(memberKey(entry));
+    const suspects = (tied === undefined ? taskIds : taskIds.filter((id) => id === tied)).filter(
+      (id) => !left.has(id) && Number(entry.startTicks) >= startOf(id, snapshot),
+    );
+    tasksLeaving(entry, suspects, scan, snapshot).forEach((id) => left.add(id));
+  }
+  return left;
+}
+
+/**
+ * brick c099bd3d — the close's last word on "ended". That a task's processes are gone does not say the
+ * task is: a daemon it started (`setsid`, a double fork, a TERM trap) lives outside its session, and
+ * nothing ties it to the task any more. But it inherits the session's mark. So once everything is
+ * stopped, a task keeps "ended" only if no process with the mark, no older than the task, is left.
+ * Such a process is never signalled; the task is counted with the surviving ones.
+ *
+ * TWO CLEAN LOOKS IN A ROW, because one pass over /proc is not atomic: a process that forks and exits
+ * during it can be missed, both halves. Between two passes that needs a second such coincidence. A
+ * child nobody has started yet needs a live parent, which carries the mark itself, so waiting longer
+ * finds nothing more. The limit is for processes that are just ending. ⚠️ Invisible: a process whose
+ * environment was replaced by another one (`env -i X=1 …`, `env -u`).
+ */
+export async function withholdEndedForLeftovers(
+  report: ReapReport,
+  snapshot: ReapSnapshot,
+  limitMs: number = LEFTOVER_LIMIT_MS,
+): Promise<ReapReport> {
+  const ended = report.provenTaskIds.filter((id) => !report.survivingTaskIds.includes(id));
+  if (!report.measured || ended.length === 0) {
+    return report;
+  }
+  // A task that does not carry the mark itself says nothing by the mark's absence elsewhere.
+  const unmarked = ended.filter((id) => snapshot.origins.get(id)?.marked !== true);
+  const marked = ended.filter((id) => !unmarked.includes(id));
+  const left = await settledLeftovers(snapshot, marked, Date.now() + limitMs);
+  return {
+    ...report,
+    survivingTaskIds: [...new Set([...report.survivingTaskIds, ...unmarked, ...left])],
+  };
+}
+
+async function settledLeftovers(
+  snapshot: ReapSnapshot,
+  taskIds: readonly string[],
+  deadline: number,
+): Promise<Set<string>> {
+  let clean = 0;
+  for (;;) {
+    const left = tasksWithLeftovers(snapshot, taskIds);
+    clean = left.size === 0 ? clean + 1 : 0;
+    if (clean === 2 || (left.size > 0 && Date.now() >= deadline)) {
+      return left;
+    }
+    await sleep(LEFTOVER_LOOK_GAP_MS);
+  }
 }
 
 // ---------------------------------------------------------------------------

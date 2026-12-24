@@ -38,6 +38,11 @@
 //   ends-late     the owner lists the Bash task only, `close_session` ends it, and the Monitor is listed
 //                 from then on: one task ended by the shutdown, one started during the close
 //   dies-on-close `close_session` ends the tasks and claude, then this owner is SIGKILLed unanswered
+//   leaves-between, leaves-trap, leaves-stray, leaves-dies, leaves-before (brick c099bd3d): the Bash
+//                 task leaves an orphaned `setsid` sleep without its output file, then `close_session`
+//                 ends the task. The daemon starts: during the close / from the task's TERM trap / from
+//                 a stray of the task that exits / as the first, and the owner dies / before the close.
+//                 Its pid is emitted as `{left}`
 //   crash         the fake claude dies FIRST (both task shells reparent out of the tree), then the
 //                 exit reap (O3b, path I: box-wide proofs, no memo)
 import { spawn } from "node:child_process";
@@ -84,9 +89,11 @@ const taskFile = path.join(taskRoot, sessionId, "tasks", `${BASH_TASK_ID}.output
 const CLAUDE_SCRIPT = [
   "const { spawn } = require('node:child_process');",
   "const fs = require('node:fs');",
-  "const [pidFile, taskFile, session, monitorShellArg] = process.argv.slice(1);",
+  "const [pidFile, taskFile, session, monitorShellArg, bashScript] = process.argv.slice(1);",
   "const out = fs.openSync(taskFile, 'a');",
-  "const shell = spawn('bash', ['-c', 'set -m; sleep 300 & wait'], { detached: true, stdio: ['ignore', out, out] });",
+  "const shell = spawn('bash', ['-c', bashScript], {",
+  // Like the real claude (measured): every command carries its session id.
+  "  detached: true, stdio: ['ignore', out, out], env: { ...process.env, CLAUDE_CODE_SESSION_ID: session } });",
   "const mon = spawn('bash', ['-c', monitorShellArg], {",
   "  detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CLAUDE_CODE_SESSION_ID: session } });",
   "mon.stdout.resume(); mon.stderr.resume();",
@@ -97,6 +104,21 @@ const CLAUDE_SCRIPT = [
   "fs.renameSync(pidFile + '.tmp', pidFile);",
   "setInterval(() => {}, 1000);",
 ].join("\n");
+
+const goFile = `${outFile}.go`;
+const leftFile = `${outFile}.left`;
+const strayFile = `${outFile}.stray`;
+const AWAIT_GO = `until [ -e '${goFile}' ]; do sleep 0.02; done`;
+/** Its parent subshell exits at once, so it is pid 1's; it holds no file of the task. */
+const DAEMON = `( setsid sh -c 'echo $$ > "$0.tmp"; mv "$0.tmp" "$0"; exec sleep 300' '${leftFile}' >/dev/null 2>&1 </dev/null & )`;
+const BETWEEN = `sleep 300 & ${AWAIT_GO}; ${DAEMON}; wait`;
+const BASH_SCRIPTS: Record<string, string> = {
+  "leaves-between": BETWEEN,
+  "leaves-dies": BETWEEN,
+  "leaves-trap": `trap '${DAEMON.replaceAll("'", String.raw`'\''`)}; exit 0' TERM; sleep 300 & wait`,
+  "leaves-stray": `setsid bash '${strayFile}.sh' >/dev/null 2>&1 & sleep 300 & wait`,
+  "leaves-before": `${DAEMON}; sleep 300 & wait`,
+};
 
 type RigPids = {
   claudePid: number;
@@ -113,12 +135,21 @@ function sleepIn(sid: number): number | undefined {
 }
 
 async function spawnClaudeWithTasks(): Promise<RigPids> {
+  fs.writeFileSync(`${strayFile}.sh`, `echo $$ > '${strayFile}'; ${AWAIT_GO}; ${DAEMON}`);
   fs.mkdirSync(path.dirname(taskFile), { recursive: true });
   const pidFile = `${outFile}.claude-pids`;
   const claude = spawn(
     process.execPath,
     // Claude Code's Monitor shell carries its command in argv inside an `eval '…'` (measured).
-    ["-e", CLAUDE_SCRIPT, pidFile, taskFile, sessionId, `eval '${FIXTURE_MONITOR_COMMAND}'`],
+    [
+      "-e",
+      CLAUDE_SCRIPT,
+      pidFile,
+      taskFile,
+      sessionId,
+      `eval '${FIXTURE_MONITOR_COMMAND}'`,
+      BASH_SCRIPTS[mode] ?? "set -m; sleep 300 & wait",
+    ],
     { stdio: "ignore" },
   );
   const deadline = Date.now() + 15_000;
@@ -180,7 +211,11 @@ function stubHandlers(
 /** SIGKILLs the processes and returns once none of them is live: the order is certain, not timed. */
 async function endAndWait(pids: number[]): Promise<void> {
   for (const pid of pids) {
-    process.kill(pid, "SIGKILL");
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // gone already
+    }
   }
   const deadline = Date.now() + 15_000;
   const live = () => {
@@ -195,8 +230,41 @@ async function endAndWait(pids: number[]): Promise<void> {
   }
 }
 
+async function pidIn(file: string): Promise<number> {
+  const deadline = Date.now() + 15_000;
+  while (!fs.existsSync(file) || !fs.readFileSync(file, "utf8").endsWith("\n")) {
+    if (Date.now() > deadline) {
+      throw new Error("bg-task-owner-child: a pid file never came");
+    }
+    await sleep(10);
+  }
+  return Number(fs.readFileSync(file, "utf8"));
+}
+
+/** An owner whose Bash task leaves a daemon behind; `last` runs once the task's processes are gone. */
+async function runLeavingOwner(last?: (pids: RigPids) => Promise<void>): Promise<void> {
+  await runClosingOwner(FIXTURE_TASKS, [], async (pids) => {
+    fs.writeFileSync(goFile, "");
+    if (mode === "leaves-trap") {
+      process.kill(pids.shellPid, "SIGTERM");
+    }
+    const left = await pidIn(leftFile);
+    if (mode === "leaves-stray") {
+      await endAndWait([await pidIn(strayFile)]);
+    }
+    await endAndWait(taskPids(pids));
+    emit({ left });
+    await last?.(pids);
+  });
+}
+
 const bashPids = (pids: RigPids) => [pids.shellPid, pids.sleepPid];
 const taskPids = (pids: RigPids) => [...bashPids(pids), pids.monShellPid, pids.monSleepPid];
+
+async function dieWithClaude(pids: RigPids): Promise<void> {
+  await endAndWait([pids.claudePid]);
+  process.kill(process.pid, "SIGKILL");
+}
 
 /** An owner whose `close_session` acts like Claude Code's shutdown; `after` is what it lists then. */
 async function runClosingOwner(
@@ -254,6 +322,12 @@ async function runOwner(
     log("drain_deliveries");
     return drain(...args);
   };
+  if (mode === "leaves-before") {
+    await pidIn(leftFile);
+  }
+  if (mode === "leaves-stray") {
+    await pidIn(strayFile);
+  }
   emit({ ready: true, ownerPid: process.pid, ...pids });
   setInterval(() => {}, 1000);
 }
@@ -347,9 +421,14 @@ const modes: Record<string, () => Promise<void>> = {
   },
   "dies-on-close": async () =>
     await runClosingOwner(FIXTURE_TASKS, [], async (pids) => {
-      await endAndWait([...taskPids(pids), pids.claudePid]);
-      process.kill(process.pid, "SIGKILL");
+      await endAndWait(taskPids(pids));
+      await dieWithClaude(pids);
     }),
+  "leaves-between": async () => await runLeavingOwner(),
+  "leaves-trap": async () => await runLeavingOwner(),
+  "leaves-stray": async () => await runLeavingOwner(),
+  "leaves-before": async () => await runLeavingOwner(),
+  "leaves-dies": async () => await runLeavingOwner(dieWithClaude),
   "old-owner": runOldOwner,
   fatal: async () => await runFatal(true),
   "fatal-noreap": async () => await runFatal(false),

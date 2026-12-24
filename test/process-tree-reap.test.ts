@@ -20,6 +20,7 @@ import {
   signalSnapshot,
   snapshotSessionTree,
   unprovenTaskWarning,
+  withholdEndedForLeftovers,
   type BackgroundTaskSet,
   type Signaller,
 } from "../src/process-tree-reap.js";
@@ -1204,5 +1205,108 @@ test("c099bd3d join: a pid or session number given to someone else between the l
       signalled: [501, 502, 501, 502],
       outcome: "unverified",
     });
+  });
+});
+
+type FakeProcess = {
+  ppid?: number;
+  sid?: number;
+  start: number;
+  /** The task whose output file it holds. */
+  task?: string;
+  /** `CLAUDE_CODE_SESSION_ID`; "" = an empty environment, undefined = an unreadable one. */
+  mark?: string;
+  owner?: boolean;
+};
+
+function fakeTable(dir: string, table: Record<number, FakeProcess>): string {
+  const root = path.join(dir, "table");
+  fs.rmSync(root, { recursive: true, force: true });
+  for (const [pid, entry] of Object.entries(table)) {
+    const at = path.join(root, pid);
+    fs.mkdirSync(path.join(at, "fd"), { recursive: true });
+    fs.mkdirSync(path.join(at, "fdinfo"));
+    const sid = entry.sid ?? Number(pid);
+    const rest = `S ${entry.ppid ?? 1} ${sid} ${sid} ${"0 ".repeat(15)}${entry.start} 0`;
+    fs.writeFileSync(path.join(at, "stat"), `${pid} (sleep) ${rest}`);
+    fs.writeFileSync(path.join(at, "cmdline"), entry.owner ? "node\0__queue-owner\0" : "sleep\0");
+    if (entry.mark !== undefined) {
+      const environ = entry.mark === "" ? "" : `A=1\0CLAUDE_CODE_SESSION_ID=${entry.mark}\0`;
+      fs.writeFileSync(path.join(at, "environ"), environ);
+    }
+    if (entry.task) {
+      fs.symlinkSync(`/tmp/claude-1000/p/S/tasks/${entry.task}.output`, path.join(at, "fd", "1"));
+      fs.writeFileSync(path.join(at, "fdinfo", "1"), "flags:\t0102001\n");
+    }
+  }
+  return root;
+}
+
+test("c099bd3d leftovers: which process left after the close keeps a task from being ended", async () => {
+  const OLD = { 1: { ppid: 0, start: 1 }, 40: { start: 5 } };
+  const RUNNING: Record<number, FakeProcess> = {
+    ...OLD,
+    100: { start: 50, mark: "other" }, // the owner; claude is 101
+    101: { ppid: 100, sid: 100, start: 60, mark: "other" },
+    500: { ppid: 101, start: 1000, task: "BG1", mark: "S" },
+    600: { ppid: 101, start: 2000, task: "BG2", mark: "S" },
+  };
+  const bg = { tasks: [bashTask("BG1"), bashTask("BG2")], monitorCommands: [] };
+  await withDir(async (dir) => {
+    const outcomes = async (
+      left: Record<number, FakeProcess>,
+      running: Record<number, FakeProcess> = RUNNING,
+    ) => {
+      const look = (table: Record<number, FakeProcess>, ownerPid?: number) =>
+        snapshotSessionTree({ bg, acpSessionId: "S", ownerPid, procRoot: fakeTable(dir, table) });
+      const early = look(running, 100);
+      const joined = joinSnapshots(early, look({ ...OLD, ...left }));
+      const signalled: number[] = [];
+      const reaped = await reapSnapshot(joined, { signal: (pid) => void signalled.push(pid) });
+      const report = await withholdEndedForLeftovers(reaped, joined, 0);
+      assert.deepEqual(signalled, []);
+      return bg.tasks
+        .map((task) => taskOutcome({ ...task, description: "" }, report, true))
+        .join(",");
+    };
+    const cases: Array<[string, string, Record<number, FakeProcess>]> = [
+      ["nothing left", "ended,ended", {}],
+      ["a daemon younger than both", "unverified,unverified", { 700: { start: 3000, mark: "S" } }],
+      ["a daemon older than the second", "unverified,ended", { 700: { start: 1500, mark: "S" } }],
+      ["a server from before both", "ended,ended", { 700: { start: 999, mark: "S" } }],
+      ["another session's command", "ended,ended", { 700: { start: 3000, mark: "T" } }],
+      ["an orphan nobody may read", "unverified,unverified", { 700: { start: 3000 } }],
+      [
+        "an orphan with an empty environment",
+        "unverified,unverified",
+        { 700: { start: 3000, mark: "" } },
+      ],
+      [
+        "an unreadable child of a process older than the tasks (agent-sshd)",
+        "ended,ended",
+        { 700: { ppid: 40, start: 3000 } },
+      ],
+      [
+        "another agent's owner, its child and its tool",
+        "ended,ended",
+        {
+          700: { start: 3000, mark: "S", owner: true },
+          701: { ppid: 700, sid: 700, start: 3001, mark: "S" },
+          702: { ppid: 701, start: 3002, mark: "S" },
+        },
+      ],
+    ];
+    for (const [what, expected, left] of cases) {
+      assert.equal(await outcomes(left), expected, what);
+    }
+    // Seen as the second task's own stray: it speaks for that task only.
+    const stray = { ppid: 600, start: 3000, mark: "S" };
+    assert.equal(
+      await outcomes({ 700: { ...stray, ppid: 1 } }, { ...RUNNING, 700: stray }),
+      "ended,unverified",
+    );
+    // A command that does not carry the mark: a missing mark proves nothing.
+    const plain = { ...RUNNING, 500: { ...RUNNING[500], mark: "other" } };
+    assert.equal(await outcomes({}, plain), "unverified,ended");
   });
 });
