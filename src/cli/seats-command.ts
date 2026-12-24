@@ -1879,7 +1879,7 @@ const SEAT_LIST_CONCURRENCY = 16;
 
 /**
  * A listed seat's holder state: open/closed from the holder's index entry, and from its record only when the index has
- * no entry under that id (an archived holder, another spelling of the id, a missing record).
+ * no entry under that id (an archived holder, another spelling of the id, a missing record) or more than one.
  *
  * ⚠️ DO NOT READ THE RECORD "TO BE SURE". An entry can lag its record by seconds, or by about two minutes when its
  * writer died, and that is accepted here: one record per seat over the network disk took an agent pod 14 to 58 s for
@@ -1901,8 +1901,19 @@ async function listedHolderState(
 /** The session index as `seats list` read it, once. */
 type SeatListIndex = {
   readonly entries: SessionIndexEntry[];
-  readonly byRecordId: ReadonlyMap<string, SessionIndexEntry>;
+  readonly byRecordId: ReadonlyMap<string, SessionIndexEntry | undefined>;
 };
+
+/** Each id's entry; `undefined` for an id with several entries, so that the record `<id>.json` decides, not a copy's entry. */
+function indexByRecordId(
+  entries: readonly SessionIndexEntry[],
+): Map<string, SessionIndexEntry | undefined> {
+  const byId = new Map<string, SessionIndexEntry | undefined>();
+  for (const entry of entries) {
+    byId.set(entry.acpxRecordId, byId.has(entry.acpxRecordId) ? undefined : entry);
+  }
+  return byId;
+}
 
 async function handleSeatsList(
   command: Command,
@@ -1916,7 +1927,7 @@ async function handleSeatsList(
     refuseUnhealthyStoreForRead(store);
     const filter = seatListFilterFlags(flags);
     const entries = await listSessionIndexEntries();
-    const index = { entries, byRecordId: new Map(entries.map((e) => [e.acpxRecordId, e])) };
+    const index = { entries, byRecordId: indexByRecordId(entries) };
     const counts = countHoldersBySeat(entries);
     const listed = [...store.seats].filter(([, row]) =>
       includeSeatInList(isSeatRowClosed(row), filter),
