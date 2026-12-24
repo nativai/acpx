@@ -103,3 +103,17 @@ test("40fcb96b: a holder record that cannot be read, index entry intact: listed 
     assert.equal(await fs.readFile(store, "utf8"), before, "nothing was closed");
   });
 });
+
+// ⚠️ RED ON 49f5755a. A second file in `sessions/` holding the same record id (a copy left by hand) gives the index two
+// entries for one id; the list takes the LAST one, whatever file it came from. The base read `<id>.json`.
+test("40fcb96b: a second file with the same record id does not decide a holder's state", async () => {
+  await withTempHome("acpx-index-copy-", async () => {
+    const dir = sessionBaseDir();
+    await fs.mkdir(dir, { recursive: true });
+    await writeRecord(dir, 1, false);
+    await writeRecord(dir, 1, true, "zz-copy.json");
+    await rebuildSessionIndex(dir, "test seed");
+    await writeSeats([1]);
+    assert.deepEqual(holdersOf(await runSeats("list")), [{ state: "active", id: holder(1) }]);
+  });
+});
