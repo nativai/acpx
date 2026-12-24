@@ -289,7 +289,10 @@ async function readMessagesLogTail(
 
   const messagesFromTail: SessionMessage[] = [];
   const handle = await fs.open(logPath, "r");
-  let carry = Buffer.alloc(0);
+  // The start of the log's current line, newest chunk first. Joined once, when the line's start is found.
+  // ⚠️ DO NOT join it per chunk: one turn is one line, 55 MB with images, and a close loads the log 6 times
+  // (brick a1f604df; the copy rows of test/messages-log-long-line.test.ts go red).
+  let pending: Buffer[] = [];
   let position = endByte;
 
   try {
@@ -298,15 +301,15 @@ async function readMessagesLogTail(
       position -= chunkLength;
       const chunk = Buffer.alloc(chunkLength);
       await handle.read(chunk, 0, chunkLength, position);
-      const combined = Buffer.concat([chunk, carry]);
-      const firstNewline = combined.indexOf(NEWLINE);
+      pending.push(chunk);
+      const firstNewline = chunk.indexOf(NEWLINE);
 
       if (firstNewline === -1) {
-        carry = combined;
         continue;
       }
 
-      carry = combined.subarray(0, firstNewline);
+      const combined = Buffer.concat(pending.toReversed());
+      pending = [combined.subarray(0, firstNewline)];
       const complete = combined.subarray(firstNewline + 1);
       const lines = splitBufferLines(complete);
       for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -326,8 +329,10 @@ async function readMessagesLogTail(
       }
     }
 
-    if (position === 0 && carry.length > 0 && messagesFromTail.length < maxMessages) {
-      const message = parseMessageLine(carry);
+    const firstLine = Buffer.concat(pending.toReversed());
+    pending = []; // not held beside the joined line while it is parsed
+    if (position === 0 && firstLine.length > 0 && messagesFromTail.length < maxMessages) {
+      const message = parseMessageLine(firstLine);
       if (message) {
         messagesFromTail.push(message);
       } else {
@@ -716,16 +721,20 @@ async function readMessagesLogTailLines(
   const handle = await fs.open(logPath, "r");
   try {
     const kept: Buffer[] = [];
-    let carry: Buffer = Buffer.alloc(0);
+    // As in `readMessagesLogTail`: joined once per line, never per chunk.
+    let pending: Buffer[] = [];
     let position = endByte;
     while (position > 0 && kept.length < maxMessages) {
       const from = Math.max(0, position - TAIL_READ_CHUNK_BYTES);
-      const lines = splitBufferLines(
-        Buffer.concat([await readHandleRange(handle, from, position), carry]),
-      );
+      const chunk = await readHandleRange(handle, from, position);
       position = from;
+      pending.push(chunk);
+      if (position > 0 && !chunk.includes(NEWLINE)) {
+        continue;
+      }
+      const lines = splitBufferLines(Buffer.concat(pending.toReversed()));
       // The first piece may be the end of a line that starts before this chunk: carry it back.
-      carry = position > 0 ? (lines.shift() ?? Buffer.alloc(0)) : Buffer.alloc(0);
+      pending = position > 0 ? lines.splice(0, 1) : [];
       keepParseableLinesNewestFirst(lines, kept, maxMessages);
     }
     return kept.toReversed();
