@@ -73,7 +73,7 @@ async function closeSession(dir: string, sessionId: string): Promise<Closed> {
 async function withSession(
   commands: Command[],
   check: (rig: Rig) => Promise<void>,
-  waitForFile?: string,
+  shutdown: { waitFor?: string; shellOnly?: boolean } = {},
 ): Promise<void> {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "acpx-close-proof-"));
   const home = path.join(dir, "home");
@@ -97,7 +97,7 @@ async function withSession(
   };
   try {
     await fsp.mkdir(home);
-    const config = { session: sessionId, dir, waitFor: waitForFile };
+    const config = { session: sessionId, dir, ...shutdown };
     await fsp.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
     await runCli(dir, ["sessions", "new"]);
     const prompt = async (tasks: Command[]) => {
@@ -141,7 +141,7 @@ row("a daemon started during the close runs on: unverified, and it is not killed
       assert.deepEqual(closed.outcomes, { bt1: "unverified" });
       assert.equal(lives(), true);
     },
-    "daemon",
+    { waitFor: "daemon" },
   );
 });
 
@@ -172,5 +172,23 @@ row(
       assert.deepEqual([servers[0](), servers[1](), command()], [true, true, false]);
       assert.deepEqual(closed.outcomes, { bt1: "ended" });
     });
+  },
+);
+
+row(
+  "a process seen before the close that then leaves for a session of its own is not killed: unverified",
+  async () => {
+    // `setsid` as a subshell's own exec does not fork: the pid the first look saw is the one that left.
+    const loose = `(while [ ! -e closing ]; do sleep 0.02; done; exec setsid bash -c 'echo > left; exec sleep 300')`;
+    await withSession(
+      [{ id: "bt1", script: `${NOTE} ${loose} ${QUIET} & note loose; wait` }],
+      async (rig) => {
+        const lives = await rig.noted("loose");
+        const closed = await rig.close();
+        assert.equal(lives(), true);
+        assert.deepEqual(closed.outcomes, { bt1: "unverified" });
+      },
+      { waitFor: "left", shellOnly: true },
+    );
   },
 );

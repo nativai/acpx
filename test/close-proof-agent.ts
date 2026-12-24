@@ -8,7 +8,7 @@
 // `session/close` touches `<dir>/closing`, waits for `<dir>/<waitFor>` when one is configured (so the
 // order is certain, not timed), SIGKILLs the listed commands' trees, and lists no task from then on.
 //
-// argv: <config file: {session, dir, waitFor?}>. Never prints argv or environ.
+// argv: <config file: {session, dir, waitFor?, shellOnly?}> (`shellOnly`: only the shells are killed). Never prints argv or environ.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -27,6 +27,7 @@ const config = JSON.parse(fs.readFileSync(process.argv[2], "utf8")) as {
   session: string;
   dir: string;
   waitFor?: string;
+  shellOnly?: boolean;
 };
 const live = new Map<string, number>();
 
@@ -81,7 +82,7 @@ async function endCommands(): Promise<void> {
   while (pending() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  for (const pid of [...live.values()].flatMap(tree)) {
+  for (const pid of [...live.values()].flatMap((pid) => (config.shellOnly ? [pid] : tree(pid)))) {
     try {
       process.kill(pid, "SIGKILL");
     } catch {
