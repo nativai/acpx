@@ -1,5 +1,6 @@
 // Brick 40fcb96b: `acpx seats list` loaded every holder's record WITH its conversation, one seat after the other, and
-// read the index again for each holder outside the hot folder. On devbox (4,110 seats) that took 193 s.
+// read the index again for each holder outside the hot folder. On devbox (4,110 seats) that took 193 s. Reading each
+// record without its conversation still took an agent pod 14 to 58 s, so the list takes open/closed from the index.
 //
 // The rows drive the registered command in-process against one store that holds every holder state, and record each file
 // read. They count reads, never time.
@@ -65,8 +66,8 @@ const ROWS: readonly Row[] = [
   { n: 6, holder: { id: holder(6), state: "held-by-closed-session" } }, // archived
   { n: 7, holder: { id: holder(7), state: "active" } }, // archived, never closed
   { n: 8, holder: { id: "acp-of-8", state: "held-by-closed-session" } }, // found through the index
-  { n: 9, holder: { id: holder(9), state: "held-by-closed-session" } }, // index says open
-  { n: 10, holder: { id: holder(10), state: "active" } }, // index says closed
+  { n: 9, holder: { id: holder(9), state: "active" } }, // the index says open, its record closed
+  { n: 10, holder: { id: holder(10), state: "held-by-closed-session" } }, // the index says closed, its record open
   { n: 11, closed: true, holder: { id: holder(11), state: "holder-record-missing" } },
 ];
 
@@ -178,7 +179,7 @@ function expectedText(rows: readonly Row[]): string {
     .join("");
 }
 
-test("40fcb96b: every holder state in one store, in JSON and text, unfiltered, --open and --closed; the record beats the index", async () => {
+test("40fcb96b: every holder state in one store, in JSON and text, unfiltered, --open and --closed", async () => {
   await withTempHome("acpx-seats-list-", async () => {
     await seedStore();
     for (const [flags, rows] of [
@@ -199,23 +200,74 @@ test("40fcb96b: every holder state in one store, in JSON and text, unfiltered, -
   });
 });
 
-test("40fcb96b: the list reads no conversation log, the index once, and each holder's record once", async () => {
+test("40fcb96b: the list reads the index once, no conversation log, and no record of a holder the index knows", async () => {
   await withTempHome("acpx-seats-list-", async () => {
     await seedStore();
     const { reads } = await runSeats("--format", "json", "seats", "list");
     assert.deepEqual(logsIn(reads), []);
-    // Seats 4, 6, 7, 8 and 11 have no `<id>.json` in the hot folder: each of them used to read the index again.
+    // Seats 4, 6, 7, 8 and 11 have no index entry under their holder's id: each of them used to read the index again.
     assert.equal(countOf(reads, "index.json"), 1);
     for (const n of [2, 3, 5, 9, 10]) {
-      assert.equal(countOf(reads, `${holder(n)}.json`), 1, `holder ${n}`);
+      assert.equal(countOf(reads, `${holder(n)}.json`), 0, `holder ${n}`);
+    }
+    // The fallback: a holder the index does not know is looked up by its record.
+    for (const n of [4, 6, 7, 11]) {
+      assert.ok(countOf(reads, `${holder(n)}.json`) > 0, `holder ${n}`);
     }
   });
 });
 
-test("40fcb96b control: the counter sees a hydrated log and a second index read (`seats show` does both)", async () => {
+test("40fcb96b: where index and record differ, `seats show` says what the record says", async () => {
+  await withTempHome("acpx-seats-list-", async () => {
+    await seedStore();
+    for (const [n, state] of [
+      [9, "held-by-closed-session"],
+      [10, "active"],
+    ] as const) {
+      const { stdout } = await runSeats("--format", "json", "seats", "show", seat(n));
+      const { activeHolder } = JSON.parse(stdout) as { activeHolder: Holder };
+      assert.deepEqual(activeHolder, { state, id: holder(n) });
+    }
+  });
+});
+
+test("40fcb96b: with the index missing or broken the list is still right, by the records", async () => {
+  await withTempHome("acpx-seats-list-", async () => {
+    // No entry is false any more, so seats 9 and 10 read as their records do.
+    const byRecord = ROWS.map((row) =>
+      row.n === 9 || row.n === 10
+        ? {
+            ...row,
+            holder: { ...row.holder, state: row.n === 9 ? "held-by-closed-session" : "active" },
+          }
+        : row,
+    );
+    for (const damage of [
+      async (file: string) => await fs.rm(file),
+      async (file: string) => await fs.writeFile(file, "{broken"),
+    ]) {
+      await seedStore();
+      await damage(sessionIndexPath(sessionBaseDir()));
+      const { stdout } = await runSeats("--format", "json", "seats", "list");
+      assert.deepEqual((JSON.parse(stdout) as { seats: unknown[] }).seats, expectedJson(byRecord));
+    }
+  });
+});
+
+test("40fcb96b: a holder whose record is broken but which the index still knows is listed from the index", async () => {
+  await withTempHome("acpx-seats-list-", async () => {
+    await seedStore();
+    await fs.writeFile(path.join(sessionBaseDir(), `${holder(2)}.json`), "{broken");
+    const { stdout } = await runSeats("--format", "json", "seats", "list");
+    assert.deepEqual((JSON.parse(stdout) as { seats: unknown[] }).seats, expectedJson(ROWS));
+  });
+});
+
+test("40fcb96b control: the counter sees a record, a hydrated log and a second index read (`seats show` does all three)", async () => {
   await withTempHome("acpx-seats-list-", async () => {
     await seedStore();
     const hot = await runSeats("--format", "json", "seats", "show", seat(2));
+    assert.ok(countOf(hot.reads, `${holder(2)}.json`) > 0);
     assert.ok(logsIn(hot.reads).includes(messagesLogFileName(holder(2))));
     const archived = await runSeats("--format", "json", "seats", "show", seat(6));
     assert.ok(countOf(archived.reads, "index.json") > 1);

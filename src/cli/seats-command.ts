@@ -148,12 +148,13 @@ import { BRICK_UUID_RE } from "./session/brick-link.js";
  * as the ACTIVE holder on every live-minted seat — which is why `list`/`show`
  * resolve the pointer instead. The `null` of a not-yet-re-backfilled row is a
  * VACANCY the backfill's next run fills, not the same fact as a closed holder. `list`/`show` never render
- * `active_holder_id` directly — they derive the holder's state from the
+ * `active_holder_id` directly. `show` derives the holder's state from the
  * HOLDER'S OWN RECORD via `vetActiveHolder` (already shipped for `close`,
- * reused rather than re-derived), rendering a closed pointer as "held by a
+ * reused rather than re-derived); `list` takes it from the holder's session-index
+ * entry (brick 40fcb96b, see `listedHolderState`). Both render a closed pointer as "held by a
  * closed session" (D-SEAT-HOLD, brick `eca085bb`: a close does not vacate a
  * seat), a `null` pointer as "vacant", and a pointer with no record on disk at
- * all (brick `6cb4f4dc`) as "holder record missing" — rendered honestly, not
+ * all (brick `6cb4f4dc`) as "holder record missing", honestly and not
  * repaired.
  *
  * `reopen` sets `closed_at` back to `null` and **touches nothing else** —
@@ -1873,13 +1874,36 @@ function countHoldersBySeat(entries: readonly SessionIndexEntry[]): Map<string, 
   return counts;
 }
 
-/** Holder records read at the same time by `seats list`: one after the other, 4,110 seats took 193 s (brick 40fcb96b). */
+/** Records read at the same time by `seats list`, for the holders the index does not know. */
 const SEAT_LIST_CONCURRENCY = 16;
 
 /**
- * ⚠️ Open/closed comes from the holder's RECORD, not from the index entry this verb has already read: an index write
- * follows its record write later, and is lost when the writer dies in between, so an entry can say the opposite.
+ * A listed seat's holder state: open/closed from the holder's index entry, and from its record only when the index has
+ * no entry under that id (an archived holder, another spelling of the id, a missing record).
+ *
+ * ⚠️ DO NOT READ THE RECORD "TO BE SURE". An entry can lag its record by seconds, or by about two minutes when its
+ * writer died, and that is accepted here: one record per seat over the network disk took an agent pod 14 to 58 s for
+ * 4,030 seats (brick 40fcb96b). `seats show` and `seats close` read the record. Held by test/seats-list-reads.test.ts.
  */
+async function listedHolderState(
+  activeHolderId: string | null,
+  index: SeatListIndex,
+): Promise<ActiveHolderState> {
+  const entry = activeHolderId === null ? undefined : index.byRecordId.get(activeHolderId);
+  if (activeHolderId === null || entry === undefined) {
+    return await resolveActiveHolderState(activeHolderId, (id) =>
+      resolveSessionRecordBody(id, index.entries),
+    );
+  }
+  return { kind: entry.closed ? "held-by-closed" : "active", holderId: activeHolderId };
+}
+
+/** The session index as `seats list` read it, once. */
+type SeatListIndex = {
+  readonly entries: SessionIndexEntry[];
+  readonly byRecordId: ReadonlyMap<string, SessionIndexEntry>;
+};
+
 async function handleSeatsList(
   command: Command,
   config: ResolvedAcpxConfig,
@@ -1892,12 +1916,13 @@ async function handleSeatsList(
     refuseUnhealthyStoreForRead(store);
     const filter = seatListFilterFlags(flags);
     const entries = await listSessionIndexEntries();
+    const index = { entries, byRecordId: new Map(entries.map((e) => [e.acpxRecordId, e])) };
     const counts = countHoldersBySeat(entries);
     const listed = [...store.seats].filter(([, row]) =>
       includeSeatInList(isSeatRowClosed(row), filter),
     );
     const rows = await mapWithConcurrency(listed, SEAT_LIST_CONCURRENCY, ([seatId, row]) =>
-      buildSeatListRow(seatId, row, counts.get(seatId) ?? 0, entries),
+      buildSeatListRow(seatId, row, counts.get(seatId) ?? 0, index),
     );
     rows.sort((a, b) => a.seatId.localeCompare(b.seatId));
     renderSeatList(format, rows, store.malformedSeatIds);
@@ -1937,11 +1962,9 @@ async function buildSeatListRow(
   seatId: string,
   row: SeatRecord,
   holderCount: number,
-  entries: SessionIndexEntry[],
+  index: SeatListIndex,
 ): Promise<SeatListRow> {
-  const holderState = await resolveActiveHolderState(row.activeHolderId, (id) =>
-    resolveSessionRecordBody(id, entries),
-  );
+  const holderState = await listedHolderState(row.activeHolderId, index);
   return {
     seatId,
     name: row.name,
@@ -2450,9 +2473,9 @@ READ-ONLY. Never writes \`seats.json\`; a malformed row or a malformed/unreadabl
     .addHelpText(
       "after",
       `
-SAME TWO-ENCODINGS RULE AS \`show\`: the active holder column is derived from the
-  holder's own record, never the row's raw \`active_holder_id\` — see
-  \`acpx seats show --help\`.
+The active holder's state (open or closed) comes from the session index and can lag
+  a few seconds behind a close, longer if the closing process died;
+  \`acpx seats show <seat>\` reads the record.
 
 --closed AND --open TOGETHER list everything (no filtering) — passing both is
   not a refusal, since a caller building the flag from two independent booleans
