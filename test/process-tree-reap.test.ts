@@ -1211,6 +1211,8 @@ test("c099bd3d join: a pid or session number given to someone else between the l
 type FakeProcess = {
   ppid?: number;
   sid?: number;
+  /** Its process group; the session's by default. */
+  pgid?: number;
   start: number;
   /** The task whose output file it holds. */
   task?: string;
@@ -1227,7 +1229,7 @@ function fakeTable(dir: string, table: Record<number, FakeProcess>): string {
     fs.mkdirSync(path.join(at, "fd"), { recursive: true });
     fs.mkdirSync(path.join(at, "fdinfo"));
     const sid = entry.sid ?? Number(pid);
-    const rest = `S ${entry.ppid ?? 1} ${sid} ${sid} ${"0 ".repeat(15)}${entry.start} 0`;
+    const rest = `S ${entry.ppid ?? 1} ${entry.pgid ?? sid} ${sid} ${"0 ".repeat(15)}${entry.start} 0`;
     fs.writeFileSync(path.join(at, "stat"), `${pid} (sleep) ${rest}`);
     fs.writeFileSync(path.join(at, "cmdline"), entry.owner ? "node\0__queue-owner\0" : "sleep\0");
     if (entry.mark !== undefined) {
@@ -1308,5 +1310,65 @@ test("c099bd3d leftovers: which process left after the close keeps a task from b
     // A command that does not carry the mark: a missing mark proves nothing.
     const plain = { ...RUNNING, 500: { ...RUNNING[500], mark: "other" } };
     assert.equal(await outcomes({}, plain), "unverified,ended");
+  });
+});
+
+test("c099bd3d: a process that calls setsid itself, before or after the join, is never signalled again and its task is not ended; a new process group changes nothing", async () => {
+  const shell: FakeProcess = { start: 10, task: "BG1", mark: "S" };
+  const child: FakeProcess = { ppid: 500, sid: 500, start: 11, mark: "S" };
+  await withDir(async (dir) => {
+    const look = (table: Record<number, FakeProcess>) =>
+      snapshotSessionTree({
+        bg: BG1,
+        acpSessionId: "S",
+        ownerPid: undefined,
+        procRoot: fakeTable(dir, table),
+      });
+    /** What is signalled when the later look sees `late`; `onTerm` replaces the table at the first TERM. */
+    const close = async (
+      late: Record<number, FakeProcess>,
+      onTerm?: Record<number, FakeProcess>,
+      before: Record<number, FakeProcess> = { 500: shell, 501: child },
+      graceMs = 0,
+    ) => {
+      const early = look(before);
+      const joined = joinSnapshots(early, look(late));
+      const signalled: string[] = [];
+      const report = await reapSnapshot(joined, {
+        graceMs,
+        killWaitMs: 0,
+        signal: (pid, signal) => {
+          signalled.push(`${signal} ${pid}`);
+          if (onTerm) {
+            fakeTable(dir, onTerm);
+          }
+        },
+      });
+      return { signalled, outcome: taskOutcome(BG1_TASK, report, true) };
+    };
+    const orphan = { ...child, ppid: 1 };
+    const loose = { ...orphan, sid: 501 };
+    assert.deepEqual(await close({ 501: loose }), { signalled: [], outcome: "unverified" });
+    // In the shell's session until the shell is TERMed; gone from it before its own signal is due.
+    assert.deepEqual(await close({ 500: shell, 501: child }, { 501: loose }), {
+      signalled: ["SIGTERM 500"],
+      outcome: "unverified",
+    });
+    // The shell gone before both looks, two processes proven by the output file; the second leaves
+    // after the join. A pass follows its TERM (graceMs), which must not find it again.
+    const holder = { ...orphan, task: "BG1" };
+    const holders = { 501: holder, 502: { ...holder, start: 12 } };
+    const left = { 502: { ...holder, start: 12, sid: 502 } };
+    assert.deepEqual(await close(holders, left, holders, 150), {
+      signalled: ["SIGTERM 501"],
+      outcome: "unverified",
+    });
+    // Controls: the shell gone, the child still in its session, in its own group or in a new one.
+    for (const pgid of [500, 501]) {
+      assert.deepEqual(await close({ 501: { ...orphan, pgid } }, { 9: { start: 1, mark: "T" } }), {
+        signalled: ["SIGTERM 501"],
+        outcome: "ended",
+      });
+    }
   });
 });
