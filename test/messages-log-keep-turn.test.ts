@@ -418,6 +418,53 @@ test("an outside writer's notice on a log that is ahead leaves the unfinished tu
   });
 });
 
+/** The owner appended to the log, then its record write fails (a busy outbox, a full disk): the pointer stays behind. */
+async function withFailedRecordWrite(run: () => Promise<void>): Promise<void> {
+  const rename = fs.rename;
+  fs.rename = async (from, to) => {
+    if (String(to).endsWith(".json")) {
+      throw new Error("injected: the record write failed");
+    }
+    await rename(from, to);
+  };
+  try {
+    await assert.rejects(run(), /injected: the record write failed/);
+  } finally {
+    fs.rename = rename;
+  }
+}
+
+test("a living owner whose record write failed after the append, a compaction and an outside writer meanwhile: each entry once and whole", async () => {
+  await withTempHome("acpx-keep-turn-", async (homeDir) => {
+    const stored = await store(homeDir, "living", [], []);
+    const owner = await resolveSessionRecord("living");
+    owner.messages.push(user("u-turn"), agent("begins"));
+    await writeSessionRecord(owner);
+    const steer = user("steer");
+    owner.messages.push(steer);
+    await withFailedRecordWrite(
+      async () => await writeSessionRecordAtBoundary(owner, { logThrough: steer }),
+    );
+    // Its beginning stands past the pointer now, and nowhere else. An outside write with nothing to append compacts the log.
+    await withCompaction(
+      async () => await writeSessionRecordAtBoundary(await resolveSessionRecord("living")),
+    );
+    // An outside writer must not touch what is still streamed.
+    const outside = await resolveSessionRecord("living");
+    outside.messages.push(user("later-0"));
+    await writeSessionRecordAtBoundary(outside);
+    owner.messages.push(toolTurn("goes on", [{ id: "toolu_1", done: false }]));
+    await writeSessionRecord(owner);
+    await writeSessionRecordAtBoundary(await resolveSessionRecord("living"));
+    const last = toolTurn("goes on to the end", [{ id: "toolu_1", output: "one" }]);
+    owner.messages.splice(-1, 1, last);
+    await writeSessionRecordAtBoundary(owner);
+    await close("living");
+    const turn = [user("u-turn"), agent("begins"), steer];
+    await assertClosed(stored, [...BASE, ...turn, user("later-0"), last]);
+  });
+});
+
 test("a compaction in a write with nothing to append keeps the entries past the pointer", async () => {
   await withTempHome("acpx-keep-turn-", async (homeDir) => {
     const crash = await store(homeDir, "compact-crash", [agent("fin")], [agent("final text")]);
