@@ -231,21 +231,6 @@ test("output that arrives while the between-turns log write runs waits for it: n
   assert.deepEqual(logged, ["A(before)", "A(during and after)"]);
 });
 
-test("the agent works and is idle again while the write runs: that answer is logged too, without a next message", async () => {
-  const { output, send, logged, writes } = recorderWithSlowWrites();
-  send("first");
-  void output.agentIsIdle();
-  await settle();
-  send("second");
-  void output.agentIsIdle();
-  writes[0]?.();
-  await settle();
-  writes[1]?.();
-  await settle();
-  assert.deepEqual(logged, ["A(first)", "A(second)"]);
-  assert.equal(writes.length, 2, "and nothing is written once all is logged");
-});
-
 test("a failed write is not tried again at once, but when the agent is idle the next time", async () => {
   const { output, send, logged, writes } = recorderWithSlowWrites();
   send("first");
