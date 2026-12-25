@@ -170,97 +170,104 @@ function count(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;
 }
 
-test(
-  "TE.5 failover after a streamed partial: the re-run turn's reply is in history once and last, the partial at most once and before it, nothing left inline",
-  { timeout: 300_000 },
-  async () => {
-    await withRig(async (rig) => {
-      const created = await rig.cli(["--format", "json", "claude", "sessions", "new"]);
-      assert.equal(created.code, 0, created.stderr);
-      const id = String(
-        (JSON.parse(created.stdout.trim()) as { acpxRecordId?: string }).acpxRecordId,
-      );
-      try {
-        const off = await rig.cli([
-          "claude",
-          "set",
-          "auto-subscription",
-          "off",
-          "--session-id",
-          id,
-        ]);
-        assert.equal(off.code, 0, off.stderr);
-        const warm = await rig.cli([
-          "--approve-all",
-          "claude",
-          "prompt",
-          "--session-id",
-          id,
-          "echo WARM-TURN",
-        ]);
-        assert.equal(warm.code, 0, warm.stderr);
-        // The switch ports the Claude transcript; the mock writes none, so the row does.
-        const record = await readRecord(rig, id);
-        const transcript = transcriptJsonlPath(
-          path.join(rig.subsDir, "dflt"),
-          rig.cwd,
-          record.acp_session_id,
+// With a message id (atrium always sends one) the re-run adds no User entry: its reply was lost (brick 5a2a705b).
+for (const messageId of [undefined, "33333333-3333-4333-8333-333333333333"]) {
+  test(
+    `TE.5 failover after a streamed partial${messageId ? ", a prompt with a message id" : ""}: the re-run turn's reply is in history once and last, the partial at most once and before it, nothing left inline`,
+    { timeout: 300_000 },
+    async () => {
+      await withRig(async (rig) => {
+        const created = await rig.cli(["--format", "json", "claude", "sessions", "new"]);
+        assert.equal(created.code, 0, created.stderr);
+        const id = String(
+          (JSON.parse(created.stdout.trim()) as { acpxRecordId?: string }).acpxRecordId,
         );
-        await fs.mkdir(path.dirname(transcript), { recursive: true });
-        await fs.writeFile(transcript, '{"type":"assistant","text":"context"}\n');
-
-        const served = await rig.cli(
-          [
+        try {
+          const off = await rig.cli([
+            "claude",
+            "set",
+            "auto-subscription",
+            "off",
+            "--session-id",
+            id,
+          ]);
+          assert.equal(off.code, 0, off.stderr);
+          const warm = await rig.cli([
             "--approve-all",
             "claude",
             "prompt",
             "--session-id",
             id,
-            "stream-then-limit-on /dflt FO-PARTIAL-MARK",
-          ],
-          { A60_RECORD_FILE: sessionFile(rig, id, ".json") },
-        );
-        const ownerLog = await readText(sessionFile(rig, id, ".owner.log"));
-        assert.equal(served.code, 0, `${served.stdout}\n${served.stderr}\n${ownerLog}`);
-        assert.match(served.stdout, /SERVED-AFTER-FAILOVER/u, "the retried turn was served");
-        assert.equal((await readRecord(rig, id)).acpx?.session_options?.profile, "target");
+            "echo WARM-TURN",
+          ]);
+          assert.equal(warm.code, 0, warm.stderr);
+          // The switch ports the Claude transcript; the mock writes none, so the row does.
+          const record = await readRecord(rig, id);
+          const transcript = transcriptJsonlPath(
+            path.join(rig.subsDir, "dflt"),
+            rig.cwd,
+            record.acp_session_id,
+          );
+          await fs.mkdir(path.dirname(transcript), { recursive: true });
+          await fs.writeFile(transcript, '{"type":"assistant","text":"context"}\n');
 
-        const log = await readText(sessionFile(rig, id, ".messages.ndjson"));
-        for (const line of log.split("\n").filter((entry) => entry.length > 0)) {
-          JSON.parse(line);
-        }
-        const read = await rig.cli([
-          "--format",
-          "json",
-          "claude",
-          "sessions",
-          "read",
-          "--session-id",
-          id,
-        ]);
-        assert.equal(read.code, 0, read.stderr);
-        assert.doesNotMatch(read.stderr, /malformed/u);
-        // The assistant entries in history order (the prompt text carries the mark too).
-        const entries = (
-          JSON.parse(read.stdout.trim()) as {
-            entries: Array<{ role: string; textPreview: string }>;
+          const served = await rig.cli(
+            [
+              "--approve-all",
+              "claude",
+              "prompt",
+              "--session-id",
+              id,
+              ...(messageId === undefined ? [] : ["--message-id", messageId]),
+              "stream-then-limit-on /dflt FO-PARTIAL-MARK",
+            ],
+            { A60_RECORD_FILE: sessionFile(rig, id, ".json") },
+          );
+          const ownerLog = await readText(sessionFile(rig, id, ".owner.log"));
+          assert.equal(served.code, 0, `${served.stdout}\n${served.stderr}\n${ownerLog}`);
+          assert.match(served.stdout, /SERVED-AFTER-FAILOVER/u, "the retried turn was served");
+          assert.equal((await readRecord(rig, id)).acpx?.session_options?.profile, "target");
+
+          const log = await readText(sessionFile(rig, id, ".messages.ndjson"));
+          for (const line of log.split("\n").filter((entry) => entry.length > 0)) {
+            JSON.parse(line);
           }
-        ).entries;
-        const history = entries
-          .filter((entry) => entry.role === "assistant")
-          .map((entry) => entry.textPreview)
-          .join("\n|ENTRY|\n");
-        assert.equal(count(history, "SERVED-AFTER-FAILOVER"), 1, `reply once:\n${history}`);
-        assert.ok(count(history, "FO-PARTIAL-MARK") <= 1, `the partial at most once:\n${history}`);
-        assert.ok(
-          history.lastIndexOf("SERVED-AFTER-FAILOVER") > history.lastIndexOf("FO-PARTIAL-MARK"),
-          `the served reply is the last thing in history:\n${history}\nlog:\n${log}`,
-        );
-        const inline = JSON.stringify((await readRecord(rig, id)).messages ?? []);
-        assert.equal(count(inline, "FO-PARTIAL-MARK"), 0, `nothing stale left inline: ${inline}`);
-      } finally {
-        await rig.cli(["claude", "sessions", "close", id]);
-      }
-    });
-  },
-);
+          const read = await rig.cli([
+            "--format",
+            "json",
+            "claude",
+            "sessions",
+            "read",
+            "--session-id",
+            id,
+          ]);
+          assert.equal(read.code, 0, read.stderr);
+          assert.doesNotMatch(read.stderr, /malformed/u);
+          // The assistant entries in history order (the prompt text carries the mark too).
+          const entries = (
+            JSON.parse(read.stdout.trim()) as {
+              entries: Array<{ role: string; textPreview: string }>;
+            }
+          ).entries;
+          const history = entries
+            .filter((entry) => entry.role === "assistant")
+            .map((entry) => entry.textPreview)
+            .join("\n|ENTRY|\n");
+          assert.equal(count(history, "SERVED-AFTER-FAILOVER"), 1, `reply once:\n${history}`);
+          assert.ok(
+            count(history, "FO-PARTIAL-MARK") <= 1,
+            `the partial at most once:\n${history}`,
+          );
+          assert.ok(
+            history.lastIndexOf("SERVED-AFTER-FAILOVER") > history.lastIndexOf("FO-PARTIAL-MARK"),
+            `the served reply is the last thing in history:\n${history}\nlog:\n${log}`,
+          );
+          const inline = JSON.stringify((await readRecord(rig, id)).messages ?? []);
+          assert.equal(count(inline, "FO-PARTIAL-MARK"), 0, `nothing stale left inline: ${inline}`);
+        } finally {
+          await rig.cli(["claude", "sessions", "close", id]);
+        }
+      });
+    },
+  );
+}

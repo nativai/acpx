@@ -28,7 +28,11 @@ import type {
   SessionUserContent,
 } from "../types.js";
 import { rememberSessionCost } from "./cost-ingest.js";
-import { copyLoggedMessageCount, dropLoggedMessagesFromHead } from "./messages-log-bookkeeping.js";
+import {
+  copyLoggedMessageCount,
+  dropLoggedMessagesFromHead,
+  getLoggedMessageCount,
+} from "./messages-log-bookkeeping.js";
 
 export type LegacyHistoryEntry = {
   role: "user" | "assistant";
@@ -323,7 +327,7 @@ function stampAgentClaudeUuid(
   update: ExtendedSessionUpdate,
 ): void {
   const uuid = claudeUuidFromUpdate(update);
-  if (uuid) {
+  if (uuid && !lastAgentEntryIsLogged(conversation)) {
     ensureAgentMessage(conversation).claude_uuid = uuid;
   }
 }
@@ -402,9 +406,24 @@ function updateConversationTimestamp(conversation: SessionConversation, timestam
   conversation.updated_at = timestamp;
 }
 
+/** The last entry is an Agent entry that the messages log already holds: what is added to it never reaches the file. */
+function lastAgentEntryIsLogged(conversation: SessionConversation): boolean {
+  const last = conversation.messages.at(-1);
+  return (
+    last !== undefined &&
+    isAgentMessage(last) &&
+    getLoggedMessageCount(conversation) === conversation.messages.length
+  );
+}
+
+/**
+ * The entry the agent's output goes into. ⚠️ NEVER ONE THAT IS ALREADY LOGGED: a boundary write appends only entries
+ * it has not logged, so the whole answer of a second attempt under the same message id (a limit, a second delivery:
+ * no new User row) was missing from the file (bricks 5a2a705b, 924237e7; test/messages-log-answer-kept.test.ts).
+ */
 function ensureAgentMessage(conversation: SessionConversation): SessionAgentMessage {
   const last = conversation.messages.at(-1);
-  if (last && isAgentMessage(last)) {
+  if (last && isAgentMessage(last) && !lastAgentEntryIsLogged(conversation)) {
     return last.Agent;
   }
 
@@ -563,6 +582,62 @@ function existingToolResultValues(existing: SessionToolResult | undefined): Sess
     content: { Text: "" },
     output: undefined,
   };
+}
+
+function findToolUse(
+  message: SessionMessage | undefined,
+  toolCallId: string,
+): SessionToolUse | undefined {
+  const parts = message && isAgentMessage(message) ? message.Agent.content : [];
+  for (const part of parts) {
+    if (isAgentToolUseContent(part) && part.ToolUse.id === toolCallId) {
+      return part.ToolUse;
+    }
+  }
+  return undefined;
+}
+
+/** The call as an entry holds it that this update can no longer be added to: an earlier one, or a logged one. */
+function callInEarlierEntry(
+  conversation: SessionConversation,
+  toolCallId: string,
+): SessionToolUse | undefined {
+  const { messages } = conversation;
+  if (!lastAgentEntryIsLogged(conversation) && findToolUse(messages.at(-1), toolCallId)) {
+    return undefined;
+  }
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const tool = findToolUse(messages[index], toolCallId);
+    if (tool) {
+      return tool;
+    }
+  }
+  return undefined;
+}
+
+function isFinalStatus(status: unknown): boolean {
+  return statusIndicatesComplete(status) || statusIndicatesError(status);
+}
+
+/**
+ * A call stands ONCE. An update to a call in an EARLIER entry (a message came in between, or the entry is logged)
+ * adds to the open entry only what it brings: a result alone, or nothing. Claude sends the second kind after most
+ * turns with a background command, for calls that ended in them. Only a new name or input repeats the call: the
+ * earlier entry was written before the call had it.
+ */
+function recordToolCall(
+  conversation: SessionConversation,
+  update: (ToolCall | ToolCallUpdate) & ExtendedSessionUpdate,
+): void {
+  const earlier = callInEarlierEntry(conversation, update.toolCallId);
+  if (!earlier || ["title", "kind", "rawInput"].some((key) => hasOwn(update, key))) {
+    applyToolCallUpdate(ensureAgentMessage(conversation), update);
+  } else if (hasOwn(update, "rawOutput") || isFinalStatus(update.status)) {
+    applyToolResultUpdate(ensureAgentMessage(conversation), earlier, update);
+  } else {
+    return;
+  }
+  stampAgentClaudeUuid(conversation, update);
 }
 
 function applyToolCallUpdate(agent: SessionAgentMessage, update: ToolCall | ToolCallUpdate): void {
@@ -1172,14 +1247,12 @@ const SESSION_UPDATE_HANDLERS: Record<string, SessionUpdateHandler> = {
   agent_progress_update: () => {},
   tool_call: (conversation, _acpx, update) => {
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      applyToolCallUpdate(ensureAgentMessage(conversation), update);
-      stampAgentClaudeUuid(conversation, update);
+      recordToolCall(conversation, update);
     }
   },
   tool_call_update: (conversation, _acpx, update) => {
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      applyToolCallUpdate(ensureAgentMessage(conversation), update);
-      stampAgentClaudeUuid(conversation, update);
+      recordToolCall(conversation, update);
     }
   },
   usage_update: (conversation, acpx, update) => {
@@ -1264,7 +1337,8 @@ function appendAgentMessageChunk(
   append: (agent: SessionAgentMessage, text: string) => void,
 ): void {
   const text = extractText(content);
-  if (text) {
+  // A separator after the end of a logged entry starts nothing (see `appendAgentText`).
+  if (text && (text.trim() || !lastAgentEntryIsLogged(conversation))) {
     append(ensureAgentMessage(conversation), text);
   }
 }
