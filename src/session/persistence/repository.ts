@@ -47,6 +47,7 @@ import {
   setLoggedMessageCount,
   setOwnInlinePublished,
 } from "../messages-log-bookkeeping.js";
+import { inlineEntriesNotLogged } from "../messages-log-same-entry.js";
 import {
   appendAtMeasuredEnd,
   clearMissingMessagesLogPointerForWrite,
@@ -1945,7 +1946,7 @@ async function publishMessagesUnderLock(
     const isOwn = (entry: SessionMessage): boolean =>
       everythingIsOwn || !isForeignInlineEntry(record, entry);
 
-    const adopted = await appendOwnEntries(record, logPath, isOwn, options);
+    const landed = await appendOwnEntries(record, logPath, isOwn, options);
     if (options.boundary && !options.logThrough) {
       await finishBoundaryLog(record, logPath);
     }
@@ -1955,29 +1956,42 @@ async function publishMessagesUnderLock(
     }
     return inlineEntriesToPublish(record, fresh, {
       isOwn,
-      adopted,
+      landed,
       keepsOthers: options.mode !== "adopt" && diskIsSplit,
     });
   });
 }
 
-/** Appends this writer's own entries up to the boundary's end, at the measured end; returns lines adopted. */
+/** What this write found in the log past the pointer (`adopted`) and what it added (`appended`). */
+type LandedEntries = {
+  adopted: readonly SessionMessage[];
+  appended: readonly SessionMessage[];
+};
+
+/**
+ * Appends this writer's own entries up to the boundary's end, at the measured end.
+ *
+ * ⚠️ An unbounded boundary measures the log even with NOTHING to append: the compaction behind it keeps
+ * only what stands before the pointer, so entries past an unmeasured one were cut off for good
+ * (brick f67f8d57; test/messages-log-keep-turn.test.ts, the compaction rows).
+ */
 async function appendOwnEntries(
   record: SessionRecord,
   logPath: string,
   isOwn: (entry: SessionMessage) => boolean,
   options: SidecarOptions,
-): Promise<number> {
+): Promise<LandedEntries> {
   const loggedBefore = getLoggedMessageCount(record);
   const end = options.boundary
     ? boundaryLogEnd(record.messages, loggedBefore, options.logThrough)
     : loggedBefore;
   const toAppend = record.messages.slice(loggedBefore, end).filter(isOwn);
-  let adopted = 0;
-  if (toAppend.length > 0) {
+  const compactsNext = options.boundary && !options.logThrough && record.messagesLog !== undefined;
+  let adopted: readonly SessionMessage[] = [];
+  if (toAppend.length > 0 || compactsNext) {
     const measured = await appendAtMeasuredEnd(logPath, record.messagesLog, toAppend);
     record.messagesLog = measured.state;
-    adopted = measured.adopted;
+    adopted = measured.adoptedMessages;
   }
   // ⚠️ COUNT WHAT WAS HANDLED — DO NOT "SIMPLIFY" THIS TO markAllMessagesLogged.
   // The record is live: the sub-agent tailer pushes onto it while this append
@@ -1986,7 +2000,7 @@ async function appendOwnEntries(
   // test/messages-log-boundary-concurrent-push.test.ts). The range up to `end`
   // is handled: logged, or another writer's inline entry that stays on disk.
   setLoggedMessageCount(record, getLoggedMessageCount(record) + (end - loggedBefore));
-  return adopted;
+  return { adopted, appended: toAppend };
 }
 
 /** The unbounded boundary's last steps: converge a zero-message record, then compact. */
@@ -2008,14 +2022,19 @@ async function finishBoundaryLog(record: SessionRecord, logPath: string): Promis
 
 /**
  * This writer's own unfinished entries, and every other writer's inline entry as it stands on disk.
- * What this writer published inline last time is replaced, not kept. Complete lines found past the
- * watermark are a writer that died after its append: its inline copies are those lines, and a reader
- * drops them the same way (`hydrateFromLogReader`).
+ * What this writer published inline last time is replaced, not kept. Of the others', an entry goes only
+ * when it IS one that is in the log now, by the comparison a reader uses (`hydrateFromLogReader`): one
+ * found past the watermark (a writer that died after its append), or one this write logged itself (the
+ * turn after a crash works on a clone of the loaded conversation, so it logs the dead owner's partial).
  */
 function inlineEntriesToPublish(
   record: SessionRecord,
   fresh: PersistedSessionLifecycle | undefined,
-  how: { isOwn: (entry: SessionMessage) => boolean; adopted: number; keepsOthers: boolean },
+  how: {
+    isOwn: (entry: SessionMessage) => boolean;
+    landed: LandedEntries;
+    keepsOthers: boolean;
+  },
 ): readonly SessionMessage[] {
   const heldBack = record.messages.slice(getLoggedMessageCount(record)).filter(how.isOwn);
   const mine = getOwnInlinePublished(record);
@@ -2023,7 +2042,8 @@ function inlineEntriesToPublish(
     ? (fresh?.inlineMessages ?? []).filter((entry) => !mine.has(JSON.stringify(entry)))
     : [];
   setOwnInlinePublished(record, new Set(heldBack.map((entry) => JSON.stringify(entry))));
-  return [...others.slice(Math.min(how.adopted, others.length)), ...heldBack];
+  const notAdopted = inlineEntriesNotLogged(others, how.landed.adopted).kept;
+  return [...inlineEntriesNotLogged(notAdopted, how.landed.appended).kept, ...heldBack];
 }
 
 /**

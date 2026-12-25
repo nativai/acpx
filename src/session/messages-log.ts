@@ -11,6 +11,7 @@ import type {
   SessionUserContent,
 } from "../types.js";
 import { markLoadedInlineEntries, setLoggedMessageCount } from "./messages-log-bookkeeping.js";
+import { inlineEntriesNotLogged } from "./messages-log-same-entry.js";
 
 export const MESSAGES_LOG_COMPACT_BYTES = 32 * 1024 * 1024;
 
@@ -32,6 +33,18 @@ export function messagesLogStalePath(logPath: string): string {
 
 function warn(message: string): void {
   process.stderr.write(`[acpx] warning: ${message}\n`);
+}
+
+const doubtWarnedRecords = new Set<string>();
+
+/** One line per record and process: a close loads its record several times. */
+function warnDoubtfulInlineEntries(acpxRecordId: string, doubtful: number): void {
+  if (doubtful > 0 && !doubtWarnedRecords.has(acpxRecordId)) {
+    doubtWarnedRecords.add(acpxRecordId);
+    warn(
+      `kept ${doubtful} unfinished message(s) of ${acpxRecordId} that may also be in its messages log; they can show twice`,
+    );
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -444,9 +457,10 @@ async function hydrateFromLogReader(
     const delta = await reader.range(logState.bytes, reader.size);
     const completeDelta = parseCompleteMessageLines(delta);
     if (completeDelta.messages.length > 0) {
-      inlineMessages = inlineMessages.slice(
-        Math.min(completeDelta.messages.length, inlineMessages.length),
-      );
+      // Only an entry that IS in the log goes (brick f67f8d57), never as many as the log has extra.
+      const { kept, doubtful } = inlineEntriesNotLogged(inlineMessages, completeDelta.messages);
+      warnDoubtfulInlineEntries(record.acpxRecordId, doubtful);
+      inlineMessages = kept;
       effectiveCount += completeDelta.messages.length;
       effectiveBytes = logState.bytes + completeDelta.bytes;
       record.messagesLog = {
@@ -610,6 +624,8 @@ export type MeasuredAppend = {
   state: SessionMessagesLogState;
   /** Complete lines found past the published watermark and adopted into it (a writer that died after its append). */
   adopted: number;
+  /** Those lines' entries: the caller compares its inline entries with them. */
+  adoptedMessages: SessionMessage[];
 };
 
 const EMPTY_LOG_STATE: SessionMessagesLogState = { v: 1, count: 0, base_index: 0, bytes: 0 };
@@ -686,9 +702,11 @@ export async function appendAtMeasuredEnd(
           .bytesWritten;
       }
     }
-    const adopted = start >= base.bytes ? complete.messages.length : 0;
+    const adoptedMessages = start >= base.bytes ? complete.messages : [];
+    const adopted = adoptedMessages.length;
     return {
       adopted,
+      adoptedMessages,
       state: {
         ...base,
         count: base.count + adopted + messages.length,
