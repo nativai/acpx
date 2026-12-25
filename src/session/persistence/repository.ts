@@ -60,6 +60,7 @@ import {
   messagesLogStalePath,
   prepareMessagesLogForBoundary,
   resolveMessagesLogCompactBytes,
+  warnDoubtfulInlineEntries,
 } from "../messages-log.js";
 import { appendDeletionManifest, type DeletionManifestEntry } from "./deletion-manifest.js";
 import {
@@ -1934,9 +1935,6 @@ async function publishMessagesUnderLock(
     record.messagesLog = fresh.messagesLog;
   }
   return await inMessagesLogBoundaryChain(logPath, async () => {
-    // Inline entries on a record with NO split log are the whole conversation of a pre-split record,
-    // not another writer's unfinished ones: a conversion logs them all.
-    const diskIsSplit = fresh?.messagesLog !== undefined;
     if (options.boundary) {
       await prepareMessagesLogForBoundary(record, logPath);
     } else {
@@ -1946,7 +1944,11 @@ async function publishMessagesUnderLock(
     const isOwn = (entry: SessionMessage): boolean =>
       everythingIsOwn || !isForeignInlineEntry(record, entry);
 
-    const landed = await appendOwnEntries(record, logPath, isOwn, options);
+    const others = options.mode === "adopt" ? [] : othersInline(record, fresh);
+    const landed = await appendOwnEntries(record, logPath, isOwn, {
+      ...options,
+      measure: others.length > 0,
+    });
     if (options.boundary && !options.logThrough) {
       await finishBoundaryLog(record, logPath);
     }
@@ -1954,11 +1956,7 @@ async function publishMessagesUnderLock(
       setOwnInlinePublished(record, new Set());
       return undefined;
     }
-    return inlineEntriesToPublish(record, fresh, {
-      isOwn,
-      landed,
-      keepsOthers: options.mode !== "adopt" && diskIsSplit,
-    });
+    return inlineEntriesToPublish(record, others, { isOwn, landed });
   });
 }
 
@@ -1973,22 +1971,24 @@ type LandedEntries = {
  *
  * ⚠️ An unbounded boundary measures the log even with NOTHING to append: the compaction behind it keeps
  * only what stands before the pointer, so entries past an unmeasured one were cut off for good
- * (brick f67f8d57; test/messages-log-keep-turn.test.ts, the compaction rows).
+ * (brick f67f8d57; test/messages-log-keep-turn.test.ts, the compaction rows). `measure`: so does a write that finds
+ * other writers' inline entries, or it would hold their old state against its own copy, loaded past the pointer.
  */
 async function appendOwnEntries(
   record: SessionRecord,
   logPath: string,
   isOwn: (entry: SessionMessage) => boolean,
-  options: SidecarOptions,
+  options: SidecarOptions & { measure: boolean },
 ): Promise<LandedEntries> {
   const loggedBefore = getLoggedMessageCount(record);
   const end = options.boundary
     ? boundaryLogEnd(record.messages, loggedBefore, options.logThrough)
     : loggedBefore;
   const toAppend = record.messages.slice(loggedBefore, end).filter(isOwn);
-  const compactsNext = options.boundary && !options.logThrough && record.messagesLog !== undefined;
+  const compactsNext = options.boundary && !options.logThrough;
+  const measures = record.messagesLog !== undefined && (compactsNext || options.measure);
   let adopted: readonly SessionMessage[] = [];
-  if (toAppend.length > 0 || compactsNext) {
+  if (toAppend.length > 0 || measures) {
     const measured = await appendAtMeasuredEnd(logPath, record.messagesLog, toAppend);
     record.messagesLog = measured.state;
     adopted = measured.adoptedMessages;
@@ -2029,21 +2029,33 @@ async function finishBoundaryLog(record: SessionRecord, logPath: string): Promis
  */
 function inlineEntriesToPublish(
   record: SessionRecord,
-  fresh: PersistedSessionLifecycle | undefined,
-  how: {
-    isOwn: (entry: SessionMessage) => boolean;
-    landed: LandedEntries;
-    keepsOthers: boolean;
-  },
+  others: readonly SessionMessage[],
+  how: { isOwn: (entry: SessionMessage) => boolean; landed: LandedEntries },
 ): readonly SessionMessage[] {
   const heldBack = record.messages.slice(getLoggedMessageCount(record)).filter(how.isOwn);
-  const mine = getOwnInlinePublished(record);
-  const others = how.keepsOthers
-    ? (fresh?.inlineMessages ?? []).filter((entry) => !mine.has(JSON.stringify(entry)))
-    : [];
   setOwnInlinePublished(record, new Set(heldBack.map((entry) => JSON.stringify(entry))));
   const notAdopted = inlineEntriesNotLogged(others, how.landed.adopted).kept;
-  return [...inlineEntriesNotLogged(notAdopted, how.landed.appended).kept, ...heldBack];
+  const notLogged = inlineEntriesNotLogged(notAdopted, how.landed.appended, false).kept;
+  // The dead owner's entry and the clone of it that this writer still holds back go once: the one that holds more.
+  const theirs = inlineEntriesNotLogged(notLogged, heldBack, false).kept;
+  const own = inlineEntriesNotLogged(heldBack, theirs, false);
+  warnDoubtfulInlineEntries(record.acpxRecordId, own.doubtful);
+  return [...theirs, ...own.kept];
+}
+
+/**
+ * The inline entries on disk that this writer did not publish itself. Those of a record with NO split log are the whole
+ * conversation of a pre-split record, not another writer's unfinished ones: a conversion logs them all.
+ */
+function othersInline(
+  record: SessionRecord,
+  fresh: PersistedSessionLifecycle | undefined,
+): readonly SessionMessage[] {
+  if (!fresh?.messagesLog) {
+    return [];
+  }
+  const mine = getOwnInlinePublished(record);
+  return fresh.inlineMessages.filter((entry) => !mine.has(JSON.stringify(entry)));
 }
 
 /**

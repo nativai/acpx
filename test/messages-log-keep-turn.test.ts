@@ -66,6 +66,19 @@ function toolTurn(text: string, tools: Tool[], uuid?: string): SessionMessage {
   };
 }
 
+function agentOf(entry: SessionMessage): SessionAgentMessage {
+  assert.ok(typeof entry === "object" && "Agent" in entry);
+  return entry.Agent;
+}
+
+/** A copy of an agent entry with some fields replaced. */
+function withFields(entry: SessionMessage, more: Partial<SessionAgentMessage>): SessionMessage {
+  return { Agent: { ...agentOf(entry), ...more } };
+}
+
+/** What a tailer writes for a sub-agent's batch that holds only a result. */
+const BATCH = withFields(toolTurn("", [{ id: "toolu_sub", output: "a result" }]), { content: [] });
+
 const BASE = [user("u0"), agent("a0")];
 const TURN = [
   user("u-turn", "read the pages"),
@@ -239,20 +252,72 @@ test("the log holds the finished turn, the record an earlier checkpoint: the fin
   });
 });
 
-test("an inline entry that goes further than the logged one is kept, with one warning line", async () => {
+test("an inline entry that says something else than the logged one is kept, with one warning line", async () => {
   await withTempHome("acpx-keep-turn-", async (homeDir) => {
-    const shorter = toolTurn("read", [{ id: "toolu_1", output: "one" }]);
-    const longer = toolTurn("read", [
-      { id: "toolu_1", output: "one" },
-      { id: "toolu_2", output: "two" },
-    ]);
-    const stored = await store(homeDir, "further", [longer], [shorter]);
+    const logged = toolTurn("read", [{ id: "toolu_1", output: "one" }]);
+    const other = toolTurn("read", [{ id: "toolu_1", output: "two" }]);
+    const stored = await store(homeDir, "other", [other], [logged]);
     const warned = await stderrOf(async () => {
-      await resolveSessionRecord("further");
-      await close("further");
+      await resolveSessionRecord("other");
+      await close("other");
     });
-    await assertClosed(stored, [...BASE, shorter, longer]);
+    await assertClosed(stored, [...BASE, logged, other]);
     assert.equal(warned.match(/may also be in its messages log/g)?.length, 1);
+  });
+});
+
+test("an inline entry that is the logged one plus more is cut to the rest: nothing lost, nothing twice, no warning", async () => {
+  await withTempHome("acpx-keep-turn-", async (homeDir) => {
+    const one: Tool = { id: "toolu_1", output: "one" };
+    const logged = toolTurn("read", [one], "uuid-1");
+    // The shape of 14 real records: one more call, unfinished.
+    const open = toolTurn("read", [one, { id: "toolu_2", done: false }], "uuid-2");
+    const rest = agentOf(open);
+    const expectedRest: SessionMessage = {
+      Agent: {
+        content: rest.content.slice(2),
+        tool_results: { toolu_2: rest.tool_results.toolu_2 },
+        claude_uuid: "uuid-2",
+      },
+    };
+    const foreign = user("later-0");
+    const expected = [...BASE, logged, foreign, expectedRest];
+    const warned = await stderrOf(async () => {
+      const closed = await store(homeDir, "rest-close", [open], [logged, foreign]);
+      assert.deepEqual((await resolveSessionRecord("rest-close")).messages, expected);
+      await close("rest-close");
+      await assertClosed(closed, expected);
+
+      const outsideDisk = await store(homeDir, "rest-outside", [open], [logged, foreign]);
+      const outside = await resolveSessionRecord("rest-outside");
+      outside.messages.push(agent("a notice"));
+      await writeSessionRecordAtBoundary(outside);
+      const disk = await outsideDisk.disk();
+      assert.deepEqual(disk.log, [...BASE, logged, foreign, agent("a notice")]);
+      assert.deepEqual(disk.inline, [expectedRest]);
+
+      const nextDisk = await store(homeDir, "rest-next", [open], [logged, foreign]);
+      const next = await resolveSessionRecord("rest-next");
+      next.messages = cloneSessionConversation(next).messages;
+      next.messages.push(user("u-next"));
+      await writeSessionRecordAtBoundary(next, { logThrough: next.messages.at(-1) });
+      await assertClosed(nextDisk, [...expected, user("u-next")]);
+    });
+    assert.doesNotMatch(warned, /may also be in its messages log/);
+  });
+});
+
+test("a sub-agent's batch of results without calls is not dropped for a plain line at its place", async () => {
+  await withTempHome("acpx-keep-turn-", async (homeDir) => {
+    const line = agent("a stop line");
+    const outsideDisk = await store(homeDir, "batch-outside", [BATCH], []);
+    const outside = await resolveSessionRecord("batch-outside");
+    outside.messages.push(line);
+    await writeSessionRecordAtBoundary(outside);
+    assert.deepEqual((await outsideDisk.disk()).inline, [BATCH]);
+    const closed = await store(homeDir, "batch-close", [BATCH], [line]);
+    await close("batch-close");
+    await assertClosed(closed, [...BASE, line, BATCH]);
   });
 });
 
@@ -276,6 +341,64 @@ test("the turn after a crash: the unfinished turn stands once, in the log and no
       assert.deepEqual((await resolveSessionRecord(id)).messages, expected);
       await close(id);
       await assertClosed(stored, expected);
+    }
+  });
+});
+
+test("the next owner's checkpoint, then its death: the first dead turn stands once in the record and after the close", async () => {
+  await withTempHome("acpx-keep-turn-", async (homeDir) => {
+    const text = [user("u-turn"), agent("half a reply")];
+    const open = toolTurn("read", [
+      { id: "toolu_1", output: "one" },
+      { id: "toolu_2", done: false },
+    ]);
+    const first = toolTurn("read", [{ id: "toolu_1", output: "one" }]);
+    const rest = withFields(open, {
+      content: agentOf(open).content.slice(2),
+      tool_results: { toolu_2: agentOf(open).tool_results.toolu_2 },
+    });
+    const foreign = [user("later-0"), user("later-1")];
+    const rows: Array<[string, SessionMessage[], SessionMessage[], SessionMessage[]]> = [
+      // name, inline, past the pointer, what is left of the inline ones
+      ["twice-plain", TURN, [], TURN],
+      ["twice-text", text, [], text],
+      ["twice-ahead", TURN, foreign, TURN],
+      ["twice-half-logged", text, [text[0]], [text[1]]],
+      ["twice-rest", [open], [first], [rest]],
+    ];
+    for (const [id, inline, past, left] of rows) {
+      const stored = await store(homeDir, id, inline, past);
+      const owner = await resolveSessionRecord(id);
+      owner.messages = cloneSessionConversation(owner).messages;
+      await writeSessionRecord(owner);
+      assert.deepEqual((await stored.disk()).inline, left, `${id}: the first checkpoint`);
+      owner.messages.push(user("u-next"), agent("next"));
+      await writeSessionRecord(owner);
+      const inlineNow = [...left, user("u-next"), agent("next")];
+      assert.deepEqual((await stored.disk()).inline, inlineNow, `${id}: the second checkpoint`);
+      await close(id);
+      await assertClosed(stored, [...BASE, ...past, ...inlineNow]);
+    }
+  });
+});
+
+test("a clone that went on streaming replaces the dead owner's entry; a longer one on disk is not replaced by a shorter", async () => {
+  await withTempHome("acpx-keep-turn-", async (homeDir) => {
+    const short = toolTurn("read", [{ id: "toolu_1", output: "one" }]);
+    const long = toolTurn("read", [
+      { id: "toolu_1", output: "one" },
+      { id: "toolu_2", output: "two" },
+    ]);
+    for (const [id, onDisk, held] of [
+      ["own-longer", short, long],
+      ["disk-longer", long, short],
+    ] as const) {
+      const stored = await store(homeDir, id, [onDisk], []);
+      const owner = await resolveSessionRecord(id);
+      owner.messages = cloneSessionConversation(owner).messages;
+      owner.messages[owner.messages.length - 1] = structuredClone(held);
+      await writeSessionRecord(owner);
+      assert.deepEqual((await stored.disk()).inline, [long], id);
     }
   });
 });
@@ -364,6 +487,25 @@ test("a compaction in the close keeps foreign entries and the unfinished turn", 
 
 test("the comparison: what is the same entry, what is not, and what is a doubt", () => {
   const result = (output: unknown, done = true) => toolTurn("t", [{ id: "toolu_1", output, done }]);
+  const failed = structuredClone(result("r"));
+  agentOf(failed).tool_results.toolu_1.is_error = true;
+  const raw = structuredClone(result("r"));
+  const rawCall = agentOf(raw).content[1];
+  assert.ok("ToolUse" in rawCall);
+  rawCall.ToolUse.raw_input = '{"b":1}';
+  const thought = (signature?: string) =>
+    agent("", { content: [{ Thinking: { text: "t", signature: signature ?? null } }] });
+  const beside = withFields(result("r"), {
+    tool_results: { ...agentOf(result("r")).tool_results, ...agentOf(BATCH).tool_results },
+  });
+  const noResult = withFields(result("r"), { tool_results: {} });
+  const goesOn = toolTurn("t", [
+    { id: "toolu_1", output: "r" },
+    { id: "toolu_2", output: "s" },
+  ]);
+  const goesOnRest = withFields(toolTurn("", [{ id: "toolu_2", output: "s" }]), {
+    content: agentOf(goesOn).content.slice(2),
+  });
   const rows: Array<[string, SessionMessage[], SessionMessage[], SessionMessage[], number]> = [
     // name, inline, logged past the pointer, kept, doubtful
     [
@@ -413,6 +555,44 @@ test("the comparison: what is the same entry, what is not, and what is a doubt",
     ["a result that goes on", [result("on")], [result("one")], [], 0],
     ["a call that got its result", [result(undefined, false)], [result("r")], [], 0],
     ["two finished, other results", [result("one")], [result("two")], [result("one")], 1],
+    ["results without calls, a plain line", [BATCH], [agent("x")], [BATCH], 0],
+    ["results without calls, the same", [BATCH], [BATCH], [], 0],
+    ["a result beside a matching call", [beside], [result("r")], [beside], 1],
+    [
+      "finished in the log, its result only inline",
+      [result("r", false)],
+      [noResult],
+      [result("r", false)],
+      1,
+    ],
+    [
+      "finished in the log, an empty result there",
+      [result("r", false)],
+      [result("")],
+      [result("r", false)],
+      1,
+    ],
+    ["an error only inline", [failed], [result("r")], [failed], 1],
+    ["finished only inline", [result("r")], [result("r", false)], [result("r")], 1],
+    ["another raw input", [raw], [result("r")], [raw], 1],
+    ["a signature only inline", [thought("s")], [thought()], [thought("s")], 0],
+    ["a signature only in the log", [thought()], [thought("s")], [], 0],
+    [
+      "a uuid only inline",
+      [agent("a", { claude_uuid: "c" })],
+      [agent("a")],
+      [agent("a", { claude_uuid: "c" })],
+      0,
+    ],
+    ["the logged one and more: the rest", [goesOn], [result("r")], [goesOnRest], 0],
+    ["more, but the shared part differs", [goesOn], [result("other")], [goesOn], 1],
+    [
+      "more behind a text, nothing identifies it",
+      [withFields(goesOn, {})],
+      [agent("t")],
+      [goesOn],
+      0,
+    ],
     ["the inline call is the finished one", [result("r")], [result("", false)], [result("r")], 1],
   ];
   for (const [name, inline, logged, kept, doubtful] of rows) {

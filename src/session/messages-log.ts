@@ -38,7 +38,7 @@ function warn(message: string): void {
 const doubtWarnedRecords = new Set<string>();
 
 /** One line per record and process: a close loads its record several times. */
-function warnDoubtfulInlineEntries(acpxRecordId: string, doubtful: number): void {
+export function warnDoubtfulInlineEntries(acpxRecordId: string, doubtful: number): void {
   if (doubtful > 0 && !doubtWarnedRecords.has(acpxRecordId)) {
     doubtWarnedRecords.add(acpxRecordId);
     warn(
