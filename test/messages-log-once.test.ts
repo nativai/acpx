@@ -53,6 +53,7 @@ const shown = (steps: Parameters<typeof conversationOf>[0]): string[] =>
   conversationOf(steps).messages.map(show);
 
 test("ordinary turn: one entry, the call with its result, a late mark adds nothing", () => {
+  // The first entry holds an EMPTY result, and a reader takes an entry's own result first: alone, the late one is not shown.
   const turn = [say("a"), call("c1"), mark("c1"), result("c1", "out"), say("b")];
   const entry = `A(a ${input("c1")} b c1=out)`;
   assert.deepEqual(shown(["prompt", ...turn]), ["U", entry]);
@@ -65,7 +66,7 @@ test("ordinary turn: one entry, the call with its result, a late mark adds nothi
   ]);
 });
 
-test("steered turn: a call open across the message stands once, its result after the message", () => {
+test("steered turn: a late result stands with its call after the message; a late mark adds nothing", () => {
   const steps = [
     say("a"),
     call("c1"),
@@ -74,7 +75,12 @@ test("steered turn: a call open across the message stands once, its result after
     result("c1", "out"),
     say("b"),
   ] as const;
-  assert.deepEqual(shown(["prompt", ...steps]), ["U", `A(a ${input("c1")})`, "U", "A(b c1=out)"]);
+  assert.deepEqual(shown(["prompt", ...steps]), [
+    "U",
+    `A(a ${input("c1")})`,
+    "U",
+    "A(c1<{}> b c1=out)",
+  ]);
 });
 
 test("steered turn: a call whose input came only after the message is written again, with its input", () => {

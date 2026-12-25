@@ -603,46 +603,37 @@ function findToolUse(
   return undefined;
 }
 
-/** The call as an entry holds it that this update can no longer be added to: an earlier one, or a logged one. */
-function callInEarlierEntry(
-  conversation: SessionConversation,
-  toolCallId: string,
-): SessionToolUse | undefined {
+/** The call stands in an entry this update can no longer be added to: an earlier one, or a logged one. */
+function callIsInEarlierEntry(conversation: SessionConversation, toolCallId: string): boolean {
   const { messages } = conversation;
   if (!lastAgentEntryIsLogged(conversation) && findToolUse(messages.at(-1), toolCallId)) {
-    return undefined;
+    return false;
   }
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const tool = findToolUse(messages[index], toolCallId);
-    if (tool) {
-      return tool;
-    }
-  }
-  return undefined;
+  return messages.some((message) => findToolUse(message, toolCallId) !== undefined);
 }
 
-function isFinalStatus(status: unknown): boolean {
-  return statusIndicatesComplete(status) || statusIndicatesError(status);
+/** A name, an input, a result or a final status. */
+function bringsSomething(update: ToolCall | ToolCallUpdate): boolean {
+  return (
+    ["title", "kind", "rawInput", "rawOutput"].some((key) => hasOwn(update, key)) ||
+    statusIndicatesComplete(update.status)
+  );
 }
 
 /**
- * A call stands ONCE. An update to a call in an EARLIER entry (a message came in between, or the entry is logged)
- * adds to the open entry only what it brings: a result alone, or nothing. Claude sends the second kind after most
- * turns with a background command, for calls that ended in them. Only a new name or input repeats the call: the
- * earlier entry was written before the call had it.
+ * An update to a call in an EARLIER entry (a message came in between, or the entry is logged) goes into the open entry
+ * together with its call. ⚠️ NEVER THE RESULT ALONE: the earlier entry holds an empty result already, atrium reads an
+ * entry's own result first, so the late one would be shown nowhere. An update that brings nothing writes nothing:
+ * Claude sends such marks after a turn for calls that ended in it, and each would repeat its call.
  */
 function recordToolCall(
   conversation: SessionConversation,
   update: (ToolCall | ToolCallUpdate) & ExtendedSessionUpdate,
 ): void {
-  const earlier = callInEarlierEntry(conversation, update.toolCallId);
-  if (!earlier || ["title", "kind", "rawInput"].some((key) => hasOwn(update, key))) {
-    applyToolCallUpdate(ensureAgentMessage(conversation), update);
-  } else if (hasOwn(update, "rawOutput") || isFinalStatus(update.status)) {
-    applyToolResultUpdate(ensureAgentMessage(conversation), earlier, update);
-  } else {
+  if (!bringsSomething(update) && callIsInEarlierEntry(conversation, update.toolCallId)) {
     return;
   }
+  applyToolCallUpdate(ensureAgentMessage(conversation), update);
   stampAgentClaudeUuid(conversation, update);
 }
 
