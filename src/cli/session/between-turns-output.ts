@@ -54,6 +54,8 @@ export function recordBetweenTurnsOutput(options: {
   const { record } = options;
   let held: SessionNotification[] | undefined;
   let unlogged = false;
+  // The agent worked and went idle again while a write ran: nothing else would log that answer before the next message.
+  let idleDuringWrite = false;
   let writes: Promise<void> = Promise.resolve();
   const live = new LiveSessionCheckpoint({ save: options.checkpoint });
 
@@ -68,21 +70,28 @@ export function recordBetweenTurnsOutput(options: {
   const log = (prepare: () => Promise<void>): Promise<void> => {
     const write = async (): Promise<void> => {
       held = [];
+      idleDuringWrite = false;
       try {
         await prepare();
         unlogged = false;
         await options.boundary();
       } catch {
+        idleDuringWrite = false; // no loop on a write that fails
         unlogged = true; // the next boundary write, at the latest the drain's own at its stop, logs it
       } finally {
         const waited = held;
         held = undefined;
         waited.forEach(add);
       }
+      if (idleDuringWrite && unlogged) {
+        void logTurnEnd();
+      }
     };
     writes = writes.then(write);
     return writes;
   };
+
+  const logTurnEnd = (): Promise<void> => log(async () => stampLastCompleteTurnEnd(record));
 
   return {
     observe: (direction, message) => {
@@ -92,18 +101,25 @@ export function recordBetweenTurnsOutput(options: {
       }
       if (held) {
         held.push(notification);
+        idleDuringWrite = false;
       } else {
         add(notification);
       }
     },
     agentIsIdle: async () => {
-      if (unlogged) {
-        await log(async () => stampLastCompleteTurnEnd(record));
+      if (held) {
+        idleDuringWrite = true;
+      } else if (unlogged) {
+        await logTurnEnd();
       }
     },
     log,
     stop: async () => {
-      await writes;
+      // A write may ask for one more as it ends.
+      for (let last; last !== writes; ) {
+        last = writes;
+        await last;
+      }
       await live.flush().catch(() => {});
     },
   };
