@@ -313,6 +313,12 @@ function isSubagentMeta(meta: Record<string, unknown> | undefined): boolean {
   return isNonEmptyString(claudeCode?.parentToolUseId) || isNonEmptyString(claudeCode?.subagentId);
 }
 
+/** An update from inside a sub-agent or about a teammate: the marks stand on the update or on the notification. */
+export function isSubagentUpdate(notification: SessionNotification): boolean {
+  const update = notification.update as { _meta?: unknown };
+  return isSubagentMeta(asRecord(update._meta)) || isSubagentMeta(asRecord(notification._meta));
+}
+
 function isNonEmptyString(value: unknown): boolean {
   return typeof value === "string" && value.length > 0;
 }

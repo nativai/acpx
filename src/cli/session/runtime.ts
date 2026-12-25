@@ -4461,7 +4461,9 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
         notification,
         undefined,
         {
-          promptEverSubmitted,
+          // The owner's agent goes on working between turns: what it says while the next turn still
+          // connects is its own output, not a banner (brick 5a2a705b).
+          promptEverSubmitted: promptEverSubmitted || client.hasBeenPrompted,
         },
       );
       trimConversationForRuntime(conversation);

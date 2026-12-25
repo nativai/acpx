@@ -89,6 +89,7 @@ import type { BindSettingsConsent } from "../queue/messages.js";
 import { QueueOwnerTurnController } from "../queue/owner-turn-controller.js";
 import { terminalizeAbsorbedDeliveriesOnOwnerExit } from "./absorbed-delivery-registry.js";
 import { createBackgroundTaskTracker, type LiveBackgroundTask } from "./background-task-tracker.js";
+import { recordBetweenTurnsOutput } from "./between-turns-output.js";
 import {
   DEFAULT_QUEUE_OWNER_TTL_MS,
   normalizeOwnerIdleReleaseMs,
@@ -2084,6 +2085,31 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         return subagentNameToRecordId.get(agentName);
       };
 
+      // ⚠️ `idleRecord` WAS READ WHEN THE OWNER WENT IDLE, and a checkpoint writes it back.
+      // Everything an `acpx set-mode` / `set <config option>` stored on disk in between
+      // (`desired_mode_id`, `desired_config_options`, …) is newer than it, so writing it as-is
+      // erased the very fields a respawned owner replays — a read-only session silently became
+      // writable at the next owner restart (brick 54643cac). Overlay the disk's durable
+      // preferences first, as the turn's live checkpoint does.
+      const overlayDurablePreferences = async () => {
+        const persisted = await readPersistedLifecycle(options.sessionId).catch(() => undefined);
+        idleRecord.acpx = withPersistedSessionOptions(
+          mergeLatestDurableAcpxPreferences(idleRecord.acpx, persisted?.acpx),
+          persisted?.acpx,
+        );
+      };
+      const output = recordBetweenTurnsOutput({
+        record: idleRecord,
+        checkpoint: async () => {
+          await overlayDurablePreferences();
+          await writeSessionRecord(idleRecord);
+        },
+        boundary: async () => {
+          await overlayDurablePreferences();
+          await writeSessionRecordAtBoundary(idleRecord);
+        },
+      });
+
       sharedClient.setEventHandlers({
         // eslint-disable-next-line complexity -- fork integration handler; intentionally over budget, refactor would risk verified merge semantics
         onAcpMessage: (direction, message) => {
@@ -2097,9 +2123,16 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
             lastIdleDrainActivityAt = Date.now();
           }
           pendingIdle.push(message);
+          // Before the first prompt it is no output of the agent's: pi's banner (brick 56d3532d).
+          if (sharedClient.hasBeenPrompted) {
+            output.observe(direction, message);
+          }
           const claudeState = claudeStateOf(message);
           if (claudeState !== undefined) {
             agentWorks = claudeState === "running";
+          }
+          if (claudeState === "idle") {
+            void output.agentIsIdle();
           }
 
           const msg = message as Record<string, unknown>;
@@ -2134,20 +2167,6 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         },
       });
 
-      // ⚠️ `idleRecord` WAS READ WHEN THE OWNER WENT IDLE, and a checkpoint writes it back.
-      // Everything an `acpx set-mode` / `set <config option>` stored on disk in between
-      // (`desired_mode_id`, `desired_config_options`, …) is newer than it, so writing it as-is
-      // erased the very fields a respawned owner replays — a read-only session silently became
-      // writable at the next owner restart (brick 54643cac). Overlay the disk's durable
-      // preferences first, as the turn's live checkpoint does.
-      const overlayDurablePreferences = async () => {
-        const persisted = await readPersistedLifecycle(options.sessionId).catch(() => undefined);
-        idleRecord.acpx = withPersistedSessionOptions(
-          mergeLatestDurableAcpxPreferences(idleRecord.acpx, persisted?.acpx),
-          persisted?.acpx,
-        );
-      };
-
       // brick be6af6a4 — the outcome of a Stop that was not confirmed at the turn's end. No turn runs, so it
       // goes out here; while one runs its lines wait for `settleTurn`. Not agent activity: no idle clock moves.
       const writeStopLines = async (take: () => string[]): Promise<boolean> => {
@@ -2158,12 +2177,10 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
         if (lines.length === 0) {
           return true;
         }
-        pendingIdle.push(...recordStopLines(idleRecord, lines, agentWorks));
-        await flushIdlePending();
-        await overlayDurablePreferences();
-        if (active) {
-          await writeSessionRecordAtBoundary(idleRecord).catch(() => {}); // otherwise `stop` writes it
-        }
+        await output.log(async () => {
+          pendingIdle.push(...recordStopLines(idleRecord, lines, agentWorks));
+          await flushIdlePending();
+        });
         return true;
       };
       void writeStopLines(workbenchStop.takeLines);
@@ -2178,6 +2195,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
           clearInterval(flushTimer);
           sharedClient.clearEventHandlers();
           await flushIdlePending();
+          await output.stop();
           await overlayDurablePreferences();
           await idleWriter.close({ checkpoint: true }).catch(() => {});
           for (const writer of subagentWriters.values()) {

@@ -1159,6 +1159,8 @@ export class AcpClient {
   private readonly filesystem: FileSystemHandlers;
   private readonly terminalManager: TerminalManager;
   private sessionUpdateChain: Promise<void> = Promise.resolve();
+  /** Set by the first prompt to this agent process: from then on what it sends can be the agent's own output. */
+  private prompted = false;
   private observedSessionUpdates = 0;
   private processedSessionUpdates = 0;
   private suppressSessionUpdates = false;
@@ -1455,6 +1457,10 @@ export class AcpClient {
     >,
   ): void {
     this.eventHandlers = { ...handlers };
+  }
+
+  get hasBeenPrompted(): boolean {
+    return this.prompted;
   }
 
   clearEventHandlers(): void {
@@ -3159,6 +3165,7 @@ export class AcpClient {
       : undefined;
 
     let promptPromise: Promise<PromptResponse>;
+    this.prompted = true;
     try {
       promptPromise = this.runConnectionRequest(() =>
         connection.prompt({
@@ -3639,6 +3646,7 @@ export class AcpClient {
     }
 
     this.sessionUpdateChain = Promise.resolve();
+    this.prompted = false;
     this.observedSessionUpdates = 0;
     this.processedSessionUpdates = 0;
     this.suppressSessionUpdates = false;
