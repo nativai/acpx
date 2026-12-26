@@ -809,6 +809,8 @@ export function cloneSessionAcpxState(
   return {
     // UMQ K7 — a sleeping record must stay sleeping through every turn-path re-base.
     sleeping: cloneSleeping(state.sleeping),
+    // Written at the fork's create and read after its first turn: lost here, no fork would ever compact.
+    fork_compaction: cloneOptional(state.fork_compaction),
     current_mode_id: state.current_mode_id,
     desired_mode_id: state.desired_mode_id,
     desired_config_options: state.desired_config_options

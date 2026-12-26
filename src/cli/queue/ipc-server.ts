@@ -364,6 +364,12 @@ export type QueueTask = {
   messageId?: string;
   message: string;
   prompt: PromptInput;
+  /**
+   * The prompt is a slash command of the harness and must be the first thing it reads: no per-turn context line
+   * (`src/acp/turn-context.ts`: context alarm, unnamed seat, …) goes before it. Behind one it is plain text, and
+   * the harness answers it instead of executing it. Set only by the owner's own fork compaction.
+   */
+  bareCommand?: true;
   permissionMode: PermissionMode;
   resumePolicy?: SessionResumePolicy;
   nonInteractivePermissions?: NonInteractivePermissionPolicy;

@@ -716,6 +716,20 @@ Closing your OWN session (run from inside it, e.g. --seat "$ACPX_SEAT_URL"):
         "(non-blocking). A relative path resolves against the directory you run acpx in, not --cwd",
       (value: string) => parseNonEmptyValue("Prompt file", value),
     )
+    // No argParser: an empty text is refused by the handler (exit 2, a JSON error), like --prompt on `sessions new`.
+    .option(
+      "--compact <keep>",
+      "Shrink the fork's copied memory once, right after its first turn: that turn runs with the full memory, " +
+        "then the fork is compacted and keeps what <keep> says (and that it is a fork). It costs one extra model " +
+        "call and pays off only if the fork goes on for several turns. A first turn that fails or is stopped does " +
+        "not count; the next one that ends normally does. Claude only; refused for Codex and Pi, with --sleeping, " +
+        "and on --ephemeral without a prompt. At most 64 KiB",
+    )
+    .option(
+      "--compact-file <path>",
+      "Like --compact, with the text read from a file (use - for stdin). A relative path resolves against the " +
+        "directory you run acpx in, not --cwd",
+    )
     // UMQ K7 (CONCEPTION §6.1) — hidden: atrium's automated starts only (ACPX_ADMISSION_CLASS=automation).
     .addOption(new Option("--sleeping").hideHelp())
     // C6.2 — hidden: atrium's pass-through creates (at most once; needs --record-id).

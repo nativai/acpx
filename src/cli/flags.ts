@@ -168,6 +168,11 @@ export type SessionsCopyFlags = {
   ephemeral?: boolean;
   prompt?: string;
   promptFile?: string;
+  /** `--compact <keep>`: the fork compacts itself after its first turn (`src/session/fork-compaction.ts`). */
+  compact?: string;
+  compactFile?: string;
+  /** Internal: the validated text of `--compact` / `--compact-file`. */
+  compactAfterFirstTurn?: string;
   /** Internal (no `copy` flag): `sessions new --from-template --no-parent` — record no
    * parent edge; the caller still supplies the inherited brick. */
   noParent?: boolean;

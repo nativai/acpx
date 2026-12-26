@@ -8,6 +8,15 @@ Repo: https://github.com/openclaw/acpx
 
 ### Changes
 
+- CLI/sessions: `sessions copy --compact <keep>` / `--compact-file <path>` — a
+  fork that shrinks its copied memory once, directly after its first turn. The
+  fork's own queue owner runs `/compact` between two turns
+  (`acpx.fork_compaction` on the record, removed before the compaction starts,
+  so at most once); a first turn that failed or was stopped does not count. The
+  answer carries `compactPlanned: "after-first-turn"`. Claude only
+  (`supportsSessionCompact` in `acpx agents show`); refused for every other
+  agent, with `--sleeping`, and on `--ephemeral` without a prompt. Off by
+  default. (brick 5d9051df)
 - Seats/identity: **the name lives on the SEAT only** (D-NAME-HARD-MIGRATION, brick
   15f4ad42). The session record has no `name` — no type field, no writer, no
   parse — and `ACPX_SESSION_NAME` and every display derive from the seat's name

@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { COMMAND_TABLE } from "../src/pod/command-classes.js";
 import { COMMAND_GRAMMAR } from "../src/pod/command-grammar.js";
+import { PATH_FLAG_RULES } from "../src/pod/pass-through-args.js";
 import {
   ABSOLUTIZED_PATH_FLAGS,
   buildPassThroughCall,
@@ -582,6 +583,7 @@ test("no passed-through command grows an UNDECIDED path-valued flag (discovering
       const decided =
         STDIN_FILE_FLAGS.includes(flag) ||
         ABSOLUTIZED_PATH_FLAGS.includes(flag) ||
+        PATH_FLAG_RULES[flag]?.carry === "inline" ||
         flag in VERBATIM_PATH_FLAGS;
       if (pathLike.test(flag) && !decided) {
         undecided.push(`${commandPath} ${flag}`);

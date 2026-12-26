@@ -183,6 +183,8 @@ test("acpx agents --json prints the {agents: [...]} envelope", async () => {
       // reliable signal for "this acpx is too old to answer".
       "supportsSessionClear",
       "sessionClearReason",
+      "supportsSessionCompact",
+      "sessionCompactReason",
       "canSetCredentialLive",
       "credentialLiveReason",
       "supportsModelDegrade",

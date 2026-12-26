@@ -100,7 +100,12 @@ import { explainSeatRowMissing } from "../../session/seat-backfill.js";
 import { withBrickCache } from "../../session/seat-brick.js";
 import { withVerifiedSeatAutoName } from "../../session/seat-display-name.js";
 import { creationSessionContext } from "../../session/session-context.js";
-import type { SessionMessage, SessionRecord, SessionSleepingState } from "../../types.js";
+import type {
+  SessionAcpxState,
+  SessionMessage,
+  SessionRecord,
+  SessionSleepingState,
+} from "../../types.js";
 import { DEFAULT_QUEUE_OWNER_TTL_MS } from "./contracts.js";
 import type {
   AgentOutputStyleListOptions,
@@ -846,6 +851,9 @@ async function createSessionRecordWithClient(
   if (record.metadata?.spawn_key) {
     record.metadata.spawn_state = "pending";
   }
+  if (options.compactAfterFirstTurn !== undefined) {
+    record.acpx = { ...record.acpx, ...forkCompactionFor(options) };
+  }
   if (forkContext?.contextEndLogIndex !== undefined) {
     // brick 0dc53ac9: the copy's AGENT context ends before its last inherited
     // entry — say so on the record, where acpx-ui's notice can read it.
@@ -1062,6 +1070,7 @@ function sleepingRecordOf(
     acpx: {
       ...(desired ? { desired_config_options: desired } : {}),
       sleeping: sleepingStateFor(options, now),
+      ...forkCompactionFor(options),
     },
     ...seatFields,
     ...(options.forkFromSessionId
@@ -1076,6 +1085,14 @@ function sleepingRecordOf(
     record.metadata.spawn_state = "pending";
   }
   return record;
+}
+
+function forkCompactionFor(
+  options: SessionCreateOptions,
+): Pick<SessionAcpxState, "fork_compaction"> {
+  return options.compactAfterFirstTurn === undefined
+    ? {}
+    : { fork_compaction: { keep: options.compactAfterFirstTurn } };
 }
 
 /** C1.3 — in pod mode the plan (`plan: 1`); otherwise today's mark. */

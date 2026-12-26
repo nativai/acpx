@@ -137,6 +137,8 @@ export const COMMAND_GRAMMAR: Readonly<Record<string, GrammarNode>> = {
       "--at-index",
       "--at-log-index",
       "--brick",
+      "--compact",
+      "--compact-file",
       "--created-by-call",
       "--expect-entry",
       "--from",

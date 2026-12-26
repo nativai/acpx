@@ -20,6 +20,7 @@ import type { RoutingPolicyWarningBreadcrumb } from "./acp/openrouter-provider-p
 import type { SleepingPlanState } from "./pod/create-plan.js";
 import type { RecordPidIdentity } from "./process-identity.js";
 import type { PromptInput } from "./prompt-content.js";
+import type { ForkCompactionState } from "./session/fork-compaction.js";
 
 export type AcpPermissionRequest = {
   sessionId: string;
@@ -754,6 +755,8 @@ export type SessionSleepingState = SleepingPlanState;
 export type SessionAcpxState = {
   /** See {@link SessionSleepingState}. Present only until the first wake. */
   sleeping?: SessionSleepingState;
+  /** `sessions copy --compact`: see `src/session/fork-compaction.ts`. Present until the compaction starts. */
+  fork_compaction?: ForkCompactionState;
   reset_on_next_ensure?: boolean;
   current_mode_id?: string;
   desired_mode_id?: string;

@@ -316,6 +316,15 @@ export interface HarnessCapabilities {
   sessionClearReason: string | null;
 
   /**
+   * Does this harness execute `/compact <what to keep>`, sent as a prompt, as its compaction command? Read by
+   * `sessions copy --compact` (`src/session/fork-compaction.ts`), which refuses every other harness: one that
+   * merely ANSWERED the text would leave a full fork that looks compacted.
+   */
+  supportsSessionCompact: boolean;
+  /** Why not. `null` when {@link supportsSessionCompact} is true. */
+  sessionCompactReason: string | null;
+
+  /**
    * Can this harness's CREDENTIAL be moved on an ALREADY-RUNNING session, without
    * creating a new one?
    *
@@ -370,6 +379,7 @@ export type HarnessCapabilityFacts = Omit<
   // BOOLEANS above them are hand-written and stay in, per the note on
   // `supportsSessionClear` in {@link HarnessCapabilities}.
   | "sessionClearReason"
+  | "sessionCompactReason"
   | "credentialLiveReason"
   | "modelDegradeReason"
 > & {
@@ -388,6 +398,8 @@ export type HarnessCapabilityFacts = Omit<
    * file header).
    */
   sessionClearBlockedReason: string;
+  /** Why {@link HarnessCapabilities.supportsSessionCompact} is false. Same contract. */
+  sessionCompactBlockedReason: string;
   /** Why {@link HarnessCapabilities.canSetCredentialLive} is false. Same contract. */
   credentialLiveBlockedReason: string;
   /** Why {@link HarnessCapabilities.supportsModelDegrade} is false. Same contract. */
@@ -843,6 +855,8 @@ export function deriveHarnessCapabilities(facts: HarnessCapabilityFacts): Harnes
     // `liveModelChangeReason` follows one line above.
     supportsSessionClear: facts.supportsSessionClear,
     sessionClearReason: facts.supportsSessionClear ? null : facts.sessionClearBlockedReason,
+    supportsSessionCompact: facts.supportsSessionCompact,
+    sessionCompactReason: facts.supportsSessionCompact ? null : facts.sessionCompactBlockedReason,
     canSetCredentialLive: facts.canSetCredentialLive,
     credentialLiveReason: facts.canSetCredentialLive ? null : facts.credentialLiveBlockedReason,
     supportsModelDegrade: facts.supportsModelDegrade,
@@ -965,6 +979,12 @@ export const HARNESS_FACTS: Record<HarnessId, HarnessCapabilityFacts> = {
     supportsSessionClear: true,
     sessionClearBlockedReason:
       "This harness does not execute /clear as a slash command, so the text would be answered as an ordinary message and the context would stay.",
+    // MEASURED 2026-12-26 (brick 0508941e, conception/evidence-2): `/compact <what to keep>` sent as a prompt took a
+    // fork from 168,000 to 30,000 tokens; the adapter reports it as "Compacting..." / "Compacting completed."
+    // (claude-agent-acp `src/acp-agent.ts`, the `status` messages).
+    supportsSessionCompact: true,
+    sessionCompactBlockedReason:
+      "This harness does not execute /compact as a slash command, so the text would be answered as an ordinary message and the context would stay.",
     // MEASURED, and dispatched on the ADAPTER: `switchSessionAccount` — the one
     // credential-move seam, reached by `acpx <agent> set profile` via
     // `setSessionProfile` (src/cli/session/session-control.ts:343-377) — admits a
@@ -1094,6 +1114,9 @@ export const HARNESS_FACTS: Record<HarnessId, HarnessCapabilityFacts> = {
     supportsSessionClear: false,
     sessionClearBlockedReason:
       "not measured: no probe has sent /clear as a prompt through codex-acp to the codex app-server to see whether it is executed as a slash command.",
+    supportsSessionCompact: false,
+    sessionCompactBlockedReason:
+      "not measured: no probe has sent /compact with a text of what to keep through codex-acp to see whether it compacts the thread.",
     // MEASURED, and it is the cell that proves `supportsProfiles` is a DIFFERENT
     // question: codex is `supportsProfiles: true` (a `chatgpt` profile binds to it
     // at creation) and still cannot move credential live, for two independent
@@ -1300,6 +1323,9 @@ export const HARNESS_FACTS: Record<HarnessId, HarnessCapabilityFacts> = {
     supportsSessionClear: false,
     sessionClearBlockedReason:
       "not measured: no probe has sent /clear as a prompt through pi-acp, and the answer may differ between the nativai fork and upstream — which no version read distinguishes, since both report 0.0.33.",
+    supportsSessionCompact: false,
+    sessionCompactBlockedReason:
+      "not measured: no probe has sent /compact with a text of what to keep through pi-acp to see whether it compacts the session.",
     // MEASURED, and — unlike the cell above — INDEPENDENT of which pi-acp is
     // running, because the gate dispatches on the ADAPTER KIND, which is `pi` for
     // the fork and for upstream alike (`acpAdapterKind`, the one classifier). Pi's

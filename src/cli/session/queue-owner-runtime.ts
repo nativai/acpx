@@ -97,6 +97,7 @@ import {
   normalizeQueueOwnerTtlMs,
   type SessionSendOptions,
 } from "./contracts.js";
+import { takeDueForkCompaction } from "./fork-compaction-turn.js";
 import { reapTranscriptsAtOwnerExit, type OwnerExitKind } from "./owner-exit-transcript-reap.js";
 import {
   createOwnerSettingsBinder,
@@ -2290,6 +2291,8 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
       closeBackend: closeActiveBackendSession,
     };
     let isFirstTask = true;
+    // `sessions copy --compact`: due when this owner starts = the one before it ended after the first turn.
+    let forkCompactionDue = sessionRecord.acpx?.fork_compaction?.due === true;
     while (true) {
       // The QUIESCENCE WINDOW handed to the shared gate. TTL-derived, unchanged.
       const idleWindowMs = isFirstTask ? initialTaskPollTimeoutMs : defaultTaskPollTimeoutMs;
@@ -2312,7 +2315,12 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
       // So: poll on a short cadence, hand the gate the ORIGINAL window. Never
       // collapse these back into one variable.
       const { pollTimeoutMs, quiescenceWindowMs: gateWindowMs } = idleCheckTimings(idleWindowMs);
-      let batch = await owner.nextBatch(pollTimeoutMs);
+      // Before the next queued prompt: that prompt then meets the compacted fork, and is not summarised.
+      const forkCompaction = forkCompactionDue
+        ? await takeDueForkCompaction(options.sessionId)
+        : undefined;
+      forkCompactionDue = false;
+      let batch = forkCompaction ? [forkCompaction] : await owner.nextBatch(pollTimeoutMs);
       // brick 9d34a178 — a deferred close requested while no turn ran (or that waited out a turn
       // the boundary check below never saw) is performed here, before any release decision.
       if (!batch && (await performDeferredClose(deferredCloseParams))) {
@@ -2430,7 +2438,10 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
       const turnBatch = batch;
       const head = turnBatch[0];
       const turnStartedAt = new Date().toISOString();
-      midTurnCaptureActive = midTurnInjectionSupported;
+      // ⚠️ NOTHING IS INJECTED INTO A COMPACTION: a message that arrives during it stays in the owner's queue
+      // and is the next turn. Injected, it could be summarised away unanswered.
+      const midTurnInjectionOpen = midTurnInjectionSupported && forkCompaction === undefined;
+      midTurnCaptureActive = midTurnInjectionOpen;
       personMessageInTurn = false;
       try {
         await runPromptTurn(async () => {
@@ -2510,9 +2521,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
                   );
                 }
               },
-              takeGatheredTasks: midTurnInjectionSupported
-                ? () => takeGatheredTasks(head)
-                : undefined,
+              takeGatheredTasks: midTurnInjectionOpen ? () => takeGatheredTasks(head) : undefined,
               deferUntilTurnEnds: (tasks) => {
                 deferredCopies.push(...tasks);
                 for (const task of tasks) {
@@ -2529,7 +2538,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
                   }
                 };
               },
-              setMidTurnHandler: midTurnInjectionSupported
+              setMidTurnHandler: midTurnInjectionOpen
                 ? (handler) => {
                     activeMidTurnHandler = handler;
                     if (handler) {
@@ -2604,6 +2613,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
       // spawn-time flags) is already served by the client: bind it, so the next turn does not
       // rebind for it. An outside change stays pending (bindTurnOwnWrites).
       const afterTurn = await resolveSessionRecord(options.sessionId).catch(() => undefined);
+      forkCompactionDue = afterTurn?.acpx?.fork_compaction?.due === true;
       if (afterTurn) {
         settingsBinder.setBound(
           bindTurnOwnWrites(

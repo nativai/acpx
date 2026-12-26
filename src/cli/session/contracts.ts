@@ -236,6 +236,8 @@ export type SessionCreateOptions = {
    * sleeping. Nothing is started. `byway` marks a by-the-way fork in the plan.
    */
   recordOnly?: { byway?: boolean };
+  /** `sessions copy --compact`: what the fork keeps when it compacts after its first turn. */
+  compactAfterFirstTurn?: string;
 } & TimedRunOptions;
 
 export type SessionSendOptions = {

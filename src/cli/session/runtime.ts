@@ -140,6 +140,7 @@ import {
   SessionEventWriter,
   TURN_WATCHDOG_EVENT_METHOD,
 } from "../../session/events.js";
+import { markForkCompactionDue } from "../../session/fork-compaction.js";
 import { LiveSessionCheckpoint } from "../../session/live-checkpoint.js";
 import { copyLoggedMessageCount } from "../../session/messages-log-bookkeeping.js";
 import {
@@ -286,6 +287,8 @@ type RunSessionPromptOptions = Omit<
 > & {
   sessionRecordId: string;
   requestId?: string;
+  /** See `QueueTask.bareCommand`. */
+  bareCommand?: true;
   // brick://4d517be2: suppress proactive subscription selection on a failover-retry
   // re-entry — the failover loop is already selecting reactively; a second proactive
   // switch could fight its just-picked sibling. Set only on the retry runTurn closure.
@@ -1685,6 +1688,7 @@ function buildQueuedTaskRunOptions(
     requestId: task.requestId,
     messageId: task.messageId,
     prompt: task.prompt ?? textPrompt(task.message),
+    bareCommand: task.bareCommand,
     permissionMode: task.permissionMode,
     resumePolicy: task.resumePolicy,
     nonInteractivePermissions: task.nonInteractivePermissions ?? options.nonInteractivePermissions,
@@ -5124,6 +5128,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
         messageId: turnPrompt.messageId,
         ...(turnPrompt.batchMeta ? { batchMeta: turnPrompt.batchMeta } : {}),
         ...(promptId !== undefined ? { promptId } : {}),
+        ...(options.bareCommand ? { bareCommand: true } : {}),
         onPromptStarted: buildPromptStartedHook(sessionId, attempt),
         // brick 570d2570 (C3) — the turn's own end, recorded the moment the response arrives (before the drain).
         onPromptResponse: (answer) => {
@@ -5315,6 +5320,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     stampPiTranscriptWatermark(record);
     // Brick 2def626e (W6 §5b): where this COMPLETED turn ends — what a full copy of the session is cut at.
     stampLastCompleteTurnEnd(record);
+    markForkCompactionDue(record, response.stopReason);
     // Served-truth surface (brick://07dd62c9): stamp what the harness ACTUALLY
     // served this turn (last assistant.message.model + derived effort) onto the
     // LIVE `acpx.served` block — never the desired pin. Best-effort; no-op for

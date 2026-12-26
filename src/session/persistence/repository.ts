@@ -40,6 +40,7 @@ import {
   ZstdUnavailable,
 } from "../archive/compressed.js";
 import { sessionArchiveDirFor } from "../archive/paths.js";
+import { mergeForkCompactionForPersist } from "../fork-compaction.js";
 import {
   getLoggedMessageCount,
   getOwnInlinePublished,
@@ -1491,6 +1492,7 @@ async function writeSessionRecordInternal(
         // that ran. Disk wins (not a baseline diff: the materialisation's own write re-captures the
         // baseline, so the stale copy would read as deliberate). UNCONDITIONAL, like its neighbours.
         dropStaleSleepingForPersist(record, freshPersisted);
+        mergeForkCompactionForPersist(record, freshPersisted);
         // 🛑 SAME BASELINE-DIFF PROTECTION, FOR WHO SERVED THE TURN (brick 4c272cab,
         // finding PM-1). UNCONDITIONAL — outside the `preserveLifecycle` branch above —
         // and that placement IS the fix: the write that clobbers this field is the

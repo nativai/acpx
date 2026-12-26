@@ -10,6 +10,7 @@ import type {
 } from "../../types.js";
 import { SESSION_RECORD_SCHEMA, UNKNOWN_TOP_LEVEL_FIELDS } from "../../types.js";
 import { defaultSessionEventLog } from "../event-log.js";
+import { parseForkCompaction } from "../fork-compaction.js";
 import { normalizeSessionOwnerOptions } from "../owner-options.js";
 import { normalizeRuntimeSessionId } from "../runtime-session-id.js";
 import { rememberSessionDurableOptionsBaseline } from "./durable-options-merge.js";
@@ -322,6 +323,7 @@ function parseAcpxState(raw: unknown, neverRan: boolean): SessionAcpxState | und
 
   assignBooleanTrue(state, "reset_on_next_ensure", record.reset_on_next_ensure);
   assignSleeping(state, record.sleeping, neverRan);
+  assignForkCompaction(state, record.fork_compaction);
   assignStringState(state, "current_mode_id", record.current_mode_id);
   assignStringState(state, "desired_mode_id", record.desired_mode_id);
 
@@ -868,6 +870,13 @@ function assignLastTurnProvider(state: SessionAcpxState, value: unknown): void {
  * Both fields are required: an anchor that names no subscription or no time cannot
  * hold a session anywhere, so a malformed block is dropped (= outside the window).
  */
+function assignForkCompaction(state: SessionAcpxState, value: unknown): void {
+  const compaction = parseForkCompaction(value);
+  if (compaction) {
+    state.fork_compaction = compaction;
+  }
+}
+
 // UMQ K7 — `acpx.sleeping`: kept only when well-formed, so a damaged value reads as "not sleeping"
 // (a record that does carry a real `acpSessionId` must never be mistaken for one that never ran).
 // C1.3 / R3-F1 — except on a record that NEVER RAN (`acp_session_id ""`): there a PRESENT value that is not

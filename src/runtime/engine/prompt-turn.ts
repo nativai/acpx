@@ -144,6 +144,8 @@ export async function runPromptTurn(params: {
   promptId?: string;
   /** UMQ K4 — a batch turn's layout, forwarded as `_meta["acpx/batch"]`; absent for one prompt. */
   batchMeta?: AcpxBatchMeta;
+  /** The prompt is a slash command of the harness: no per-turn context line may stand before it. */
+  bareCommand?: boolean;
   onPromptStarted?: () => Promise<void> | void;
   /**
    * brick 570d2570 (C3) — called SYNCHRONOUSLY the moment the `session/prompt` response arrives, BEFORE the
@@ -175,7 +177,7 @@ export async function runPromptTurn(params: {
     // UNDECORATED — the deliberate, safe failure direction.
     const promptPromise = params.client.prompt(params.sessionId, params.prompt, {
       messageId: params.messageId,
-      turnContext: true,
+      turnContext: params.bareCommand !== true,
       promptId: params.promptId,
       ...(params.batchMeta ? { batchMeta: params.batchMeta } : {}),
     });

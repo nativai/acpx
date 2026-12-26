@@ -642,6 +642,7 @@ const DEGRADE_REASON_KEY = "modelDegradeReason" as const;
 
 const CAPABILITY_REASON_PAIRS = [
   ["supportsSessionClear", CLEAR_REASON_KEY],
+  ["supportsSessionCompact", "sessionCompactReason"],
   ["canSetCredentialLive", CREDENTIAL_REASON_KEY],
   ["supportsModelDegrade", DEGRADE_REASON_KEY],
 ] as const;
@@ -892,6 +893,14 @@ test("the three cells retain their per-harness capability pins", () => {
       ["claude", true], // Claude Code 2.1.251 defines the `/clear` slash command
       ["codex", false], // not measured
       ["pi", false], // not measured, and fork-vs-upstream dependent
+    ],
+  );
+  assert.deepEqual(
+    rows.map((row) => [row.id, row.supportsSessionCompact] as const),
+    [
+      ["claude", true], // measured 2026-12-26, brick 0508941e
+      ["codex", false], // not measured
+      ["pi", false], // not measured
     ],
   );
   assert.deepEqual(

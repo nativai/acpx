@@ -18,6 +18,7 @@ import {
   acpxRoutesDepthMechanism,
   depthMechanismForAgentCommand,
   depthRequestUnroutableReason,
+  harnessIdForAgentCommand,
   isDepthRequestRoutable,
   isHarnessId,
   resolveEffectiveForkIndex,
@@ -70,6 +71,7 @@ import {
   forkSourceSleepingError,
   isRecordOnlyCreate,
 } from "../pod/create-plan.js";
+import { forkCompactFlagRefusal, forkCompactTextRefusal } from "../pod/fork-compact-rules.js";
 import { readStreamText } from "../pod/read-stream-text.js";
 import { admitRecordOnlyCreate } from "../pod/waiting-line.js";
 import { publicReap, type ReapReport } from "../process-tree-reap.js";
@@ -4838,10 +4840,13 @@ export async function handleSessionsCopy(
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
-  flags = withCreatedByCall(flags);
+  flags = await withForkCompaction(withCreatedByCall(flags));
   const replay = await createdByThisCall(flags);
   if (replay) {
-    await printCopyReplay(replay, command, config, { withNotice: copyAnswerCarriesNotice(flags) });
+    await printCopyReplay(replay, command, config, {
+      withNotice: copyAnswerCarriesNotice(flags),
+      compactPlanned: flags.compactAfterFirstTurn !== undefined,
+    });
     return;
   }
   if (flags.sleeping === true && !isRecordOnlyCreate()) {
@@ -4855,6 +4860,68 @@ export async function handleSessionsCopy(
   // C1.3 — in pod mode the same handler writes the record only (`runSessionCopy` → record-only) and
   // its first message (the fork notice, the prompt) goes into atrium's queue (`deliverHandoffPrompt`).
   await handleLiveSessionsCopy(explicitAgentName, flags, command, config);
+}
+
+/**
+ * `--compact` / `--compact-file`, checked and read BEFORE anything is created. ⚠️ `--created-by-call` is NOT
+ * refused: acpx's own pass-through client adds it to every copy an agent pod makes. atrium has taken that call's
+ * prompt out of the arguments, so "a by-the-way without a prompt" is checked by the client there.
+ */
+async function withForkCompaction(flags: SessionsCopyFlags): Promise<SessionsCopyFlags> {
+  const refusal = forkCompactFlagRefusal({
+    compact: flags.compact !== undefined,
+    compactFile: flags.compactFile !== undefined,
+    sleeping: flags.sleeping === true,
+    ephemeral: flags.ephemeral === true,
+    prompt:
+      flags.prompt !== undefined ||
+      flags.promptFile !== undefined ||
+      flags.createdByCall !== undefined,
+  });
+  if (refusal !== undefined) {
+    throw new InvalidArgumentError(refusal);
+  }
+  if (flags.compact === undefined && flags.compactFile === undefined) {
+    return flags;
+  }
+  const given = await readForkCompactText(flags);
+  const textRefusal = forkCompactTextRefusal(given.text, given.label);
+  if (textRefusal !== undefined) {
+    throw new InvalidArgumentError(textRefusal);
+  }
+  return { ...flags, compactAfterFirstTurn: given.text.trim() };
+}
+
+async function readForkCompactText(
+  flags: SessionsCopyFlags,
+): Promise<{ text: string; label: string }> {
+  const file = flags.compactFile;
+  if (file === undefined) {
+    return { text: flags.compact ?? "", label: "--compact" };
+  }
+  if (file.trim().length === 0) {
+    throw new InvalidArgumentError("--compact-file must not be empty");
+  }
+  if (file === "-" && flags.promptFile === "-") {
+    throw new InvalidArgumentError("--prompt-file and --compact-file cannot both read stdin");
+  }
+  const resolved = file === "-" ? "stdin" : path.resolve(process.cwd(), file);
+  const label = `--compact-file ${file === "-" ? "- (stdin)" : JSON.stringify(resolved)}`;
+  return { text: await readPromptFileSource(file, resolved, label), label };
+}
+
+/** Refused before anything exists: a harness that is not known to compact would only answer the text. */
+function assertForkCompactable(source: SessionRecord): void {
+  const harness = harnessIdForAgentCommand(source.agentCommand);
+  const capabilities = harness === undefined ? undefined : resolveHarnessCapabilities(harness);
+  if (capabilities?.supportsSessionCompact === true) {
+    return;
+  }
+  throw new InvalidArgumentError(
+    `--compact works only for a fork of a Claude session; ${source.acpxRecordId} runs ` +
+      `${capabilities?.label ?? "an agent acpx does not know"}: ` +
+      (capabilities?.sessionCompactReason ?? "acpx knows no compaction command for it"),
+  );
 }
 
 async function handleLiveSessionsCopy(
@@ -4880,6 +4947,9 @@ async function handleLiveSessionsCopy(
     resolveGlobalFlags(command, config).format,
     undefined,
     requestedCwd,
+    undefined,
+    undefined,
+    flags.compactAfterFirstTurn !== undefined,
   );
 
   // #3 Fork notice: inject a divergence-handoff as turn 1 for every non-ephemeral
@@ -4988,6 +5058,8 @@ async function handleAtriumQueuedRecordOnlyCopy(
     flags.ephemeral
       ? undefined
       : composeForkDivergenceNotice(created, source.acpxRecordId, source.seatId),
+    undefined,
+    flags.compactAfterFirstTurn !== undefined,
   );
 }
 
@@ -5082,7 +5154,7 @@ async function printCopyReplay(
   record: SessionRecord,
   command: Command,
   config: ResolvedAcpxConfig,
-  answer: { withNotice: boolean; templatePrompt?: string },
+  answer: { withNotice: boolean; templatePrompt?: string; compactPlanned?: boolean },
 ): Promise<void> {
   const globalFlags = resolveGlobalFlags(command, config);
   const source = await resolveSessionRecord(record.forkedFromSessionId ?? record.acpxRecordId);
@@ -5097,6 +5169,7 @@ async function printCopyReplay(
       ? composeForkDivergenceNotice(record, source.acpxRecordId, source.seatId)
       : undefined,
     answer.templatePrompt,
+    answer.compactPlanned,
   );
 }
 
@@ -5347,6 +5420,9 @@ async function runSessionCopy(
   const pathAgent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
   const recordOnly = isRecordOnlyCreate();
   const source = await loadCopySource(flags, requireTemplate, recordOnly);
+  if (flags.compactAfterFirstTurn !== undefined) {
+    assertForkCompactable(source);
+  }
   // A sleeping copy forks at its first wake, always the whole template: no cut to resolve now.
   const { forkAtMessageIndex, forkAtLogIndex } =
     flags.sleeping === true && !recordOnly
@@ -5425,6 +5501,7 @@ async function runSessionCopy(
       forkAtMessageIndex: flags.atIndex,
       forkAtLogIndex: flags.atLogIndex,
       forkExpectEntry: flags.expectEntry,
+      compactAfterFirstTurn: flags.compactAfterFirstTurn,
       ...copyCreateMode(flags, recordOnly),
       seatFavorite: flags.favorite,
       mcpServers: config.mcpServers,

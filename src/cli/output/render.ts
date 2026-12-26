@@ -538,6 +538,18 @@ export function printFirstTurnNotQueued(
   );
 }
 
+function compactPlannedJson(planned: boolean | undefined): { compactPlanned?: "after-first-turn" } {
+  return planned ? { compactPlanned: "after-first-turn" } : {};
+}
+
+function noteCompactPlanned(planned: boolean | undefined): void {
+  if (planned) {
+    process.stderr.write(
+      "[acpx] compaction planned: the fork compacts itself after its first turn\n",
+    );
+  }
+}
+
 export function printCopiedSessionByFormat(
   record: SessionRecord,
   source: SessionRecord,
@@ -548,6 +560,8 @@ export function printCopiedSessionByFormat(
   forkNotice?: string,
   /** C1.3 — a `--from-template` create whose first turn atrium queues: the stored auto-prompt. */
   templatePrompt?: string,
+  /** `--compact`: from the flags, never from the record, so a replay answers as the first call did. */
+  compactPlanned?: boolean,
 ): void {
   const subscriptionSelection = consumeAutoSubscriptionSelection();
   if (
@@ -574,6 +588,7 @@ export function printCopiedSessionByFormat(
       ...(subscriptionSelection ? { subscriptionSelection } : {}),
       ...sleepingJson(record, forkNotice, templatePrompt),
       ...firstTurn,
+      ...compactPlannedJson(compactPlanned),
     })
   ) {
     return;
@@ -585,6 +600,7 @@ export function printCopiedSessionByFormat(
   }
 
   process.stdout.write(`${record.acpxRecordId}\n`);
+  noteCompactPlanned(compactPlanned);
   // ⚠️ THE CLI MUST SAY WHERE THE FORK ACTUALLY LANDED. Recording the effective
   // index without printing it leaves the user reading the number they typed
   // (WS-core's acceptance condition on 276594c2: the honesty is end-to-end, not

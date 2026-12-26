@@ -364,6 +364,11 @@ function buildImportedRecord(
   // session and are not carried into it, as a fork's are not (the sub-HoD's call on the contract's silence).
   delete imported[UNKNOWN_TOP_LEVEL_FIELDS];
   withoutArchivedSeatAndLineage(imported);
+  // An import is no fork that still has its first turn before it: the pending compaction stays behind.
+  if (imported.acpx?.fork_compaction) {
+    const { fork_compaction: _pending, ...acpx } = imported.acpx;
+    imported.acpx = acpx;
+  }
   return { ...imported, ...freshImportSeat() };
 }
 

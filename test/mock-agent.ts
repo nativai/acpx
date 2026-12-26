@@ -2150,6 +2150,17 @@ class MockAgent implements Agent {
       text = noticeEnd >= 0 ? text.slice(noticeEnd + 2) : "";
     }
 
+    // brick 5d9051df — a compaction the test can hold open or fail: `/compact … [hold:<file>]`, `/compact … [fail]`.
+    if (text.startsWith("/compact ")) {
+      const hold = /\[hold:([^\]]+)\]/u.exec(text)?.[1];
+      if (hold !== undefined) {
+        await holdUntilFile(hold, signal);
+      }
+      if (text.includes("[fail]")) {
+        throw new Error("mock compaction failed");
+      }
+      return "Compacting...\n\nCompacting completed.";
+    }
     if (text.startsWith("echo ")) {
       return text.slice("echo ".length);
     }

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PASS_THROUGH_DEADLINE_MS, type UnknownAdvice } from "./call-home.js";
 import { COMMAND_TABLE, PASS_THROUGH_INHERIT, type CommandClass } from "./command-classes.js";
+import { forkCompactFlagRefusal, forkCompactTextRefusal } from "./fork-compact-rules.js";
 import { resolvedPath } from "./placement.js";
 
 /**
@@ -42,10 +43,13 @@ export const OS_SHARED_ROOTS: readonly string[] = Object.freeze(["/workspace", "
  *  - `path`: the control pod (or the successor) reads it BY PATH. The path is made absolute against the
  *    caller's cwd (a relative one would resolve against the server's `/workspace`), its REAL path
  *    (symlinks followed) must lie under `roots`, and it is refused as `reason` otherwise — a pod-local
- *    path is a dead pointer (F-3).
+ *    path is a dead pointer (F-3);
+ *  - `inline`: the caller's pod reads it and its text travels as the VALUE of another flag (`as`). For a second
+ *    file beside `--prompt-file`: there is only one stdin.
  */
 export type PathRule =
   | { carry: "stdin" }
+  | { carry: "inline"; as: string }
   | {
       carry: "path";
       roots: readonly string[];
@@ -54,7 +58,10 @@ export type PathRule =
       skip?: (value: string) => boolean;
     };
 
-const OS_RULE: PathRule = {
+/** An operand has no flag to be renamed to, so `inline` is for flags only. */
+type OperandRule = Exclude<PathRule, { carry: "inline" }>;
+
+const OS_RULE: OperandRule = {
   carry: "path",
   roots: OS_SHARED_ROOTS,
   reason: "os_not_shared",
@@ -64,6 +71,7 @@ const OS_RULE: PathRule = {
 /** File-valued VALUE flags, by flag. `--prompt-file -` already means "the caller's stdin". */
 export const PATH_FLAG_RULES: Readonly<Record<string, PathRule>> = Object.freeze({
   "--prompt-file": { carry: "stdin" },
+  "--compact-file": { carry: "inline", as: "--compact" },
   "--brief": { carry: "path", roots: BRIEF_SHARED_ROOTS, reason: "brief_not_shared" },
   "--os": OS_RULE,
   /**
@@ -81,7 +89,7 @@ export const PATH_FLAG_RULES: Readonly<Record<string, PathRule>> = Object.freeze
  * OS root path. The discovery test in `test/pod-pass-through.test.ts` walks commander's registered
  * operands, so a NEW file-valued operand fails it until it is listed here or in its exemptions.
  */
-export const PATH_OPERAND_RULES: Readonly<Record<string, Readonly<Record<number, PathRule>>>> =
+export const PATH_OPERAND_RULES: Readonly<Record<string, Readonly<Record<number, OperandRule>>>> =
   Object.freeze({
     "sessions import": { 0: { carry: "stdin" } },
     "sessions set-os": { 1: OS_RULE },
@@ -169,7 +177,11 @@ export type PassThroughCall = {
   body: Record<string, unknown>;
 };
 
-type RewriteState = { stdin: Buffer | undefined; stdinFromCaller: boolean };
+type RewriteState = {
+  stdin: Buffer | undefined;
+  /** The caller's stdin was read for some argument: a second one cannot have it, and a retry needs it again. */
+  stdinFromCaller: boolean;
+};
 
 function matchFlag(
   token: string,
@@ -186,9 +198,12 @@ function matchFlag(
   return undefined;
 }
 
-/** The bytes a stdin-carried file argument stands for, read in the CALLER's pod. */
-function loadStdin(value: string, input: PassThroughInput): Buffer {
+/** The bytes a file argument stands for, read in the CALLER's pod. */
+function loadStdin(value: string, state: RewriteState, input: PassThroughInput): Buffer {
   const label = value === "-" ? "stdin" : value;
+  if (value === "-" && state.stdinFromCaller) {
+    throw new PassThroughUsageError("two arguments cannot both read stdin");
+  }
   let bytes: Buffer;
   try {
     bytes = value === "-" ? input.readStdin() : input.readFile(path.resolve(input.cwd, value));
@@ -200,12 +215,13 @@ function loadStdin(value: string, input: PassThroughInput): Buffer {
       `${label} is ${bytes.length} bytes; the pass-through carries at most ${MAX_STDIN_BYTES}`,
     );
   }
+  state.stdinFromCaller ||= value === "-";
   return bytes;
 }
 
 /** One file-valued argument's replacement value. */
 function carry(
-  rule: PathRule,
+  rule: OperandRule,
   label: string,
   value: string,
   state: RewriteState,
@@ -217,8 +233,7 @@ function carry(
         "more than one argument names a file the pass-through would carry as stdin; only one can travel",
       );
     }
-    state.stdin = loadStdin(value, input);
-    state.stdinFromCaller = value === "-";
+    state.stdin = loadStdin(value, state, input);
     return "-";
   }
   if (rule.skip?.(value)) {
@@ -241,7 +256,7 @@ function terminatorIndex(args: readonly string[]): number {
 }
 
 /** The operand rules that apply to THIS command, by the operand's index in the argv. */
-function operandRulesAt(input: PassThroughInput): Map<number, { rule: PathRule; n: number }> {
+function operandRulesAt(input: PassThroughInput): Map<number, { rule: OperandRule; n: number }> {
   const rules = PATH_OPERAND_RULES[input.commandPath] ?? {};
   return new Map(
     (input.operandIndexes ?? []).flatMap((at, n) => {
@@ -253,6 +268,20 @@ function operandRulesAt(input: PassThroughInput): Map<number, { rule: PathRule; 
 
 type Rewrite = { tokens: string[]; consumed: number };
 
+function inlineText(
+  flag: string,
+  value: string,
+  state: RewriteState,
+  input: PassThroughInput,
+): string {
+  const text = loadStdin(value, state, input).toString("utf8");
+  const refusal = forkCompactTextRefusal(text, `${flag} ${value}`);
+  if (refusal !== undefined) {
+    throw new PassThroughUsageError(refusal);
+  }
+  return text;
+}
+
 /** A flag token with its value (`--f v` or `--f=v`) → its replacement tokens, else undefined. */
 function rewriteFlag(input: PassThroughInput, state: RewriteState, i: number): Rewrite | undefined {
   const hit = matchFlag(input.argv[i] ?? "", PATH_FLAG_RULES);
@@ -260,10 +289,19 @@ function rewriteFlag(input: PassThroughInput, state: RewriteState, i: number): R
   if (hit === undefined || value === undefined) {
     return undefined;
   }
-  const replaced = carry(hit.rule, hit.flag, value, state, input);
+  if (hit.rule.carry === "inline") {
+    // ONE token: a text that starts with `-` stays this flag's value.
+    const token = `${hit.rule.as}=${inlineText(hit.flag, value, state, input)}`;
+    return { tokens: [token], consumed: hit.inline === undefined ? 1 : 0 };
+  }
+  return carriedFlag(hit, carry(hit.rule, hit.flag, value, state, input));
+}
+
+/** The flag with its replaced value, in the form it was given in. */
+function carriedFlag(hit: { flag: string; inline?: string }, value: string): Rewrite {
   return hit.inline === undefined
-    ? { tokens: [hit.flag, replaced], consumed: 1 }
-    : { tokens: [`${hit.flag}=${replaced}`], consumed: 0 };
+    ? { tokens: [hit.flag, value], consumed: 1 }
+    : { tokens: [`${hit.flag}=${value}`], consumed: 0 };
 }
 
 /** What argv token `i` becomes, and how many further tokens (a flag's value) it consumed. */
@@ -454,7 +492,35 @@ function adviceFor(
   };
 }
 
+function hasFlag(argv: readonly string[], flag: string): boolean {
+  return argv
+    .slice(0, terminatorIndex(argv))
+    .some((token) => token === flag || token.startsWith(`${flag}=`));
+}
+
+/**
+ * `sessions copy --compact`: the flag rules, asked HERE as well as on the control pod, because atrium takes the
+ * prompt out of the arguments and this client turns `--compact-file` into `--compact` before the call is run.
+ */
+function refuseForkCompactFlags(input: PassThroughInput): void {
+  if (input.commandPath !== "sessions copy") {
+    return;
+  }
+  const has = (flag: string): boolean => hasFlag(input.argv, flag);
+  const refusal = forkCompactFlagRefusal({
+    compact: has("--compact"),
+    compactFile: has("--compact-file"),
+    sleeping: has("--sleeping"),
+    ephemeral: has("--ephemeral"),
+    prompt: has("--prompt") || has("--prompt-file"),
+  });
+  if (refusal !== undefined) {
+    throw new PassThroughUsageError(refusal);
+  }
+}
+
 export function buildPassThroughCall(input: PassThroughInput): PassThroughCall {
+  refuseForkCompactFlags(input);
   const rewritten = rewriteFileArguments(input);
   const dedupes =
     input.commandClass === "create" && RECORD_ID_CREATE_PATHS.includes(input.commandPath);

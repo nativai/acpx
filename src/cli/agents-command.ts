@@ -124,6 +124,8 @@ function renderDetail(capability: HarnessCapabilities): string {
     // `test/permission-short-circuit.test.ts` pins all three labels + the token.
     `  session clear:    ${capability.supportsSessionClear}\n` +
     whyNot("clear why-not:   ", capability.sessionClearReason) +
+    `  session compact:  ${capability.supportsSessionCompact}\n` +
+    whyNot("compact why-not: ", capability.sessionCompactReason) +
     `  credential live:  ${capability.canSetCredentialLive}\n` +
     whyNot("cred. why-not:   ", capability.credentialLiveReason) +
     `  model degrade:    ${capability.supportsModelDegrade}\n` +

@@ -69,6 +69,7 @@ import type { SessionAcpxState } from "../../types.js";
 export const PERSISTED_ACPX_SENTINEL = {
   // UMQ K7 — nested `fork.from` needs its own sentinel (the compiler only forces top-level keys).
   sleeping: { since: "2026-09-10T00:00:13.000Z", fork: { from: "sentinel-sleeping-fork-from" } },
+  fork_compaction: { keep: "sentinel-fork-compaction-keep", due: true },
   reset_on_next_ensure: true,
   current_mode_id: "sentinel-current-mode",
   desired_mode_id: "sentinel-desired-mode",
