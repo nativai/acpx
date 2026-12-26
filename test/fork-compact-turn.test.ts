@@ -126,8 +126,8 @@ test("the compaction follows the first turn, as a bare command with the whole te
     for (const fact of ["is a FORK", seat, rig.id, SOURCE, "first message after the fork notice"]) {
       assert.ok(compact.text.includes(fact), `the fixed sentences do not name ${fact}`);
     }
-    // The seat has no name of its own, so acpx puts a line before every ordinary turn's prompt. Before the
-    // command it would turn it into plain text. The two neighbours are the control: they do carry it.
+    // The seat has no name of its own, so acpx puts a line before every ordinary turn's prompt. The compaction
+    // goes out without one. The two neighbours are the control: they do carry it.
     assert.match(first.turnContext ?? "", /SEAT-UNNAMED/u);
     assert.match(second.turnContext ?? "", /SEAT-UNNAMED/u);
     assert.equal(compact.turnContext, undefined);
@@ -196,7 +196,7 @@ test("after a Stop on the first turn nothing runs unasked; the next normal turn 
   }
 });
 
-// ─── an owner that dies, a compaction that fails or is stopped ──────────────────────────────────
+// ─── an owner that dies, a compaction that is stopped (one that fails: `fork-compact-te.test.ts`) ───
 
 test("owner gone after the first turn: the next owner compacts before it takes the waiting message", async () => {
   const rig = await forkRig({ keep: "k", due: true });
@@ -224,20 +224,6 @@ test("owner killed during the compaction: the fork answers, and there is no seco
   } finally {
     await finish(rig);
     fs.rmSync(f.root, { recursive: true, force: true });
-  }
-});
-
-test("a compaction that fails leaves a fork that answers, and is not tried again", async () => {
-  const rig = await forkRig({ keep: "x [fail]" });
-  try {
-    assert.equal((await prompt(rig, "echo first")).code, 0);
-    await until("the compaction", () => order(rig).length === 2);
-    const next = await prompt(rig, "echo after");
-    assert.equal(next.code, 0, next.stderr);
-    assert.match(next.stdout, /after/u);
-    assert.deepEqual(order(rig), ["echo first", "/compact", "echo after"]);
-  } finally {
-    await finish(rig);
   }
 });
 

@@ -870,13 +870,6 @@ function assignLastTurnProvider(state: SessionAcpxState, value: unknown): void {
  * Both fields are required: an anchor that names no subscription or no time cannot
  * hold a session anywhere, so a malformed block is dropped (= outside the window).
  */
-function assignForkCompaction(state: SessionAcpxState, value: unknown): void {
-  const compaction = parseForkCompaction(value);
-  if (compaction) {
-    state.fork_compaction = compaction;
-  }
-}
-
 // UMQ K7 — `acpx.sleeping`: kept only when well-formed, so a damaged value reads as "not sleeping"
 // (a record that does carry a real `acpSessionId` must never be mistaken for one that never ran).
 // C1.3 / R3-F1 — except on a record that NEVER RAN (`acp_session_id ""`): there a PRESENT value that is not
@@ -889,6 +882,13 @@ function assignSleeping(state: SessionAcpxState, value: unknown, neverRan: boole
     state.sleeping = sleeping;
   } else if (neverRan && value !== undefined) {
     state.sleeping = damagedSleepingPlan(value);
+  }
+}
+
+function assignForkCompaction(state: SessionAcpxState, value: unknown): void {
+  const compaction = parseForkCompaction(value);
+  if (compaction) {
+    state.fork_compaction = compaction;
   }
 }
 

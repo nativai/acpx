@@ -720,7 +720,8 @@ Closing your OWN session (run from inside it, e.g. --seat "$ACPX_SEAT_URL"):
     .option(
       "--compact <keep>",
       "Shrink the fork's copied memory once, right after its first turn: that turn runs with the full memory, " +
-        "then the fork is compacted and keeps what <keep> says (and that it is a fork). It costs one extra model " +
+        "then the fork is compacted and keeps what <keep> says (and that it is a fork); what <keep> does not name " +
+        "is lost, so name every topic the fork will need. It costs one extra model " +
         "call and pays off only if the fork goes on for several turns. A first turn that fails or is stopped does " +
         "not count; the next one that ends normally does. Claude only; refused for Codex and Pi, with --sleeping, " +
         "and on --ephemeral without a prompt. At most 64 KiB",
