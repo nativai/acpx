@@ -177,7 +177,7 @@ export async function runPromptTurn(params: {
     // UNDECORATED — the deliberate, safe failure direction.
     const promptPromise = params.client.prompt(params.sessionId, params.prompt, {
       messageId: params.messageId,
-      turnContext: params.bareCommand !== true,
+      ...(params.bareCommand ? {} : { turnContext: true }),
       promptId: params.promptId,
       ...(params.batchMeta ? { batchMeta: params.batchMeta } : {}),
     });
