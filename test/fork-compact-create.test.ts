@@ -221,6 +221,58 @@ test("SECURITY: on the control pod --compact-file opens no path, whatever it nam
   assert.deepEqual(forksOf(box.f), []);
 });
 
+test("SECURITY: neither the command line nor the process's environment moves the place --compact-file is judged by", async () => {
+  const box = claudeBox();
+  const { root } = box.f;
+  const dir = path.join(root, "private");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "secret"), "THE-SECRET");
+  fs.writeFileSync(path.join(dir, ".acpxrc.json"), JSON.stringify({ defaultAgent: "claude" }));
+  const pid1 = path.join(root, "pid1");
+  fs.writeFileSync(pid1, "ACPX_OWNER_PLACEMENT=pod\0");
+  const standIn = { ACPX_POD_TEST_PID1_ENVIRON: pid1 };
+  const line = (cwd: string, verb: string, file: string): string[] => {
+    const global = ["--agent", box.agent, "--cwd", cwd, "--approve-all", "--format", "json"];
+    const own = ["sessions", verb, "--from", SOURCE_ID, ...passedThrough, "--compact-file", file];
+    return [...global, ...own];
+  };
+  const work = path.join(root, "work");
+  const absolute = path.join(dir, "secret");
+  const calls: Array<[string, string[], NodeJS.ProcessEnv]> = [
+    ["the alias `fork`", line(work, "fork", absolute), podEnv(box.f)],
+    ["--cwd beside the file", line(dir, "copy", "secret"), podEnv(box.f)],
+    // The switch is a fact of the POD: a process that lacks it, or says something else, is still in pod mode.
+    [
+      "the switch gone from the process",
+      line(work, "copy", absolute),
+      podEnv(box.f, { ...standIn, ACPX_OWNER_PLACEMENT: undefined }),
+    ],
+    [
+      "the switch turned off in the process",
+      line(work, "copy", absolute),
+      podEnv(box.f, { ...standIn, ACPX_OWNER_PLACEMENT: "off" }),
+    ],
+  ];
+  const runs = await Promise.all(calls.map(([, args, env]) => runCli(args, env, root)));
+  for (const [i, [label]] of calls.entries()) {
+    const said = `${runs[i].stdout}${runs[i].stderr}`;
+    assert.equal(runs[i].code, 2, `${label}: ${said}`);
+    assert.match(said, /no file by its path on the control pod/u, label);
+    assert.doesNotMatch(said, /THE-SECRET/u, label);
+  }
+  assert.deepEqual(forksOf(box.f), []);
+});
+
+test("SECURITY: --compact with the record id of another session is refused, and that record keeps its bytes", async () => {
+  const box = claudeBox();
+  const before = box.sourceFiles.map(sha256);
+  const args = ["--record-id", SOURCE_ID, "--created-by-call", CALL_ID, "--compact", "PLANTED"];
+  const run = await copy(box, args);
+  assert.notEqual(run.code, 0, run.stdout);
+  assert.deepEqual(box.sourceFiles.map(sha256), before);
+  assert.deepEqual(forksOf(box.f), []);
+});
+
 test("without pod mode a path is read as before, relative to the caller's directory, and the fork compacts with its text", async () => {
   const box = claudeBox();
   const { f } = box;
