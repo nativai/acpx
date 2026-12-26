@@ -1718,6 +1718,20 @@ class MockAgent implements Agent {
       throw weeklyLimitError(limited[1] === "weekly-limited-on");
     }
 
+    // brick 5d9051df — a fork's compaction refused by the harness: `/compact … [reject]` with a plain error,
+    // `/compact … [limited-on <dir>]` with the weekly limit on the adapter whose CLAUDE_CONFIG_DIR ends with `<dir>`.
+    if (text.startsWith("/compact ")) {
+      const limitedOn = /\[limited-on (\S+)\]/u.exec(text)?.[1];
+      const limitedHere =
+        limitedOn !== undefined && (process.env.CLAUDE_CONFIG_DIR ?? "").endsWith(limitedOn);
+      if (limitedHere || text.includes("[reject]")) {
+        if (session.pendingPrompt === promptAbort) {
+          session.pendingPrompt = undefined;
+        }
+        throw limitedHere ? weeklyLimitError(true) : new RequestError(-32603, "compaction refused");
+      }
+    }
+
     // brick 744f5d4e — `limited-then-error-on <dir>`: refused by the weekly limit on the adapter whose
     // CLAUDE_CONFIG_DIR ends with `<dir>`, and failed with a plain (not failover-classified) -32603 on
     // every other one: failover runs, and its retry really fails.
@@ -2151,6 +2165,7 @@ class MockAgent implements Agent {
     }
 
     // brick 5d9051df — a compaction the test can hold open or fail: `/compact … [hold:<file>]`, `/compact … [fail]`.
+    // `[fail]` is answered as text with `end_turn`; a compaction whose TURN fails is `[reject]` / `[limited-on <dir>]`, above.
     if (text.startsWith("/compact ")) {
       const hold = /\[hold:([^\]]+)\]/u.exec(text)?.[1];
       if (hold !== undefined) {

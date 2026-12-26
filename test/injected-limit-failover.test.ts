@@ -987,3 +987,65 @@ test("NEGATIVE: a MAIN turn exhausted on siblings whose window names a reset —
     }
   });
 });
+
+// ─── brick 5d9051df: a fork's own compaction around an account switch ───────────────────────────
+
+/** Written while no owner lives, as the create does it: a running owner saves its own, older copy over it. */
+async function planCompaction(rig: Rig, id: string, keep: string): Promise<void> {
+  const recovered = await rig.cli(["claude", "sessions", "recover", id]);
+  assert.equal(recovered.code, 0, recovered.stderr);
+  const file = sessionFile(rig, id, ".json");
+  const record = JSON.parse(await fs.readFile(file, "utf8")) as { acpx: Record<string, unknown> };
+  record.acpx.fork_compaction = { keep };
+  await fs.writeFile(file, JSON.stringify(record));
+}
+
+const ask = (rig: Rig, id: string, text: string): Promise<CliRunResult> =>
+  rig.cli(["--approve-all", "claude", "prompt", "--session-id", id, text]);
+
+/** The prompts sent after the warm-up turn, the compaction shortened to its command. */
+async function sentAfterWarmUp(rig: Rig, id: string): Promise<string[]> {
+  const texts = (await readFrames(rig, id))
+    .filter((frame) => frame.method === "session/prompt")
+    .map((frame) => ((frame.params?.prompt ?? []) as Array<{ text?: string }>).at(-1)?.text ?? "");
+  return texts.slice(1).map((text) => (text.startsWith("/compact ") ? "/compact" : text));
+}
+
+test("fork compaction: the first turn switches the account, and the next owner compacts once before the next message", async () => {
+  await withRig(HEALTHY_TARGET, async (rig) => {
+    const id = await newSessionOnDefault(rig);
+    await planCompaction(rig, id, "k");
+    const first = await ask(rig, id, "weekly-limited-on /dflt first");
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal((await readRecord(rig, id)).acpx?.session_options?.profile, "target");
+    assert.equal((await ask(rig, id, "echo next")).code, 0);
+    assert.equal((await ask(rig, id, "echo last")).code, 0);
+    const sent = await sentAfterWarmUp(rig, id);
+    assert.deepEqual(
+      sent.slice(-3),
+      ["/compact", "echo next", "echo last"],
+      await diagnose(rig, id),
+    );
+    assert.equal(sent.filter((text) => text === "/compact").length, 1);
+  });
+});
+
+test("fork compaction: a limit during the compaction switches the account, and it completes once", async () => {
+  await withRig(HEALTHY_TARGET, async (rig) => {
+    const id = await newSessionOnDefault(rig);
+    await planCompaction(rig, id, "k [limited-on /dflt]");
+    assert.equal((await ask(rig, id, "echo first")).code, 0);
+    await waitFor(
+      async () =>
+        (await readRecord(rig, id)).acpx?.session_options?.profile === "target" ? true : undefined,
+      "the switch",
+      async () => await diagnose(rig, id),
+    );
+    assert.equal((await ask(rig, id, "echo next")).code, 0);
+    assert.equal((await ask(rig, id, "echo last")).code, 0);
+    const stream = await readText(sessionFile(rig, id, ".stream.ndjson"));
+    assert.equal(stream.split("Compacting completed.").length - 1, 1, await diagnose(rig, id));
+    assert.deepEqual((await sentAfterWarmUp(rig, id)).slice(-2), ["echo next", "echo last"]);
+    assert.doesNotMatch(await readText(sessionFile(rig, id, ".json")), /fork_compaction/u);
+  });
+});
