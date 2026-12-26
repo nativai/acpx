@@ -729,7 +729,7 @@ Closing your OWN session (run from inside it, e.g. --seat "$ACPX_SEAT_URL"):
     .option(
       "--compact-file <path>",
       "Like --compact, with the text read from a file (use - for stdin). A relative path resolves against the " +
-        "directory you run acpx in, not --cwd",
+        "directory you run acpx in, not --cwd. In a shell of the control pod only - works: --compact-file - < <file>",
     )
     // UMQ K7 (CONCEPTION §6.1) — hidden: atrium's automated starts only (ACPX_ADMISSION_CLASS=automation).
     .addOption(new Option("--sleeping").hideHelp())

@@ -4892,6 +4892,28 @@ async function withForkCompaction(flags: SessionsCopyFlags): Promise<SessionsCop
   return { ...flags, compactAfterFirstTurn: given.text.trim() };
 }
 
+/**
+ * ⚠️ ON THE CONTROL POD NO FILE IS READ BY NAME (Identity, brick 7d6c0cca). An agent can send atrium's
+ * `/api/acpx/call` by hand, so a path here is a path an AGENT chose, read with the control pod's rights; the text
+ * would land in the fork's record, which every agent can read. acpx's own client never sends one: it reads the
+ * file in the caller's pod. The PLACE decides, never a flag of the call, and the refusal comes before the path is
+ * touched and does not name it, so it cannot tell whether a file is there. Held by `test/fork-compact-create.test.ts`.
+ */
+function refuseForkCompactFile(file: string, promptFile: string | undefined): void {
+  if (file !== "-" && isRecordOnlyCreate()) {
+    throw new InvalidArgumentError(
+      "--compact-file reads no file by its path on the control pod. " +
+        "Give the text itself: `--compact-file - < <file>`, or --compact <keep>",
+    );
+  }
+  if (file.trim().length === 0) {
+    throw new InvalidArgumentError("--compact-file must not be empty");
+  }
+  if (file === "-" && promptFile === "-") {
+    throw new InvalidArgumentError("--prompt-file and --compact-file cannot both read stdin");
+  }
+}
+
 async function readForkCompactText(
   flags: SessionsCopyFlags,
 ): Promise<{ text: string; label: string }> {
@@ -4899,12 +4921,7 @@ async function readForkCompactText(
   if (file === undefined) {
     return { text: flags.compact ?? "", label: "--compact" };
   }
-  if (file.trim().length === 0) {
-    throw new InvalidArgumentError("--compact-file must not be empty");
-  }
-  if (file === "-" && flags.promptFile === "-") {
-    throw new InvalidArgumentError("--prompt-file and --compact-file cannot both read stdin");
-  }
+  refuseForkCompactFile(file, flags.promptFile);
   const resolved = file === "-" ? "stdin" : path.resolve(process.cwd(), file);
   const label = `--compact-file ${file === "-" ? "- (stdin)" : JSON.stringify(resolved)}`;
   return { text: await readPromptFileSource(file, resolved, label), label };

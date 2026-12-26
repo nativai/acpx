@@ -1,5 +1,6 @@
 import "./install-owner-reaper.js";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -17,6 +18,7 @@ import {
   createdRecordIds,
   type Fixture,
   makeBox,
+  operations,
   readRecord,
   type Run,
   runCli,
@@ -169,12 +171,85 @@ test("passed through from an agent pod (--created-by-call): the same record, and
   assert.deepEqual(compactionOf(byway.f, RECORD_ID), { keep: KEEP });
 });
 
-test("--compact-file: a file relative to the caller's directory, and stdin", async () => {
+test("SECURITY: on the control pod --compact-file opens no path, whatever it names, and the answer never says whether it exists", async () => {
   const box = claudeBox();
-  fs.writeFileSync(path.join(box.f.root, "keep.md"), `${KEEP}\n`);
-  const file = await copy(box, [...passedThrough, "--compact-file", "keep.md"]);
-  assert.equal(file.code, 0, file.stderr);
-  assert.deepEqual(compactionOf(box.f, RECORD_ID), { keep: KEEP });
+  const root = box.f.root;
+  fs.writeFileSync(path.join(root, "secret"), "THE-SECRET");
+  fs.writeFileSync(path.join(root, "x-"), "THE-SECRET");
+  fs.symlinkSync(path.join(root, "secret"), path.join(root, "link"));
+  // Opening a FIFO nobody writes to blocks until `runCli` kills the process: a refusal shows it was not opened.
+  const fifo = path.join(root, "fifo");
+  assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
+  const named = [
+    "secret",
+    path.join(root, "secret"),
+    "gone",
+    "link",
+    "x-",
+    "./-",
+    " -",
+    fifo,
+    root,
+  ];
+  const forms = [
+    ...named.map((file) => ["--compact-file", file]),
+    [`--compact-file=${fifo}`],
+    ["--compact-file", "-", "--compact-file", fifo],
+    ["--compact-file", "/dev/stdin"],
+    ["--compact-file", "/proc/self/fd/0"],
+    ["--compact-file", "/dev/fd/0"],
+  ];
+  // As atrium runs a passed-through call, and as somebody in a shell of the control pod: the place decides.
+  const calls = [passedThrough, ["--prompt", "p"]].flatMap((caller) =>
+    forms.map((form) => caller.concat(form)),
+  );
+  const runs = await Promise.all(calls.map((args) => copy(box, args, { stdin: "from stdin" })));
+  for (const [i, run] of runs.entries()) {
+    const label = calls[i].join(" ");
+    assert.equal(run.code, 2, `${label}: ${run.stdout}${run.stderr}`);
+    assert.equal(run.stdout, runs[0].stdout, `${label}: every path gets the same answer`);
+    assert.doesNotMatch(
+      `${run.stdout}${run.stderr}`,
+      /THE-SECRET|ENOENT|EISDIR|from stdin/u,
+      label,
+    );
+  }
+  assert.match(
+    runs[0].stdout,
+    /no file by its path on the control pod.*--compact-file - < <file>/u,
+  );
+  assert.deepEqual(forksOf(box.f), []);
+});
+
+test("without pod mode a path is read as before, relative to the caller's directory, and the fork compacts with its text", async () => {
+  const box = claudeBox();
+  const { f } = box;
+  fs.writeFileSync(path.join(f.root, "keep.md"), `${KEEP}\n`);
+  const gone = await copy(box, ["--compact-file", "gone.md"], { env: f.env });
+  assert.equal(gone.code, 2, gone.stderr);
+  assert.match(gone.stdout.replaceAll('\\"', '"'), /gone\.md" cannot be read \(ENOENT\)/u);
+  assert.deepEqual(forksOf(f), []);
+  const run = await copy(box, ["--compact-file", "keep.md", "--prompt", "echo task"], {
+    env: f.env,
+  });
+  assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+  const id = String(answer(run).acpxRecordId);
+  try {
+    const sent = (): string | undefined =>
+      operations(f)
+        .filter((op) => op.method === "session/prompt")
+        .map((op) => String(op.text))
+        .find((text) => text.startsWith("/compact "));
+    for (let i = 0; i < 1200 && sent() === undefined; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(sent()?.endsWith(`Besides that, keep: ${KEEP}`), sent());
+  } finally {
+    await runCli(["--agent", box.agent, "sessions", "close", "--session-id", id], f.env, f.root);
+  }
+});
+
+test("--compact-file - on the control pod reads what the caller pipes in", async () => {
   const piped = claudeBox();
   const stdin = await copy(piped, [...passedThrough, "--compact-file", "-"], { stdin: KEEP });
   assert.equal(stdin.code, 0, stdin.stderr);
@@ -188,7 +263,6 @@ test("every refusal is exit 2, names its reason, and leaves no record behind", a
     [["--compact", ""], /--compact must not be empty/u],
     [["--compact", " \n"], /--compact must not be empty/u],
     [["--compact-file", "-"], /--compact-file - \(stdin\) must not be empty/u],
-    [["--compact-file", "gone.md"], /gone\.md" cannot be read \(ENOENT\)/u],
     [["--compact", "a", "--compact-file", "b"], /only one of --compact or --compact-file/u],
     [["--compact-file", "-", "--prompt-file", "-"], /cannot both read stdin/u],
     [["--compact", "é".repeat(FORK_COMPACT_MAX_BYTES / 2 + 1)], /65538 bytes; at most 65536/u],
