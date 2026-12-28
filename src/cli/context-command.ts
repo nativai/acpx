@@ -2,7 +2,7 @@
  * `acpx context` — how full is this session's context, where does its alarm ring, and where
  * does its harness auto-compact (brick 4f3fa88c, Daniel's item D). `--alarm <n|0|default>`
  * sets the SEAT's level: a successor in the seat inherits it; `0` turns the alarm off;
- * `default` restores 90.
+ * `default` restores the default: 90 % of the window, at the latest at 600,000 tokens.
  *
  * With no address it reads the CALLER's own session (`$ACPX_SESSION_URL`), so an agent asked
  * "how full is your context?" needs no id.
@@ -75,6 +75,7 @@ export function sessionContextJson(report: SessionContextReport): Record<string,
       levelPct: alarm.levelPct,
       default: !alarm.explicit,
       atTokens: alarm.atTokens ?? null,
+      heldAtMax: alarm.heldAtMax,
       pastCompaction: alarm.pastCompaction,
     },
   };
@@ -150,7 +151,7 @@ export function registerContextCommand(parent: Command, config: ResolvedAcpxConf
     )
     .option(
       "--alarm <level>",
-      "Set the SEAT's context alarm: a percentage 0-100 (0 = off) or `default` (90)",
+      "Set the SEAT's context alarm: a percentage 0-100 (0 = off) or `default` (90 % of the window, at the latest at 600,000 tokens)",
     );
   addSessionNameOption(contextCommand);
   addSeatSelectorOption(contextCommand);

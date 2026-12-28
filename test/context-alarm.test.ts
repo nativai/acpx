@@ -59,10 +59,103 @@ const fill = (used: number, window: number, compactAt?: number): ContextFill => 
 
 // ─── B · the level, the runway, the compaction point ─────────────────────────
 
-test("1M Claude: the default IS Daniel's 90 % (compaction at 967,000 is far enough)", () => {
+test("726c6705 — 1M Claude: the default speaks at 600,000, not at 90 % (900,000)", () => {
   const alarm = resolveContextAlarm(undefined, fill(0, 1_000_000, 967_000));
-  assert.equal(alarm.atTokens, 900_000);
+  assert.equal(alarm.atTokens, 600_000);
+  assert.equal(alarm.heldAtMax, true);
   assert.equal(alarm.movedForRunway, false);
+  assert.equal(alarm.levelPct, 90, "the level a reader knows keeps its meaning");
+});
+
+test("726c6705 — a level the seat set itself is honoured as given: 90 on 1M is 900,000", () => {
+  const alarm = resolveContextAlarm(90, fill(0, 1_000_000, 967_000));
+  assert.equal(alarm.atTokens, 900_000);
+  assert.equal(alarm.heldAtMax, false);
+  assert.equal(resolveContextAlarm(70, fill(0, 1_000_000, 967_000)).atTokens, 700_000);
+  assert.equal(
+    formatContextLine(fill(0, 1_000_000, 967_000), alarm),
+    "0 / 1,000,000 tokens (0.0 %) · alarm 90 % at 900,000 · auto-compaction at 967,000",
+  );
+});
+
+test("726c6705 — windows of 400,000 and less: the default speaks where it did before", () => {
+  const rows: [window: number, compactAt: number | undefined, at: number][] = [
+    [400_000, 380_000, 340_000],
+    [400_000, undefined, 360_000],
+    [200_000, 167_000, 147_000],
+    [200_000, undefined, 180_000],
+    [128_000, 111_616, 98_816],
+  ];
+  for (const [window, compactAt, at] of rows) {
+    const alarm = resolveContextAlarm(undefined, fill(0, window, compactAt));
+    assert.equal(alarm.atTokens, at, `${window} / ${compactAt}`);
+    assert.equal(alarm.heldAtMax, false, `${window} / ${compactAt}`);
+    assert.match(
+      formatContextLine(fill(0, window, compactAt), alarm),
+      /· alarm 90 % \(default\) at /,
+    );
+  }
+});
+
+test("726c6705 — the lowest of the three points speaks: 90 %, compaction minus runway, 600,000", () => {
+  const at = (window: number, compactAt?: number) => {
+    const alarm = resolveContextAlarm(undefined, fill(0, window, compactAt));
+    return [alarm.atTokens, alarm.movedForRunway, alarm.heldAtMax];
+  };
+  // 90 % and 600,000 meet at a window of 666,667.
+  assert.deepEqual(at(666_666), [599_999, false, false]);
+  assert.deepEqual(at(666_667), [600_000, false, false]);
+  assert.deepEqual(at(666_668), [600_000, false, true]);
+  // Runway and 600,000 meet at a compaction point of 640,000.
+  assert.deepEqual(at(1_000_000, 640_000), [600_000, false, true]);
+  assert.deepEqual(at(1_000_000, 639_999), [599_999, true, false]);
+  // Pi 1M, and a harness that names no compaction point.
+  assert.deepEqual(at(1_048_576, 1_032_192), [600_000, false, true]);
+  assert.deepEqual(at(1_000_000), [600_000, false, true]);
+});
+
+test("726c6705 — `acpx context` and the notice say that 600,000 is the default, and why", () => {
+  const f = fill(603_112, 1_000_000, 967_000);
+  const alarm = resolveContextAlarm(undefined, f);
+  assert.equal(
+    formatContextLine(f, alarm),
+    "603,112 / 1,000,000 tokens (60.3 %) · alarm at 600,000 (default: 600,000 tokens at the latest, here 60.0 % of this window) · auto-compaction at 967,000",
+  );
+  assert.equal(
+    formatContextAlarmNotice(f, alarm),
+    "⟦CONTEXT-ALARM⟧ Context 603,112 / 1,000,000 tokens (60.3 %) is past your alarm " +
+      "(default: 600,000 tokens at the latest, here 60.0 % of your window); " +
+      "auto-compaction at ≈ 967,000. Finish this step, then hand over to a successor " +
+      "(skill: context-succession). Off: acpx context --alarm 0",
+  );
+});
+
+test("726c6705 — unknown window, then known and already past: one crossing", () => {
+  const latch = new ContextAlarmLatch();
+  const said = [fill(700_000, 0), fill(700_000, 1_000_000), fill(710_000, 1_000_000)].map((f) =>
+    latch.observe(f, resolveContextAlarm(undefined, f)),
+  );
+  assert.deepEqual(said, [undefined, "crossed", undefined]);
+});
+
+test("726c6705 — a model switch: the alarm follows the window; cleared below half of it", () => {
+  const latch = new ContextAlarmLatch();
+  const say = (used: number, window: number) =>
+    latch.observe(fill(used, window), resolveContextAlarm(undefined, fill(used, window)));
+  assert.equal(say(190_000, 200_000), "crossed"); // 180,000
+  assert.equal(say(190_000, 1_000_000), "cleared"); // 600,000: 190,000 is below half
+  assert.equal(say(380_000, 1_000_000), undefined);
+  assert.equal(say(380_000, 400_000), "crossed"); // back to a smaller window: 360,000
+  // Compaction on 1M: 350,000 is above half of 600,000, 299,999 is below it.
+  const after = new ContextAlarmLatch();
+  const onBig = (used: number) =>
+    after.observe(fill(used, 1_000_000), resolveContextAlarm(undefined, fill(used, 1_000_000)));
+  assert.deepEqual([610_000, 350_000, 299_999, 600_000].map(onBig), [
+    "crossed",
+    undefined,
+    "cleared",
+    "crossed",
+  ]);
 });
 
 test("row 3 — 200k Claude (compacts at 167,000 = 83.5 %): the default rings at 147,000, a 20,000 runway before compaction", () => {
@@ -80,8 +173,8 @@ test("row 3 — pi 128k (compacts at 111,616 = 87.2 %): the default rings at 98,
   assert.equal(111_616 - (alarm.atTokens ?? 0), 12_800);
 });
 
-test("codex at our configured 784,800 on an 828,400 window: rings at 744,800", () => {
-  assert.equal(resolveContextAlarm(undefined, fill(0, 828_400, 784_800)).atTokens, 744_800);
+test("codex at 784,800 on an 828,400 window: the default speaks at 600,000 (before: 744,800)", () => {
+  assert.equal(resolveContextAlarm(undefined, fill(0, 828_400, 784_800)).atTokens, 600_000);
 });
 
 test("an EXPLICIT level is honoured as given — past the compaction point it warns, it is not clamped", () => {
@@ -132,7 +225,7 @@ test("--alarm accepts 0-100 and default, nothing else", () => {
 test("once per crossing: speaks on the crossing update only, re-arms after the fill drops back", () => {
   const latch = new ContextAlarmLatch();
   const alarm = resolveContextAlarm(undefined, fill(0, 1_000_000, 967_000));
-  const spoke = [850_000, 905_000, 930_000, 950_000, 12_000, 400_000, 910_000].map((used) =>
+  const spoke = [550_000, 605_000, 630_000, 650_000, 12_000, 400_000, 610_000].map((used) =>
     latch.observe(fill(used, 1_000_000, 967_000), alarm),
   );
   assert.deepEqual(spoke, [
@@ -168,16 +261,16 @@ test("D2 — an estimate correcting itself is not the fill dropping back: one no
 });
 
 test("D2 — re-arm rule: only a drop below HALF the alarm point (a compaction, /compact) re-arms; off/unknown re-arms too", () => {
-  const alarm = resolveContextAlarm(undefined, fill(0, 1_000_000, 967_000)); // 900,000
+  const alarm = resolveContextAlarm(undefined, fill(0, 1_000_000, 967_000)); // 600,000
   const latch = new ContextAlarmLatch();
   const spoke = (used: number, a = alarm) => latch.observe(fill(used, 1_000_000, 967_000), a);
-  assert.equal(spoke(905_000), "crossed");
-  assert.equal(spoke(880_000), undefined); // an estimate corrected down: NOT re-armed
-  assert.equal(spoke(920_000), undefined);
-  assert.equal(spoke(450_001), undefined); // still above half
-  assert.equal(spoke(910_000), undefined);
-  assert.equal(spoke(449_999), "cleared"); // below half: re-armed, and the agent is told
-  assert.equal(spoke(901_000), "crossed");
+  assert.equal(spoke(605_000), "crossed");
+  assert.equal(spoke(580_000), undefined); // an estimate corrected down: NOT re-armed
+  assert.equal(spoke(620_000), undefined);
+  assert.equal(spoke(300_001), undefined); // still above half
+  assert.equal(spoke(610_000), undefined);
+  assert.equal(spoke(299_999), "cleared"); // below half: re-armed, and the agent is told
+  assert.equal(spoke(601_000), "crossed");
   // The alarm switched off (or the window unknown) re-arms silently: switching it back on speaks again.
   assert.equal(spoke(950_000, resolveContextAlarm(0, fill(0, 1_000_000, 967_000))), undefined);
   assert.equal(spoke(950_000), "crossed");
@@ -185,7 +278,7 @@ test("D2 — re-arm rule: only a drop below HALF the alarm point (a compaction, 
 
 test("the notice is the fixed line, numbers filled in, and names the way out", () => {
   const f = fill(903_112, 1_000_000, 967_000);
-  const notice = formatContextAlarmNotice(f, resolveContextAlarm(undefined, f));
+  const notice = formatContextAlarmNotice(f, resolveContextAlarm(90, f));
   assert.equal(
     notice,
     "⟦CONTEXT-ALARM⟧ Context 903,112 / 1,000,000 tokens (90.3 %) is past your 90 % alarm; " +
@@ -279,11 +372,11 @@ class ClearsEveryTimeLatch {
 }
 
 test("A1 — spoken, then the fill falls below half the alarm point: ONE cleared; a second compaction with no new crossing gives nothing", () => {
-  const sequence = [850_000, 905_000, 950_000, 120_000, 100_000, 80_000, 60_000];
+  const sequence = [550_000, 605_000, 650_000, 120_000, 100_000, 80_000, 60_000];
   const expected = [undefined, "crossed", undefined, "cleared", undefined, undefined, undefined];
   assert.deepEqual(eventsOver(new ContextAlarmLatch(), sequence), expected);
   // …and a NEW crossing arms it again: cleared once more after it.
-  assert.deepEqual(eventsOver(new ContextAlarmLatch(), [905_000, 120_000, 910_000, 90_000]), [
+  assert.deepEqual(eventsOver(new ContextAlarmLatch(), [605_000, 120_000, 610_000, 90_000]), [
     "crossed",
     "cleared",
     "crossed",
@@ -294,8 +387,8 @@ test("A1 — spoken, then the fill falls below half the alarm point: ONE cleared
 });
 
 test("A2 (negative) — a dip just below the alarm is an estimate correcting itself: NO cleared notice", () => {
-  // codex-acp's err-high charge crosses at 905,000, the next real report lands at 880,000.
-  const sequence = [905_000, 880_000, 920_000, 450_001, 899_999];
+  // codex-acp's err-high charge crosses at 605,000, the next real report lands at 580,000.
+  const sequence = [605_000, 580_000, 620_000, 300_001, 599_999];
   const expected = ["crossed", undefined, undefined, undefined, undefined];
   assert.deepEqual(eventsOver(new ContextAlarmLatch(), sequence), expected);
   // The row can fail: a latch that clears on any dip speaks on the very first correction.
@@ -381,7 +474,7 @@ test("A4 — no injector: the cleared notice is held and delivered EXACTLY ONCE 
   await recrossed.observe(fill(910_000, 1_000_000, 967_000));
   assert.match(
     recrossed.lineForTurnStart() ?? "",
-    /^⟦CONTEXT-ALARM⟧ Context 910,000 .* is past your 90 % alarm/,
+    /^⟦CONTEXT-ALARM⟧ Context 910,000 .* is past your alarm \(default: 600,000/,
   );
 });
 
@@ -444,7 +537,7 @@ test("A5 — harness-agnostic: Claude's compaction report (used: 0) after an ala
   const detector = new ContextAlarmDetector(async () => undefined, undefined);
   assert.match(
     (await detector.observe(fill(905_000, 1_000_000, 967_000))) ?? "",
-    /is past your 90 % alarm/,
+    /is past your alarm \(default: 600,000/,
   );
   assert.match(
     (await detector.observe(fill(0, 1_000_000, 967_000))) ?? "",
@@ -477,12 +570,13 @@ test("A6 handover backstop — the stored fill below half the alarm point yields
     window_tokens: window,
     compaction_tokens: 784_800,
   });
-  // Default alarm 744,800 → half = 372,400.
+  // Default alarm 600,000 → half = 300,000.
   assert.match(
     handoverBelowAlarmNote(stored(97_088), undefined) ?? "",
     /^note: your context is 97,088 \/ 828,400 tokens, far below your alarm — it was probably compacted after the alarm, so this handover was not needed\. It has gone ahead: finish it with the close line above, and do not keep working in this session beside your successor\.$/,
   );
-  assert.equal(handoverBelowAlarmNote(stored(372_400), undefined), undefined, "exactly half");
+  assert.equal(handoverBelowAlarmNote(stored(300_000), undefined), undefined, "exactly half");
+  assert.notEqual(handoverBelowAlarmNote(stored(299_999), undefined), undefined);
   assert.equal(handoverBelowAlarmNote(stored(700_000), undefined), undefined);
   assert.equal(handoverBelowAlarmNote(undefined, undefined), undefined);
   assert.equal(handoverBelowAlarmNote(stored(97_088), 0), undefined, "alarm off");
@@ -588,7 +682,7 @@ test("the seat row carries the level; `default` removes it from disk; a wrong va
 test("row 5 — the detector re-reads the seat every report: `--alarm 0` mid-turn silences the crossing", async () => {
   let level: number | undefined;
   const detector = new ContextAlarmDetector(async () => level, undefined);
-  assert.equal(await detector.observe(fill(850_000, 1_000_000, 967_000)), undefined);
+  assert.equal(await detector.observe(fill(550_000, 1_000_000, 967_000)), undefined);
   level = 0;
   assert.equal(await detector.observe(fill(905_000, 1_000_000, 967_000)), undefined);
   assert.equal(detector.lineForTurnStart(), undefined);
@@ -777,20 +871,40 @@ async function runTwoTurns(params: {
 
 test("mid-turn: the crossing report injects ⟦CONTEXT-ALARM⟧ into the running turn — once — and the next turn opens with it", async () => {
   const rig = await runTwoTurns({
-    usages: [850_000, 905_000, 930_000, 950_000],
+    usages: [550_000, 605_000, 630_000, 650_000],
   });
   assert.equal(rig.injected.length, 1, `exactly one mid-turn notice, got ${rig.injected.length}`);
   assert.match(
     rig.injected[0] ?? "",
-    /^⟦CONTEXT-ALARM⟧ Context 905,000 \/ 1,000,000 tokens \(90\.5 %\)/,
+    /^⟦CONTEXT-ALARM⟧ Context 605,000 \/ 1,000,000 tokens \(60\.5 %\)/,
   );
   assert.equal(rig.turnTops[0], undefined, "turn 1 started below the alarm");
-  assert.match(rig.turnTops[1] ?? "", /⟦CONTEXT-ALARM⟧ Context 950,000 \/ 1,000,000/);
+  assert.match(rig.turnTops[1] ?? "", /⟦CONTEXT-ALARM⟧ Context 650,000 \/ 1,000,000/);
+});
+
+test("726c6705 — already past 600,000 when the new acpx takes over (stored by the old one, never told): the turn opens with the one alarm at the new point, none is injected", async () => {
+  const rig = await runTwoTurns({
+    usages: [705_000, 710_000],
+    persistedFill: { used_tokens: 700_000, window_tokens: 1_000_000, compaction_tokens: 967_000 },
+  });
+  assert.deepEqual(rig.injected, [], "no second copy mid-turn");
+  assert.match(
+    rig.turnTops[0] ?? "",
+    /Context 700,000 \/ 1,000,000 tokens \(70\.0 %\) is past your alarm \(default: 600,000/,
+  );
+  // As before this brick: each later turn opens with the line while the fill stays past.
+  assert.match(rig.turnTops[1] ?? "", /⟦CONTEXT-ALARM⟧ Context 710,000/);
+});
+
+test("726c6705 — through the real runtime, the seat at 90 on 1M: silent at 650,000, speaks at 905,000", async () => {
+  const rig = await runTwoTurns({ usages: [650_000, 905_000], seatLevel: 90 });
+  assert.equal(rig.injected.length, 1);
+  assert.match(rig.injected[0] ?? "", /Context 905,000 .* is past your 90 % alarm/);
 });
 
 test("bbe2bc47 — through the real runtime: the alarm, then a compaction, inject the cleared notice ONCE; a second compaction without a new crossing injects nothing", async () => {
   const rig = await runTwoTurns({
-    usages: [850_000, 905_000, 950_000, 120_000, 100_000, 90_000, 80_000],
+    usages: [550_000, 905_000, 950_000, 120_000, 100_000, 90_000, 80_000],
     tailMs: 500,
   });
   assert.equal(rig.injected.length, 2, `alarm + cleared, got ${JSON.stringify(rig.injected)}`);
@@ -804,11 +918,11 @@ test("bbe2bc47 — through the real runtime: the alarm, then a compaction, injec
 
 test("bbe2bc47 — through the real runtime (negative): a dip just below the alarm injects no cleared notice", async () => {
   const rig = await runTwoTurns({
-    usages: [905_000, 880_000, 920_000, 600_000],
+    usages: [605_000, 580_000, 620_000, 400_000],
     tailMs: 500,
   });
   assert.equal(rig.injected.length, 1, `only the alarm, got ${JSON.stringify(rig.injected)}`);
-  assert.match(rig.injected[0] ?? "", /is past your 90 % alarm/);
+  assert.match(rig.injected[0] ?? "", /is past your alarm \(default: 600,000/);
 });
 
 test("bbe2bc47 — through the real runtime, respawn shape: a stored fill past the alarm, then a compaction in the next turn, clears", async () => {
@@ -848,16 +962,16 @@ test("the seat's explicit level is what rings: 75 % crosses at 750,000", async (
 // ─── brick 4a6716b5 · a report past a known window is not a fill (real turn) ─
 
 test("4a6716b5 — window + 1 after a plausible reading: no notice, no turn-start line, the plausible fill stays on the record and in `acpx context`", async () => {
-  const rig = await runTwoTurns({ usages: [850_000, 1_000_001], readBack: true });
+  const rig = await runTwoTurns({ usages: [550_000, 1_000_001], readBack: true });
   assert.deepEqual(rig.injected, []);
   assert.deepEqual(rig.turnTops, [undefined, undefined]);
   assert.deepEqual(rig.storedFill, {
-    used_tokens: 850_000,
+    used_tokens: 550_000,
     window_tokens: 1_000_000,
     compaction_tokens: 967_000,
   });
   assert.equal(rig.contextCli?.code, 0, rig.contextCli?.stderr);
-  assert.match(rig.contextCli?.stdout ?? "", /^context: 850,000 \/ 1,000,000 tokens \(85\.0 %\)/);
+  assert.match(rig.contextCli?.stdout ?? "", /^context: 550,000 \/ 1,000,000 tokens \(55\.0 %\)/);
 });
 
 test("4a6716b5 — window + 1 as the very first report: nothing stored, no notice", async () => {
@@ -1025,8 +1139,13 @@ test("row 6 — `acpx context --alarm` sets the SEAT: the successor shows it, th
       (await runCli(["--format", "json", "context", "--session-id", CHILD], homeDir)).stdout,
     );
     assert.deepEqual(
-      { level: child.alarm.levelPct, isDefault: child.alarm.default },
-      { level: 90, isDefault: true },
+      {
+        level: child.alarm.levelPct,
+        isDefault: child.alarm.default,
+        at: child.alarm.atTokens,
+        heldAtMax: child.alarm.heldAtMax,
+      },
+      { level: 90, isDefault: true, at: 600_000, heldAtMax: true },
     );
 
     const restored = await runCli(
@@ -1034,7 +1153,7 @@ test("row 6 — `acpx context --alarm` sets the SEAT: the successor shows it, th
       homeDir,
     );
     assert.match(restored.stdout, /context alarm = default/);
-    assert.match(restored.stdout, /alarm 90 % \(default\) at 900,000/);
+    assert.match(restored.stdout, /alarm at 600,000 \(default: 600,000 tokens at the latest/);
   });
 });
 
@@ -1047,12 +1166,23 @@ test("`acpx context` with no address reads the caller's own session from $ACPX_S
     assert.equal(own.code, 0, own.stderr);
     assert.equal(
       own.stdout,
-      "context: 910,000 / 1,000,000 tokens (91.0 %) · alarm 90 % (default) at 900,000 · auto-compaction at 967,000\n",
+      "context: 910,000 / 1,000,000 tokens (91.0 %) · alarm at 600,000 (default: 600,000 tokens at the latest, here 60.0 % of this window) · auto-compaction at 967,000\n",
     );
     // Control: no address and no env ⇒ refused, never a guess.
     const none = await runCli(["context"], homeDir);
     assert.notEqual(none.code, 0);
     assert.match(none.stdout + none.stderr, /no session given/);
+  });
+});
+
+test("726c6705 — `acpx context --alarm 90` on 1M means 900,000; the help names the default", async () => {
+  await withTempHome("acpx-context-cli-90-", async (homeDir) => {
+    await seatRig(homeDir);
+    const res = await runCli(["context", "--alarm", "90", "--session-id", PREDECESSOR], homeDir);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /· alarm 90 % at 900,000 · auto-compaction at 967,000/);
+    const help = await runCli(["context", "--help"], homeDir);
+    assert.match(help.stdout.replace(/\s+/g, " "), /at the latest at 600,000 tokens/);
   });
 });
 
@@ -1073,7 +1203,7 @@ test("`acpx status` carries one context line", async () => {
     assert.equal(res.code, 0, res.stderr);
     const lines = res.stdout.split("\n").filter((line) => line.startsWith("context: "));
     assert.deepEqual(lines, [
-      "context: 910,000 / 1,000,000 tokens (91.0 %) · alarm 90 % (default) at 900,000 · auto-compaction at 967,000",
+      "context: 910,000 / 1,000,000 tokens (91.0 %) · alarm at 600,000 (default: 600,000 tokens at the latest, here 60.0 % of this window) · auto-compaction at 967,000",
     ]);
   });
 });

@@ -268,7 +268,7 @@ export type SeatRecord = {
    * seat."*). He amended his 2026-09-28 closure for this ONE field, by name; the comment
    * below on the plan count still stands for any other proposal.
    *
-   * `undefined` = the default (90); `0` = off; otherwise an integer 1-100. A successor
+   * `undefined` = the default (`resolveContextAlarm`); `0` = off; otherwise an integer 1-100. A successor
    * shares it because it shares the seat — that is the whole reason it lives here and not
    * on a holder. `acpx context --alarm` is its writer; `default` writes `undefined`.
    */
