@@ -33,6 +33,7 @@ import {
   type StagedPlain,
 } from "./compressed.js";
 import { CompressionJournalWriter } from "./compression-journal.js";
+import { deliveryBlockIn, deliveryFileNameFor } from "./delivery-file.js";
 import { claimArchiveFileSets, findRecordFile, recordFileNameFor } from "./identity.js";
 import {
   ArchiveManifestWriter,
@@ -47,9 +48,13 @@ import {
   buildRestoreRows,
   findClobbers,
   moveFileSet,
+  moveSessionToArchive,
+  putBackFiles,
   reconcileHotIndex,
   revalidateBeforeApply,
   statFileSet,
+  type FileStat,
+  type SessionMove,
 } from "./move.js";
 import {
   archiveIndexDir,
@@ -465,14 +470,9 @@ async function archiveOneId(
   await writer.appendIdBlock(rows);
 
   // Steps 5-6: sidecars, then the record LAST.
-  const outcome = await moveFileSet(
-    context.hotDir,
-    context.archiveDir,
-    candidate.safeId,
-    revalidated.stats.map((stat) => stat.file),
-  );
-  for (const failure of outcome.failed) {
-    result.failures.push({ id: candidate.id, ...failure });
+  const outcome = await moveOrUndo(context, writer, candidate, revalidated, result);
+  if (!outcome) {
+    return undefined;
   }
   const bytes = revalidated.stats.reduce((sum, stat) => sum + stat.bytes, 0);
   result.moved.push({
@@ -489,6 +489,65 @@ async function archiveOneId(
     return undefined;
   }
   return indexEntryFor(context, planned, revalidated.view, seatName, outcome.moved.length, bytes);
+}
+
+/** Steps 5-6; `undefined` when undelivered work turned up during the move and the session went back. */
+async function moveOrUndo(
+  context: ArchiveContext,
+  writer: ArchiveManifestWriter,
+  candidate: PlannedArchive["candidate"],
+  revalidated: { view: ArchiveRecordView | undefined; stats: FileStat[] },
+  result: ArchiveRunResult,
+): Promise<SessionMove | undefined> {
+  // An orphan's delivery files never block, so its move is the plain one.
+  const move = revalidated.view ? moveSessionToArchive : moveFileSet;
+  const outcome: SessionMove = await move(
+    context.hotDir,
+    context.archiveDir,
+    candidate.safeId,
+    revalidated.stats.map((stat) => stat.file),
+  );
+  for (const failure of outcome.failed) {
+    result.failures.push({ id: candidate.id, ...failure });
+  }
+  if (!outcome.undelivered) {
+    return outcome;
+  }
+  await undoMove(context, writer, candidate, revalidated.stats, outcome, result);
+  return undefined;
+}
+
+/**
+ * The session goes back whole and is tried again another night. Write-ahead like every move, and for EVERY journalled file,
+ * the ones that had not moved yet included: their last row would otherwise go on saying "archive", and a later `--repair`
+ * would take them away from their session. ⚠️ Only a file that stays in the archive because its name is taken in the hot
+ * dir gets no row: `--repair` would rename it over the new one.
+ */
+async function undoMove(
+  context: ArchiveContext,
+  writer: ArchiveManifestWriter,
+  candidate: PlannedArchive["candidate"],
+  stats: readonly FileStat[],
+  outcome: SessionMove,
+  result: ArchiveRunResult,
+): Promise<void> {
+  const staying = new Set(await findClobbers(context.hotDir, outcome.moved));
+  const back = stats.filter((stat) => !staying.has(stat.file));
+  await writer.appendIdBlock(buildRestoreRows(writer, candidate.id, back));
+  const stayed = await putBackFiles(
+    context.archiveDir,
+    context.hotDir,
+    candidate.safeId,
+    outcome.moved,
+  );
+  for (const failure of stayed) {
+    result.failures.push({ id: candidate.id, ...failure });
+  }
+  result.skippedAtApply.push({
+    id: candidate.id,
+    reason: "active-delivery-sidecar",
+    detail: outcome.undelivered,
+  });
 }
 
 function indexEntryFor(
@@ -774,17 +833,43 @@ async function hasRestoreSpace(
 
 type RestoreSkip = RestoreResult["skipped"][number];
 
+/**
+ * The id's files by logical name. A delivery file that atrium wrote for the archived id meanwhile is the newer one and
+ * stays in place: the archived one is left in the archive, and the session comes back all the same.
+ */
+async function logicalFilesToRestore(
+  context: ArchiveContext,
+  safeId: string,
+  files: readonly string[],
+  warnings: string[],
+): Promise<string[]> {
+  const logical = logicalFileSet(safeId, files);
+  const deliveryFile = deliveryFileNameFor(safeId);
+  const isNewer =
+    files.includes(recordFileNameFor(safeId)) &&
+    files.includes(deliveryFile) &&
+    (await fileExists(path.join(context.hotDir, deliveryFile)));
+  if (!isNewer) {
+    return logical;
+  }
+  warnings.push(
+    `${deliveryFile} exists in the hot dir and is kept; the archived one stays in ${context.archiveDir}, nothing was overwritten.`,
+  );
+  return logical.filter((file) => file !== deliveryFile);
+}
+
 /** Everything decidable before a single byte moves: no-clobber, residency, space. */
 async function planRestoreOrSkip(
   context: ArchiveContext,
   safeId: string,
   files: readonly string[],
+  warnings: string[],
 ): Promise<{ planned: RestorePlanEntry[] } | { skip: RestoreSkip }> {
   if (files.length === 0) {
     return { skip: { id: safeId, reason: "not-in-archive" } };
   }
   // No-clobber against LOGICAL names: the hot dir only ever holds plain files.
-  const logical = logicalFileSet(safeId, files);
+  const logical = await logicalFilesToRestore(context, safeId, files, warnings);
   const clobbers = await findClobbers(context.hotDir, logical);
   if (clobbers.length > 0) {
     const detail = clobbers.slice(0, 3).join(", ");
@@ -838,7 +923,7 @@ async function restoreOneId(
   files: readonly string[],
   result: RestoreResult,
 ): Promise<void> {
-  const plan = await planRestoreOrSkip(context, safeId, files);
+  const plan = await planRestoreOrSkip(context, safeId, files, result.warnings);
   if ("skip" in plan) {
     result.skipped.push(plan.skip);
     return;
@@ -1321,6 +1406,7 @@ export async function repairArchive(context: ArchiveContext): Promise<RepairResu
   await assertSameDevice(context.hotDir, context.archiveDir);
 
   const touchedMonths = new Set<string>();
+  const held = new Map<string, boolean>();
   for (const entry of fold.lastByFile.values()) {
     const found = await locateFile(context, entry.file);
     if (found === "neither") {
@@ -1329,6 +1415,9 @@ export async function repairArchive(context: ArchiveContext): Promise<RepairResu
     }
     const target = entry.action === "archive" ? "archive" : "hot";
     if (found === target) {
+      continue;
+    }
+    if (await repairHeldByDelivery(context, entry, held, result)) {
       continue;
     }
     await completeRename(context, entry.file, target, result);
@@ -1341,6 +1430,33 @@ export async function repairArchive(context: ArchiveContext): Promise<RepairResu
     result.reindexedMonths.push(month);
   }
   return result;
+}
+
+/** An interrupted archive move is not completed for a session that holds undelivered work by now: said once per id. */
+async function repairHeldByDelivery(
+  context: ArchiveContext,
+  { id, action }: ManifestFoldEntry,
+  held: Map<string, boolean>,
+  result: RepairResult,
+): Promise<boolean> {
+  if (action !== "archive") {
+    return false;
+  }
+  const known = held.get(id);
+  if (known !== undefined) {
+    return known;
+  }
+  const safeId = encodeSessionSafeId(id);
+  const block = (await fileExists(path.join(context.hotDir, recordFileNameFor(safeId))))
+    ? await deliveryBlockIn(context.hotDir, safeId)
+    : undefined;
+  if (block) {
+    result.warnings.push(
+      `${id} is not archived (${block}); bring its moved files back with \`acpx sessions restore ${id}\``,
+    );
+  }
+  held.set(id, block !== undefined);
+  return block !== undefined;
 }
 
 async function completeRename(

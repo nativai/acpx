@@ -147,7 +147,7 @@ test("record presence is the one orphan test, and it is exact", () => {
   assert.equal(findRecordFile(UUID_A, [`${UUID_A}.delivery.json`]), undefined);
 });
 
-test("the active-sidecar predicate matches the three exact suffixes, not the family", () => {
+test("whether an id has a delivery file to read: the three exact suffixes, not the family", () => {
   assert.equal(hasActiveSidecar(UUID_A, [`${UUID_A}.delivery.json`]), true);
   assert.equal(hasActiveSidecar(UUID_A, [`${UUID_A}.queue.json`]), true);
   assert.equal(hasActiveSidecar(UUID_A, [`${UUID_A}.inflight.json`]), true);

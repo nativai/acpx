@@ -47,24 +47,8 @@ test("T21 a foreign pid_identity keeps the record: archive gate, export/reconnec
 
   // the archive gate
   const options = { wakeups: { status: "absent" as const } };
-  const kept = await evaluateLiveness(
-    "rec-foreign",
-    "rec-foreign",
-    [],
-    pid,
-    options,
-    true,
-    foreign,
-  );
+  const kept = await evaluateLiveness("rec-foreign", undefined, pid, options, true, foreign);
   assert.deepEqual(kept, { live: true, signal: "pid-alive" });
-  const dropped = await evaluateLiveness(
-    "rec-local",
-    "rec-local",
-    [],
-    pid,
-    options,
-    true,
-    undefined,
-  );
+  const dropped = await evaluateLiveness("rec-local", undefined, pid, options, true, undefined);
   assert.equal(dropped.live, false, "control: a dead identity-less pid is not live");
 });

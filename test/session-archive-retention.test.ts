@@ -141,7 +141,7 @@ test("T4's anchor also excludes record-write temps — an allowlist misses these
 
 // ── the delivery carve-out, at the blocker ──────────────────────────────────────
 
-test("delivery blocks T1-T3 on PRESENCE alone, regardless of its mtime", () => {
+test("a delivery file nobody read blocks T1-T3 on its presence, regardless of its mtime", () => {
   const c = candidate({
     record: { closed: true, closed_at: iso(60 * DAY) },
     files: { ".json": 60 * DAY, ".delivery.json": 60 * DAY },

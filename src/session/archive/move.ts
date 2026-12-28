@@ -3,7 +3,8 @@ import path from "node:path";
 import { withSessionIndexLock } from "../persistence/index-lock.js";
 import { reconcileSessionIndex, writeSessionIndex } from "../persistence/index.js";
 import { readSeatStore, seatFromStore } from "../persistence/seat-store.js";
-import { ACTIVE_SIDECAR_SUFFIXES, recordFileNameFor } from "./identity.js";
+import { deliveryBlockIn, deliveryFileNameFor } from "./delivery-file.js";
+import { recordFileNameFor } from "./identity.js";
 import type { ArchiveManifestRow, ArchiveManifestWriter } from "./manifest.js";
 import { holdsStarredSeat, readArchiveRecord, type ArchiveRecordView } from "./record-view.js";
 
@@ -210,6 +211,89 @@ export async function moveFileSet(
   return { moved, failed };
 }
 
+export type SessionMove = {
+  moved: string[];
+  failed: { file: string; error: string }[];
+  /** Undelivered work turned up while the files moved. What `moved` names must go back: `putBackFiles`. */
+  undelivered?: string;
+};
+
+/**
+ * Move a session WITH a record into the archive. atrium may write `<id>.delivery.json` at any moment, so the check that
+ * counts is the one on what was really moved.
+ *
+ * ⚠️ THE ORDER IS THE GUARD: sidecars; the delivery file, judged right before its rename and again in the archive; the
+ * record last. A delivery file in the hot dir AFTER that rename is a new one with a new message, so the hot dir is looked
+ * at on both sides of the record's move. Moving the delivery file earlier only widens that window.
+ */
+export async function moveSessionToArchive(
+  hotDir: string,
+  archiveDir: string,
+  safeId: string,
+  files: readonly string[],
+): Promise<SessionMove> {
+  const deliveryFile = deliveryFileNameFor(safeId);
+  const recordFile = recordFileNameFor(safeId);
+  const move: SessionMove = { moved: [], failed: [] };
+  const take = async (some: readonly string[]): Promise<void> => {
+    const step = await moveFileSet(hotDir, archiveDir, safeId, some);
+    move.moved.push(...step.moved);
+    move.failed.push(...step.failed);
+  };
+
+  await take(files.filter((file) => file !== deliveryFile && file !== recordFile));
+  move.undelivered = await deliveryBlockIn(hotDir, safeId);
+  if (move.undelivered) {
+    return move;
+  }
+  await take(files.filter((file) => file === deliveryFile));
+  move.undelivered =
+    (await deliveryBlockIn(archiveDir, safeId)) ?? (await newDeliveryFileIn(hotDir, safeId));
+  if (move.undelivered) {
+    return move;
+  }
+  await take(files.filter((file) => file === recordFile));
+  move.undelivered = await newDeliveryFileIn(hotDir, safeId);
+  return move;
+}
+
+/** After the session's own delivery file has left, any other one is new: its content no longer matters, it needs its session. */
+async function newDeliveryFileIn(hotDir: string, safeId: string): Promise<string | undefined> {
+  const block = await deliveryBlockIn(hotDir, safeId);
+  if (block) {
+    return `${block}, written during the move`;
+  }
+  return (await findClobbers(hotDir, [deliveryFileNameFor(safeId)])).length > 0
+    ? "a delivery file was written during the move"
+    : undefined;
+}
+
+/**
+ * The way back of `moveSessionToArchive`, record last. ⚠️ `link` + `unlink`, NOT `rename`: a rename would overwrite a file
+ * atrium has written in the meantime. A name that is taken stays in the archive and is reported.
+ */
+export async function putBackFiles(
+  archiveDir: string,
+  hotDir: string,
+  safeId: string,
+  moved: readonly string[],
+): Promise<{ file: string; error: string }[]> {
+  const recordFile = recordFileNameFor(safeId);
+  const stayed: { file: string; error: string }[] = [];
+  for (const file of [
+    ...moved.filter((name) => name !== recordFile),
+    ...moved.filter((name) => name === recordFile),
+  ]) {
+    try {
+      await fs.link(path.join(archiveDir, file), path.join(hotDir, file));
+      await fs.unlink(path.join(archiveDir, file));
+    } catch (error) {
+      stayed.push({ file, error: (error as NodeJS.ErrnoException).code ?? "put-back-failed" });
+    }
+  }
+  return stayed;
+}
+
 export type ApplyRevalidation =
   | { ok: true; view: ArchiveRecordView | undefined; stats: FileStat[] }
   | { ok: false; reason: string; detail?: string };
@@ -223,14 +307,15 @@ export type ApplyRevalidation =
  * whose mtime is seconds old, so it reads as `touched-recently` here and is
  * skipped.
  *
- * ⚠️ HONEST BOUND ON WHAT THIS RE-READS: the record, the three ACTIVE sidecar
- * names, and every file the plan named. It does NOT re-enumerate the directory per
+ * ⚠️ HONEST BOUND ON WHAT THIS RE-READS: the record, the delivery files (by content),
+ * and every file the plan named. It does NOT re-enumerate the directory per
  * id — that would be an O(hot-dir) readdir per id, ~9,000 entries × ~1,200 ids on
  * the measured corpus. The residual is a file with this id's prefix created after
  * the plan's scan and NOT named by the plan: it is not moved (so nothing is lost),
  * and it does not raise the touched-recently flag. The highest-value member of
  * that class — a delivery sidecar arriving mid-run — IS covered, by the explicit
- * re-stat of the three active suffixes below.
+ * re-read of the delivery files below and by `moveSessionToArchive`, which judges the
+ * bytes it really moved.
  */
 export async function revalidateBeforeApply(
   hotDir: string,
@@ -256,9 +341,9 @@ export async function revalidateBeforeApply(
   // fixtures (113 such ids in the real store) planned correctly and were dropped
   // at this line. Fixing the blocker and the liveness gate without this one leaves
   // the behaviour unchanged and the bug harder to see.
-  const activeSuffix = hadRecord ? await findActiveSidecarOnDisk(hotDir, safeId) : undefined;
-  if (activeSuffix) {
-    return { ok: false, reason: "active-delivery-sidecar", detail: activeSuffix };
+  const undelivered = hadRecord ? await deliveryBlockIn(hotDir, safeId) : undefined;
+  if (undelivered) {
+    return { ok: false, reason: "active-delivery-sidecar", detail: undelivered };
   }
 
   const view = revalidatedRecord.view;
@@ -319,27 +404,6 @@ async function favoriteBlocksArchival(hotDir: string, view: ArchiveRecordView): 
     return holdsStarredSeat(seat, view);
   }
   return view.favorite;
-}
-
-/**
- * Re-stat the three ACTIVE sidecar names directly, rather than re-reading the
- * directory. This is the one member of the "file created since the plan's scan"
- * class that actually matters — a delivery arriving mid-run — and it is why
- * `revalidateBeforeApply` can honestly skip a per-id readdir.
- */
-async function findActiveSidecarOnDisk(
-  hotDir: string,
-  safeId: string,
-): Promise<string | undefined> {
-  for (const suffix of ACTIVE_SIDECAR_SUFFIXES) {
-    try {
-      await fs.access(path.join(hotDir, `${safeId}${suffix}`));
-      return suffix;
-    } catch {
-      // absent — the happy path
-    }
-  }
-  return undefined;
 }
 
 /**

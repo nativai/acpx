@@ -85,7 +85,8 @@ const INGEST_ORPHAN_ID_SHAPE =
 
 /**
  * The suffixes acpx-ui treats as an ACTIVE delivery sidecar — `ACTIVE_SIDECAR_SUFFIXES`
- * in `acpx-ui/server/delivery-store.ts`. Their presence means undelivered work.
+ * in `acpx-ui/server/delivery-store.ts`. Whether one holds undelivered work is
+ * `delivery-file.ts`'s question, not the name's.
  */
 const ACTIVE_SIDECAR_SUFFIXES: readonly string[] = DELIVERY_SIDECAR_SUFFIXES;
 
@@ -132,12 +133,11 @@ export function findRecordFile(safeId: string, files: readonly string[]): string
 }
 
 /**
- * THE active-sidecar predicate — the `active-delivery-sidecar` blocker of
- * BRIEF §6.3 and liveness signal 2 of §6.5.
+ * Does the id have a delivery file at all, so that somebody must READ it? It does not
+ * say that the id is blocked: `deliveryBlockIn` (`delivery-file.ts`) does, by content.
  *
  * Same seam rationale as `findRecordFile`: a compressed variant would stop
- * matching a scattered suffix comparison, and an id holding undelivered work
- * would quietly stop being excluded. One function, one place to teach.
+ * matching a scattered suffix comparison. One function, one place to teach.
  */
 export function hasActiveSidecar(safeId: string, files: readonly string[]): boolean {
   return files.some((file) =>
@@ -347,4 +347,4 @@ function archiveCandidateTokens(files: readonly string[]): Set<string> {
   return candidates;
 }
 
-export { ACTIVE_SIDECAR_SUFFIXES, encodeSessionSafeId, RESERVED_ID_PARTS };
+export { encodeSessionSafeId, RESERVED_ID_PARTS };
