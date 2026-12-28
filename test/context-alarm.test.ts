@@ -36,6 +36,7 @@ import {
   formatContextAlarmNotice,
   formatContextLine,
   parseContextAlarmArgument,
+  contextAlarmRunway,
   resolveContextAlarm,
 } from "../src/session/context-alarm.js";
 import { recordSessionUpdate } from "../src/session/conversation-model.js";
@@ -112,6 +113,45 @@ test("726c6705 — the lowest of the three points speaks: 90 %, compaction minus
   // Pi 1M, and a harness that names no compaction point.
   assert.deepEqual(at(1_048_576, 1_032_192), [600_000, false, true]);
   assert.deepEqual(at(1_000_000), [600_000, false, true]);
+});
+
+test("726c6705 TE — over windows, compaction points and levels: only the default moves, and only down to 600,000", () => {
+  // The rule as it stood on 5e756437, written out here: what Daniel's decision may NOT change.
+  const before = (
+    level: number | undefined,
+    window: number,
+    compactAt: number | undefined,
+  ): number | undefined => {
+    if (level === 0 || window <= 0) {
+      return undefined;
+    }
+    const atLevel = Math.floor((window * (level ?? 90)) / 100);
+    if (level !== undefined || compactAt === undefined || compactAt <= 0) {
+      return atLevel;
+    }
+    const latest = compactAt - contextAlarmRunway(window);
+    return latest < atLevel ? Math.max(1, latest) : atLevel;
+  };
+  const windows = [0, 128_000, 200_000, 400_000, 666_666, 666_668, 828_400, 1_000_000, 1_048_576];
+  for (let window = 1_000; window <= 2_100_000; window += 9_973) {
+    windows.push(window);
+  }
+  for (const window of windows) {
+    const compactionPoints = [undefined, 0, 640_000, 784_800, 967_000, 1_032_192].concat(
+      [0.5, 0.67, 0.835, 0.9, 0.967, 1].map((share) => Math.floor(window * share)),
+    );
+    for (const compactAt of compactionPoints) {
+      for (const level of [undefined, 0, 1, 50, 60, 70, 90, 100]) {
+        const old = before(level, window, compactAt);
+        const expected = level === undefined && old !== undefined ? Math.min(old, 600_000) : old;
+        assert.equal(
+          resolveContextAlarm(level, fill(0, window, compactAt)).atTokens,
+          expected,
+          `level ${level} / window ${window} / compaction ${compactAt}`,
+        );
+      }
+    }
+  }
 });
 
 test("726c6705 — `acpx context` and the notice say that 600,000 is the default, and why", () => {
@@ -894,6 +934,16 @@ test("726c6705 — already past 600,000 when the new acpx takes over (stored by 
   );
   // As before this brick: each later turn opens with the line while the fill stays past.
   assert.match(rig.turnTops[1] ?? "", /⟦CONTEXT-ALARM⟧ Context 710,000/);
+});
+
+test("726c6705 TE — told at 900,000 by the old acpx (920,000 stored): the new one opens each turn with the line and injects no second notice", async () => {
+  const rig = await runTwoTurns({
+    usages: [925_000, 930_000],
+    persistedFill: { used_tokens: 920_000, window_tokens: 1_000_000, compaction_tokens: 967_000 },
+  });
+  assert.deepEqual(rig.injected, []);
+  assert.match(rig.turnTops[0] ?? "", /Context 920,000 .* is past your alarm \(default: 600,000/);
+  assert.match(rig.turnTops[1] ?? "", /Context 930,000 /);
 });
 
 test("726c6705 — through the real runtime, the seat at 90 on 1M: silent at 650,000, speaks at 905,000", async () => {
