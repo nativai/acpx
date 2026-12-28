@@ -6,6 +6,7 @@ import {
   type SeatArchiveReconcileResult,
 } from "../persistence/seat-archive.js";
 import { readSeatStore, type SeatStore } from "../persistence/seat-store.js";
+import { isSessionRecordFileName } from "../persistence/session-dir-files.js";
 import { seatNameFromStore } from "../seat-display-name.js";
 import {
   buildArchiveIndexEntry,
@@ -33,6 +34,7 @@ import {
   type StagedPlain,
 } from "./compressed.js";
 import { CompressionJournalWriter } from "./compression-journal.js";
+import { deliveryBlockIn, deliveryFileNameFor } from "./delivery-file.js";
 import { claimArchiveFileSets, findRecordFile, recordFileNameFor } from "./identity.js";
 import {
   ArchiveManifestWriter,
@@ -47,9 +49,12 @@ import {
   buildRestoreRows,
   findClobbers,
   moveFileSet,
+  moveSessionToArchive,
   reconcileHotIndex,
   revalidateBeforeApply,
   statFileSet,
+  type FileStat,
+  type SessionMove,
 } from "./move.js";
 import {
   archiveIndexDir,
@@ -66,6 +71,7 @@ import {
   EMPTY_MANIFEST_VIEW,
   scanSessionDir,
   type ArchivePlan,
+  type HalfArchived,
   type ManifestRetentionView,
   type PlannedArchive,
   type RetentionBoundaries,
@@ -180,16 +186,16 @@ export async function planArchiveRun(
     liveness: Parameters<typeof buildArchivePlan>[0]["liveness"];
   },
 ): Promise<ArchivePlan> {
-  const [scan, manifest, seatStore] = await Promise.all([
+  const [scan, fold, seatStore] = await Promise.all([
     scanSessionDir(context.hotDir),
-    loadManifestRetentionView(context),
+    foldArchiveManifest(context.archiveDir),
     // D-STAR: loaded ONCE per plan, same as the manifest fold — cheap (seat-store.ts:
     // 113 KB / 0.83 ms measured at 389 seats) and the store's own "no cache, read
     // fresh" rule is about mutual exclusion during a WRITE, not about a read-only
     // planning pass over a snapshot it already takes of everything else.
     readSeatStore(context.hotDir),
   ]);
-  return await buildArchivePlan({
+  const plan = await buildArchivePlan({
     candidates: scan.candidates,
     orphans: scan.orphans,
     ignoredFiles: scan.ignoredFiles,
@@ -199,9 +205,11 @@ export async function planArchiveRun(
     explicitIds: options.explicitIds,
     limit: options.limit,
     liveness: options.liveness,
-    manifest,
+    manifest: manifestRetentionView(fold),
     seatStore,
   });
+  const live = new Set(scan.candidates.map((candidate) => candidate.safeId));
+  return { ...plan, halfArchived: halfArchivedSessions(fold, live) };
 }
 
 /**
@@ -213,8 +221,7 @@ export async function planArchiveRun(
  * per run (measured today: 14 ms read + 26 ms fold; ~300 ms at a three-year
  * projection), not one per id.
  */
-async function loadManifestRetentionView(context: ArchiveContext): Promise<ManifestRetentionView> {
-  const fold = await foldArchiveManifest(context.archiveDir);
+function manifestRetentionView(fold: ManifestFold): ManifestRetentionView {
   if (fold.absent) {
     return EMPTY_MANIFEST_VIEW;
   }
@@ -274,6 +281,7 @@ export async function applyArchiveRun(options: ArchiveRunOptions): Promise<Archi
     for (const file of plan.loneSpawnStates) {
       result.warnings.push(`lone spawn-state ${file} (no record) would be removed on apply`);
     }
+    await healHalfArchived(context, undefined, plan.halfArchived ?? [], result);
     // Predicts THIS wave too: its selected holders are read as archived.
     result.seatArchive = await reconcileSeatsAfter(context, undefined, result.warnings, {
       dryRun: true,
@@ -289,7 +297,8 @@ export async function applyArchiveRun(options: ArchiveRunOptions): Promise<Archi
   const writer = await ArchiveManifestWriter.open(context.archiveDir, context.at, context.wave);
   const shardEntries: ArchiveIndexEntry[] = [];
   try {
-    for (const planned of plan.selected) {
+    const healed = await healHalfArchived(context, writer, plan.halfArchived ?? [], result);
+    for (const planned of plan.selected.filter((entry) => !healed.has(entry.candidate.id))) {
       const entry = await archiveOneId(
         context,
         writer,
@@ -465,14 +474,9 @@ async function archiveOneId(
   await writer.appendIdBlock(rows);
 
   // Steps 5-6: sidecars, then the record LAST.
-  const outcome = await moveFileSet(
-    context.hotDir,
-    context.archiveDir,
-    candidate.safeId,
-    revalidated.stats.map((stat) => stat.file),
-  );
-  for (const failure of outcome.failed) {
-    result.failures.push({ id: candidate.id, ...failure });
+  const outcome = await moveOrUndo(context, writer, candidate, revalidated, result);
+  if (!outcome) {
+    return undefined;
   }
   const bytes = revalidated.stats.reduce((sum, stat) => sum + stat.bytes, 0);
   result.moved.push({
@@ -489,6 +493,215 @@ async function archiveOneId(
     return undefined;
   }
   return indexEntryFor(context, planned, revalidated.view, seatName, outcome.moved.length, bytes);
+}
+
+/** Steps 5-6; `undefined` when undelivered work turned up during the move and the session went back. */
+async function moveOrUndo(
+  context: ArchiveContext,
+  writer: ArchiveManifestWriter,
+  candidate: PlannedArchive["candidate"],
+  revalidated: { view: ArchiveRecordView | undefined; stats: FileStat[] },
+  result: ArchiveRunResult,
+): Promise<SessionMove | undefined> {
+  // An orphan's delivery files never block, so its move is the plain one.
+  const move = revalidated.view ? moveSessionToArchive : moveFileSet;
+  const outcome: SessionMove = await move(
+    context.hotDir,
+    context.archiveDir,
+    candidate.safeId,
+    revalidated.stats.map((stat) => stat.file),
+  );
+  for (const failure of outcome.failed) {
+    result.failures.push({ id: candidate.id, ...failure });
+  }
+  if (!outcome.undelivered) {
+    return outcome;
+  }
+  await undoMove(context, writer, candidate, revalidated.stats, outcome, result);
+  return undefined;
+}
+
+/** The session goes back whole and is tried again another night. */
+async function undoMove(
+  context: ArchiveContext,
+  writer: ArchiveManifestWriter,
+  candidate: PlannedArchive["candidate"],
+  stats: readonly FileStat[],
+  outcome: SessionMove,
+  result: ArchiveRunResult,
+): Promise<void> {
+  const { stayed } = await bringBack(context, writer, {
+    id: candidate.id,
+    safeId: candidate.safeId,
+    files: stats.map((stat) => stat.file),
+  });
+  for (const failure of stayed) {
+    result.failures.push({ id: candidate.id, ...failure });
+  }
+  result.skippedAtApply.push({
+    id: candidate.id,
+    reason: "active-delivery-sidecar",
+    detail: outcome.undelivered,
+  });
+}
+
+/**
+ * EVERY file of a session with a live record that lies in the archive goes back, whichever run moved it.
+ *
+ * ⚠️ THE ROWS COME AFTER THE FILES, unlike everywhere else. Killed in between, the last rows still say "archive" beside a
+ * live record, which is what the next night heals (`halfArchivedSessions`); written ahead, they would say "restored" about
+ * files that are not. A file that stays gets no row at all: `--repair` would rename it over the live one.
+ */
+async function bringBack(
+  context: ArchiveContext,
+  writer: ArchiveManifestWriter,
+  session: HalfArchived,
+): Promise<{ back: string[]; stayed: { file: string; error: string }[] }> {
+  const archived = await archivedFilesOf(context, session.safeId);
+  const stayed = await putBackFiles(context, session.safeId, archived);
+  const staying = new Set(stayed.map((entry) => entry.file));
+  const settled = [...new Set([...session.files, ...archived])].filter(
+    (file) => !staying.has(file),
+  );
+  const live = await statFileSet(context.hotDir, settled);
+  if (live.length > 0) {
+    await writer.appendIdBlock(buildRestoreRows(writer, session.id, live));
+  }
+  return { back: archived.filter((file) => !staying.has(file)), stayed };
+}
+
+/** The logical names of the id's files in the archive. Lists the folder: for the rare case only. */
+async function archivedFilesOf(context: ArchiveContext, safeId: string): Promise<string[]> {
+  const names = await fs.readdir(context.archiveDir);
+  // The record is named although it is live, so that an id with a dot in it claims its own files.
+  const recordFile = recordFileNameFor(safeId);
+  const claimed = claimArchiveFileSets([...new Set([...names, recordFile])]).get(safeId) ?? [];
+  return logicalFileSet(
+    safeId,
+    claimed.filter((file) => file !== recordFile || names.includes(recordFile)),
+  );
+}
+
+/** Record last, a name that is taken stays in the archive. */
+async function putBackFiles(
+  context: ArchiveContext,
+  safeId: string,
+  files: readonly string[],
+): Promise<{ file: string; error: string }[]> {
+  const recordFile = recordFileNameFor(safeId);
+  const stayed: { file: string; error: string }[] = [];
+  for (const file of [
+    ...files.filter((name) => name !== recordFile),
+    ...files.filter((name) => name === recordFile),
+  ]) {
+    try {
+      await putBackOne(context, file);
+    } catch (error) {
+      stayed.push({ file, error: (error as NodeJS.ErrnoException).code ?? "put-back-failed" });
+    }
+  }
+  return stayed;
+}
+
+/** ⚠️ `link` + `unlink`, NOT `rename`: a rename would overwrite a file atrium has written in the meantime. */
+async function putBackOne(context: ArchiveContext, file: string): Promise<void> {
+  const live = path.join(context.hotDir, file);
+  const archived = await resolveArchivedFile(context.archiveDir, file);
+  if (archived.form === "absent") {
+    return;
+  }
+  if (archived.form === "zst") {
+    const stagingDir = compressionStagingDir(context.archiveDir);
+    await fs.mkdir(stagingDir, { recursive: true });
+    await commitStagedPlain(
+      await stageDecompressed(archived.path, file, stagingDir),
+      live,
+      archived.path,
+    );
+    return;
+  }
+  try {
+    await fs.link(archived.path, live);
+  } catch (error) {
+    const [a, b] = await Promise.all([fs.stat(archived.path), fs.stat(live)]);
+    // The same file under both names: killed between `link` and `unlink`.
+    if (a.ino !== b.ino || a.dev !== b.dev) {
+      throw error;
+    }
+  }
+  await fs.unlink(archived.path);
+}
+
+/**
+ * Sessions whose record is LIVE although the last manifest row of some of their files says "archive": a move that was
+ * killed, or a file that stayed behind on purpose. By id, not by what the run selected: a message to a closed session
+ * reopens it, and a reopened session is not selected. Costs no read; on devbox 0 of 17,853 archived ids (2026-12-28).
+ */
+function halfArchivedSessions(fold: ManifestFold, live: ReadonlySet<string>): HalfArchived[] {
+  const found = new Map<string, HalfArchived>();
+  for (const { action, id, file } of fold.lastByFile.values()) {
+    const safeId = encodeSessionSafeId(id);
+    if (action !== "archive" || !live.has(safeId)) {
+      continue;
+    }
+    const session = found.get(id) ?? { id, safeId, files: [] };
+    session.files.push(file);
+    found.set(id, session);
+  }
+  return [...found.values()];
+}
+
+type HeldWork = { block: string; archived: string[]; taken: string[]; toldBefore: boolean };
+
+/** Does a half-archived session hold undelivered work, live OR in the archive? `undefined`: no, its move may be finished. */
+async function heldWorkOf(
+  context: ArchiveContext,
+  session: HalfArchived,
+): Promise<HeldWork | undefined> {
+  const waiting = await deliveryBlockIn(context.archiveDir, session.safeId);
+  const block = waiting ?? (await deliveryBlockIn(context.hotDir, session.safeId));
+  if (block === undefined) {
+    return undefined;
+  }
+  const archived = await archivedFilesOf(context, session.safeId);
+  const taken = await findClobbers(context.hotDir, archived);
+  // A finished delivery file that stayed behind a newer one, reported when it happened: nothing left to do or to say.
+  const toldBefore =
+    waiting === undefined && archived.length > 0 && taken.length === archived.length;
+  return { block, archived, taken, toldBefore };
+}
+
+/** Make every such session whole again; without a writer (a dry run) only say so. Returns the ids this run leaves alone. */
+async function healHalfArchived(
+  context: ArchiveContext,
+  writer: ArchiveManifestWriter | undefined,
+  sessions: readonly HalfArchived[],
+  result: ArchiveRunResult,
+): Promise<Set<string>> {
+  const healed = new Set<string>();
+  for (const session of sessions) {
+    const work = await heldWorkOf(context, session);
+    if (!work) {
+      continue;
+    }
+    healed.add(session.id);
+    if (work.toldBefore) {
+      continue;
+    }
+    const why = `${session.id}: an earlier run was interrupted, and ${work.block}`;
+    if (!writer) {
+      result.warnings.push(`${why}; its archived files would be brought back on apply`);
+      continue;
+    }
+    const { back, stayed } = await bringBack(context, writer, session);
+    if (back.length + stayed.length > 0) {
+      result.warnings.push(`${why}; ${back.length} archived file(s) brought back`);
+    }
+    for (const { file, error } of stayed) {
+      result.failures.push({ id: session.id, file, error });
+    }
+  }
+  return healed;
 }
 
 function indexEntryFor(
@@ -774,17 +987,43 @@ async function hasRestoreSpace(
 
 type RestoreSkip = RestoreResult["skipped"][number];
 
+/**
+ * The id's files by logical name. A delivery file that atrium wrote for the archived id meanwhile is the newer one and
+ * stays in place: the archived one is left in the archive, and the session comes back all the same.
+ */
+async function logicalFilesToRestore(
+  context: ArchiveContext,
+  safeId: string,
+  files: readonly string[],
+  warnings: string[],
+): Promise<string[]> {
+  const logical = logicalFileSet(safeId, files);
+  const deliveryFile = deliveryFileNameFor(safeId);
+  const isNewer =
+    files.includes(recordFileNameFor(safeId)) &&
+    files.includes(deliveryFile) &&
+    (await fileExists(path.join(context.hotDir, deliveryFile)));
+  if (!isNewer) {
+    return logical;
+  }
+  warnings.push(
+    `${deliveryFile} exists in the hot dir and is kept; the archived one stays in ${context.archiveDir}, nothing was overwritten.`,
+  );
+  return logical.filter((file) => file !== deliveryFile);
+}
+
 /** Everything decidable before a single byte moves: no-clobber, residency, space. */
 async function planRestoreOrSkip(
   context: ArchiveContext,
   safeId: string,
   files: readonly string[],
+  warnings: string[],
 ): Promise<{ planned: RestorePlanEntry[] } | { skip: RestoreSkip }> {
   if (files.length === 0) {
     return { skip: { id: safeId, reason: "not-in-archive" } };
   }
   // No-clobber against LOGICAL names: the hot dir only ever holds plain files.
-  const logical = logicalFileSet(safeId, files);
+  const logical = await logicalFilesToRestore(context, safeId, files, warnings);
   const clobbers = await findClobbers(context.hotDir, logical);
   if (clobbers.length > 0) {
     const detail = clobbers.slice(0, 3).join(", ");
@@ -838,7 +1077,7 @@ async function restoreOneId(
   files: readonly string[],
   result: RestoreResult,
 ): Promise<void> {
-  const plan = await planRestoreOrSkip(context, safeId, files);
+  const plan = await planRestoreOrSkip(context, safeId, files, result.warnings);
   if ("skip" in plan) {
     result.skipped.push(plan.skip);
     return;
@@ -856,7 +1095,13 @@ async function restoreOneId(
     bytes: entry.logicalBytes,
     mtimeMs: entry.mtimeMs,
   }));
-  await writer.appendIdBlock(buildRestoreRows(writer, id, stats));
+  // A record that never left (a killed archive move) gets its row too. Its last one says "archive", and `--repair` would
+  // go by it and move the record away from the files that come back here.
+  const recordFile = recordFileNameFor(safeId);
+  const liveRecord = files.includes(recordFile)
+    ? []
+    : await statFileSet(context.hotDir, [recordFile]);
+  await writer.appendIdBlock(buildRestoreRows(writer, id, [...stats, ...liveRecord]));
   result.restored.push(
     await moveRestorePlan(context, id, safeId, plan.planned, staging.staged, result),
   );
@@ -1321,6 +1566,7 @@ export async function repairArchive(context: ArchiveContext): Promise<RepairResu
   await assertSameDevice(context.hotDir, context.archiveDir);
 
   const touchedMonths = new Set<string>();
+  const held = await holdHalfArchived(context, fold, result);
   for (const entry of fold.lastByFile.values()) {
     const found = await locateFile(context, entry.file);
     if (found === "neither") {
@@ -1328,7 +1574,7 @@ export async function repairArchive(context: ArchiveContext): Promise<RepairResu
       continue;
     }
     const target = entry.action === "archive" ? "archive" : "hot";
-    if (found === target) {
+    if (found === target || isHeld(held, entry)) {
       continue;
     }
     await completeRename(context, entry.file, target, result);
@@ -1341,6 +1587,50 @@ export async function repairArchive(context: ArchiveContext): Promise<RepairResu
     result.reindexedMonths.push(month);
   }
   return result;
+}
+
+/**
+ * The ids whose interrupted move must NOT be completed, because the session holds undelivered work, live or already in the
+ * archive. ⚠️ Asked before the rows are walked, and said even when every file is where its row says: a waiting message in
+ * the archive beside a live record is never "nothing to do".
+ */
+async function holdHalfArchived(
+  context: ArchiveContext,
+  fold: ManifestFold,
+  result: RepairResult,
+): Promise<Set<string>> {
+  const live = new Set(
+    (await fs.readdir(context.hotDir))
+      .filter(isSessionRecordFileName)
+      .map((file) => file.slice(0, -".json".length)),
+  );
+  const held = new Set<string>();
+  for (const session of halfArchivedSessions(fold, live)) {
+    const work = await heldWorkOf(context, session);
+    if (!work) {
+      continue;
+    }
+    held.add(session.id);
+    if (!work.toldBefore) {
+      result.warnings.push(heldWarning(context, session.id, work));
+    }
+  }
+  return held;
+}
+
+function isHeld(held: ReadonlySet<string>, entry: ManifestFoldEntry): boolean {
+  return entry.action === "archive" && held.has(entry.id);
+}
+
+function heldWarning(context: ArchiveContext, id: string, work: HeldWork): string {
+  const start = `${id} is live and not archived: ${work.block}`;
+  if (work.archived.length === 0) {
+    return `${start}.`;
+  }
+  const count = `${start}, and ${work.archived.length} of its files lie in ${context.archiveDir}`;
+  return work.taken.length === 0
+    ? `${count}. Bring them back with \`acpx sessions restore ${id}\`.`
+    : `${count}. \`acpx sessions restore\` would refuse, because ${work.taken.join(", ")} exists live too. The next archive run brings the others back and leaves that one where it is; nothing is overwritten.`;
 }
 
 async function completeRename(

@@ -6,7 +6,6 @@ import { localProofScope } from "../../pod/proof-scope.js";
 import { loadSqlite } from "../../pod/sqlite-loader.js";
 import { isRecordedPidPossiblyAlive, type RecordPidIdentity } from "../../process-identity.js";
 import { readSeatStore, seatFromStore } from "../persistence/seat-store.js";
-import { hasActiveSidecar } from "./identity.js";
 
 /**
  * The liveness gate — BRIEF §6.5. A RUN-TIME QUERY, not a static exclude list,
@@ -261,7 +260,7 @@ export type LivenessGateOptions = {
 /**
  * Evaluate liveness for one id, at APPLY time.
  *
- * ⚠️ RE-VALIDATE AGAINST THE LIVE RECORD, NOT AGAINST THE PLAN. `files` and `pid`
+ * ⚠️ RE-VALIDATE AGAINST THE LIVE RECORD, NOT AGAINST THE PLAN. `deliveryBlock` and `pid`
  * must be read immediately before the renames; that is the difference between a
  * safe run and one acting on a snapshot minutes old — and it is what makes a
  * just-restored session (whose files were renamed seconds ago) safe against a
@@ -269,8 +268,8 @@ export type LivenessGateOptions = {
  */
 export async function evaluateLiveness(
   id: string,
-  safeId: string,
-  files: readonly string[],
+  /** Why the id's delivery files block it (`undeliveredWork`, `retention.ts`); `undefined` when nothing does. */
+  deliveryBlock: string | undefined,
   pid: number | undefined,
   options: LivenessGateOptions,
   /**
@@ -298,7 +297,7 @@ export async function evaluateLiveness(
   if (isRecordedPidPossiblyAlive(pid, pidIdentity)) {
     return { live: true, signal: "pid-alive" };
   }
-  if (hasRecord && hasActiveSidecar(safeId, files)) {
+  if (hasRecord && deliveryBlock !== undefined) {
     return { live: true, signal: "active-sidecar" };
   }
   return wakeupVerdict(id, options.wakeups);

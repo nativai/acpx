@@ -305,19 +305,16 @@ test("A11 archive liveness: a session whose lease names a pod is live (not-local
   const options = { wakeups: { status: "absent" } as const };
   for (const podMode of [true, false]) {
     await withEnv(worldEnv(world, { podMode }), async () => {
-      assert.deepEqual(await evaluateLiveness(RECORD_ID, RECORD_ID, [], undefined, options), {
+      assert.deepEqual(await evaluateLiveness(RECORD_ID, undefined, undefined, options), {
         live: true,
         signal: "not-local-proof",
       });
     });
   }
   await withEnv(worldEnv(world, { podMode: true }), async () => {
-    assert.deepEqual(
-      await evaluateLiveness("rec-no-lease", "rec-no-lease", [], undefined, options),
-      {
-        live: false,
-      },
-    );
+    assert.deepEqual(await evaluateLiveness("rec-no-lease", undefined, undefined, options), {
+      live: false,
+    });
   });
 });
 

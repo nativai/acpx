@@ -164,8 +164,7 @@ test("a malformed seat store with a seat-addressed row is `unevaluable`: every i
     // …and the gate reads that as live for an id nobody named.
     const verdict = await evaluateLiveness(
       "some-unrelated-id",
-      "some-unrelated-id",
-      [],
+      undefined,
       undefined,
       { wakeups: result },
       false,

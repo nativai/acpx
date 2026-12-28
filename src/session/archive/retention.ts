@@ -6,6 +6,7 @@ import {
   isNonSessionRecordFile,
   isSessionRecordFileName,
 } from "../persistence/session-dir-files.js";
+import { deliveryBlockIn } from "./delivery-file.js";
 import {
   claimFileSets,
   claimOrphanFileSets,
@@ -87,6 +88,11 @@ export type ArchiveCandidate = {
   fileMtimes: ReadonlyMap<string, number>;
   /** `max(mtime)` over the WHOLE file set — the QUIET-WINDOW signal (see below). */
   newestMtimeMs: number;
+  /**
+   * What `deliveryBlockIn` said about the delivery files in `files`: why they block, or `null` for "read, nothing does".
+   * Absent = nobody read them, and then their presence blocks (`undeliveredWork`).
+   */
+  deliveryBlock?: string | null;
   record?: ArchiveRecordView;
   recordStatus: "ok" | "absent" | "unreadable";
   recordDetail?: string;
@@ -142,7 +148,12 @@ function safeDecode(safeId: string): string {
   }
 }
 
+/** A session with a live record of which the manifest says that some files are in the archive. */
+export type HalfArchived = { id: string; safeId: string; files: string[] };
+
 export type ArchivePlan = {
+  /** Left by a killed run; the apply step makes those whole again that hold undelivered work. Set by `planArchiveRun`. */
+  halfArchived?: HalfArchived[];
   /** Ordered: COMPANIONS BEFORE THEIR ANCHORS. See `orderForApply`. */
   selected: PlannedArchive[];
   blocked: BlockedArchive[];
@@ -446,12 +457,25 @@ export async function scanSessionDir(hotDir: string): Promise<{
   const { claimed, unclaimed } = claimFileSets(files, candidateIdsFrom(recordTables));
   const { orphans: orphanSets, ignored } = claimOrphanFileSets(unclaimed);
 
+  // Only beside a record: an orphan's delivery files never block (see `dynamicBlockerFor`).
+  const deliveryBlocks = new Map<string, string | null>();
+  await Promise.all(
+    [...claimed].map(async ([safeId, fileSet]) => {
+      if (hasActiveSidecar(safeId, fileSet)) {
+        deliveryBlocks.set(safeId, (await deliveryBlockIn(hotDir, safeId)) ?? null);
+      }
+    }),
+  );
+
   const candidates: ArchiveCandidate[] = [];
   for (const [safeId, fileSet] of claimed) {
     const view = recordTables.recordViews.get(safeId);
     candidates.push(
       view
-        ? makeCandidate(safeId, fileSet, view, "ok", stats)
+        ? {
+            ...makeCandidate(safeId, fileSet, view, "ok", stats),
+            deliveryBlock: deliveryBlocks.get(safeId),
+          }
         : makeCandidate(
             safeId,
             fileSet,
@@ -517,6 +541,16 @@ export function staticBlockerFor(
   return dynamicBlockerFor(candidate, boundaries, manifest);
 }
 
+/** Why the candidate's delivery files block it, as the scan read them; `undefined` when nothing does. */
+export function undeliveredWork(candidate: ArchiveCandidate): string | undefined {
+  if (!hasActiveSidecar(candidate.safeId, candidate.files)) {
+    return undefined;
+  }
+  return candidate.deliveryBlock === undefined
+    ? "delivery file not read"
+    : (candidate.deliveryBlock ?? undefined);
+}
+
 function dynamicBlockerFor(
   candidate: ArchiveCandidate,
   boundaries: RetentionBoundaries,
@@ -530,8 +564,9 @@ function dynamicBlockerFor(
   // case where the old spec text and the obvious code agree with each other and
   // are both wrong. The liveness gate carries the same carve-out — fixing only
   // one of the two sites leaves the ids blocked by the other.
-  if (candidate.record != null && hasActiveSidecar(candidate.safeId, candidate.files)) {
-    return { blocker: "active-delivery-sidecar" };
+  const undelivered = undeliveredWork(candidate);
+  if (candidate.record != null && undelivered !== undefined) {
+    return { blocker: "active-delivery-sidecar", detail: undelivered };
   }
   const restoreBlocker = restoreGraceBlockerFor(candidate, boundaries, manifest);
   if (restoreBlocker) {
@@ -1015,8 +1050,7 @@ async function applyLivenessGate(state: PlanState, input: PlanInput): Promise<vo
   for (const [id, planned] of Array.from(state.selected)) {
     const verdict = await evaluateLiveness(
       id,
-      planned.candidate.safeId,
-      planned.candidate.files,
+      undeliveredWork(planned.candidate),
       planned.candidate.record?.pid,
       input.liveness,
       planned.candidate.record != null,
