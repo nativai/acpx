@@ -214,7 +214,7 @@ export async function moveFileSet(
 export type SessionMove = {
   moved: string[];
   failed: { file: string; error: string }[];
-  /** Undelivered work turned up while the files moved. What `moved` names must go back: `putBackFiles`. */
+  /** Undelivered work turned up while the files moved: every file of the session must go back (`bringBack`). */
   undelivered?: string;
 };
 
@@ -266,32 +266,6 @@ async function newDeliveryFileIn(hotDir: string, safeId: string): Promise<string
   return (await findClobbers(hotDir, [deliveryFileNameFor(safeId)])).length > 0
     ? "a delivery file was written during the move"
     : undefined;
-}
-
-/**
- * The way back of `moveSessionToArchive`, record last. ⚠️ `link` + `unlink`, NOT `rename`: a rename would overwrite a file
- * atrium has written in the meantime. A name that is taken stays in the archive and is reported.
- */
-export async function putBackFiles(
-  archiveDir: string,
-  hotDir: string,
-  safeId: string,
-  moved: readonly string[],
-): Promise<{ file: string; error: string }[]> {
-  const recordFile = recordFileNameFor(safeId);
-  const stayed: { file: string; error: string }[] = [];
-  for (const file of [
-    ...moved.filter((name) => name !== recordFile),
-    ...moved.filter((name) => name === recordFile),
-  ]) {
-    try {
-      await fs.link(path.join(archiveDir, file), path.join(hotDir, file));
-      await fs.unlink(path.join(archiveDir, file));
-    } catch (error) {
-      stayed.push({ file, error: (error as NodeJS.ErrnoException).code ?? "put-back-failed" });
-    }
-  }
-  return stayed;
 }
 
 export type ApplyRevalidation =

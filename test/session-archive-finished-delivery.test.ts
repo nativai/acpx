@@ -3,6 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { encodeArchiveZst } from "../src/session/archive/compressed.js";
+import { ArchiveManifestWriter } from "../src/session/archive/manifest.js";
+import { buildRestoreRows, statFileSet } from "../src/session/archive/move.js";
 import {
   applyArchiveRun,
   createContext,
@@ -276,7 +278,6 @@ test("a NEW file written after the old one left: the session goes back to it, ne
           ]);
         },
       );
-      const b64 = (text: string): string => Buffer.from(text).toString("base64");
       assert.deepEqual(await bytesIn(store.hot), {
         ...before,
         [`${ID}.delivery.json`]: b64(WITH_QUEUED),
@@ -354,5 +355,174 @@ test("--repair does not finish an interrupted move of a session that holds undel
       repair.completed.map((c) => c.file),
       [`${ID}.json`],
     );
+  });
+});
+
+// ── the archiver is killed after the delivery file moved and before it was judged ────────────────────────────────────
+
+/** The state it leaves: the record live, the rest archived, and a waiting message in the archived delivery file. */
+async function killedWithMessage(store: Store): Promise<Record<string, string>> {
+  await session(store, ID, { ".delivery.json": FINISHED, [lock]: "" });
+  const whole = await bytesIn(store.hot);
+  await archiveRun(store);
+  await fs.rename(path.join(store.archive, `${ID}.json`), path.join(store.hot, `${ID}.json`));
+  await put(store.archive, `${ID}.delivery.json`, WITH_QUEUED);
+  return { ...whole, [`${ID}.delivery.json`]: b64(WITH_QUEUED) };
+}
+
+const b64 = (text: string): string => Buffer.from(text).toString("base64");
+const repairOnce = async (store: Store) => await repairArchive(createContext(store.hot, "repair"));
+
+test("killed, then --repair: the move is not completed, and the command it names works", async () => {
+  await withStore(async (store) => {
+    const whole = await killedWithMessage(store);
+    const archived = await bytesIn(store.archive);
+    const repair = await repairOnce(store);
+    assert.deepEqual([repair.completed, repair.lost], [[], []]);
+    assert.equal(repair.warnings.length, 1);
+    assert.match(repair.warnings[0] ?? "", new RegExp(`queued.*acpx sessions restore ${ID}`));
+    assert.deepEqual(await bytesIn(store.archive), archived);
+
+    const back = await runRestore(createContext(store.hot, "restore"), [ID]);
+    assert.deepEqual([back.skipped, back.failures], [[], []]);
+    assert.deepEqual(await bytesIn(store.hot), whole);
+    assert.deepEqual((await repairOnce(store)).warnings, []);
+    // The message is through: a repair must not take the record away from the files that came back.
+    await put(store.hot, `${ID}.delivery.json`, FINISHED);
+    assert.deepEqual((await repairOnce(store)).completed, []);
+  });
+});
+
+test("killed, then a night: the session is whole again by itself, compressed files and a reopened session included", async () => {
+  for (const reopened of [false, true]) {
+    await withStore(async (store) => {
+      const whole = await killedWithMessage(store);
+      const plain = path.join(store.archive, `${ID}.stream.ndjson`);
+      await put(
+        store.archive,
+        `${ID}.stream.ndjson.zst`,
+        encodeArchiveZst(await fs.readFile(plain)),
+      );
+      await fs.unlink(plain);
+      if (reopened) {
+        // What atrium does before it hands a message to a closed session. The run does not select it any more.
+        const record = JSON.stringify({
+          acpx_record_id: ID,
+          closed: false,
+          last_used_at: new Date().toISOString(),
+        });
+        await fs.writeFile(path.join(store.hot, `${ID}.json`), record);
+        whole[`${ID}.json`] = b64(record);
+      }
+      const run = await archiveRun(store);
+      assert.deepEqual([run.moved, run.failures], [[], []]);
+      assert.match(
+        run.warnings.join("\n"),
+        /interrupted, and a message is queued; 4 archived file\(s\) brought back/,
+      );
+      assert.deepEqual(await bytesIn(store.hot), whole);
+      assert.deepEqual(await bytesIn(store.archive), {});
+      const repair = await repairOnce(store);
+      assert.deepEqual([repair.completed, repair.lost, repair.warnings], [[], [], []]);
+    });
+  }
+});
+
+test("killed, then a night with a newer live delivery file: nothing is overwritten, both are kept, it is said every time", async () => {
+  await withStore(async (store) => {
+    const whole = await killedWithMessage(store);
+    const newer = delivery(message("delivering"));
+    await put(store.hot, `${ID}.delivery.json`, newer);
+    const asked = await repairOnce(store);
+    assert.deepEqual(asked.completed, []);
+    assert.match(
+      asked.warnings[0] ?? "",
+      /would refuse, because .*\.delivery\.json exists live too/,
+    );
+    const refused = await runRestore(createContext(store.hot, "restore"), [ID]);
+    assert.deepEqual(
+      refused.skipped.map((s) => s.reason),
+      ["already-in-hot-dir"],
+      "the warning is right",
+    );
+
+    for (let night = 1; night <= 2; night++) {
+      const run = await archiveRun(store);
+      assert.deepEqual(run.moved, []);
+      assert.deepEqual(
+        run.failures,
+        [{ id: ID, file: `${ID}.delivery.json`, error: "EEXIST" }],
+        `night ${night}`,
+      );
+      assert.deepEqual(await bytesIn(store.hot), { ...whole, [`${ID}.delivery.json`]: b64(newer) });
+      assert.deepEqual(await bytesIn(store.archive), { [`${ID}.delivery.json`]: b64(WITH_QUEUED) });
+    }
+    const repair = await repairOnce(store);
+    assert.deepEqual([repair.completed, repair.lost], [[], []]);
+    assert.match(repair.warnings[0] ?? "", /queued/);
+  });
+});
+
+test("every row settled, the record live, a waiting message in the archive (what an undo of 8a01df26 left): named, then healed", async () => {
+  await withStore(async (store) => {
+    const whole = await killedWithMessage(store);
+    const context = createContext(store.hot, "old-undo");
+    const writer = await ArchiveManifestWriter.open(store.archive, context.at, context.wave);
+    const stats = await statFileSet(store.hot, [`${ID}.json`]);
+    await writer.appendIdBlock(buildRestoreRows(writer, ID, stats));
+    await writer.close();
+    assert.match((await repairOnce(store)).warnings.join("\n"), /queued.*sessions restore/);
+    await archiveRun(store);
+    assert.deepEqual(await bytesIn(store.hot), whole);
+  });
+});
+
+test("killed while the session was going back: the next night finishes it", async () => {
+  await withStore(async (store) => {
+    const whole = await killedWithMessage(store);
+    // One file is already back, one exists under both names (between link and unlink), no row was written.
+    await fs.rename(
+      path.join(store.archive, `${ID}.messages.ndjson`),
+      path.join(store.hot, `${ID}.messages.ndjson`),
+    );
+    await fs.link(
+      path.join(store.archive, `${ID}.delivery.json`),
+      path.join(store.hot, `${ID}.delivery.json`),
+    );
+    const run = await archiveRun(store);
+    assert.deepEqual([run.moved, run.failures], [[], []]);
+    assert.deepEqual(await bytesIn(store.hot), whole);
+    assert.deepEqual(await bytesIn(store.archive), {});
+    assert.deepEqual((await repairOnce(store)).completed, []);
+  });
+});
+
+test("a killed move with finished messages is completed the next night, and a normal night never lists the archive for it", async () => {
+  const listings = async (store: Store): Promise<number> => {
+    const original = fs.readdir;
+    let count = 0;
+    const counting = (dir: unknown, ...rest: unknown[]): unknown => {
+      count += dir === store.archive ? 1 : 0;
+      return (original as (...args: unknown[]) => unknown)(dir, ...rest);
+    };
+    fs.readdir = counting as unknown as typeof original;
+    try {
+      await archiveRun(store);
+    } finally {
+      fs.readdir = original;
+    }
+    return count;
+  };
+  await withStore(async (store) => {
+    await session(store, ID, { ".delivery.json": FINISHED });
+    const whole = await bytesIn(store.hot);
+    const one = await listings(store);
+    await fs.rename(path.join(store.archive, `${ID}.json`), path.join(store.hot, `${ID}.json`));
+    assert.equal(await listings(store), one, "no message waits: no listing");
+    assert.deepEqual(await bytesIn(store.archive), whole);
+    // Control: the instrument sees the listing of the rare case.
+    await fs.rename(path.join(store.archive, `${ID}.json`), path.join(store.hot, `${ID}.json`));
+    await put(store.archive, `${ID}.delivery.json`, WITH_QUEUED);
+    assert.ok((await listings(store)) > one);
   });
 });

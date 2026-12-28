@@ -547,6 +547,10 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   "session/archive/compress-sweep.ts::rewriteShardBytes": NOT("ARCHIVE-INDEX shards"),
   "session/archive/compress-sweep.ts::listZstTargets": NOT("`.zst` names in the archive"),
   "session/archive/operations.ts::runRestore": NOT("archive dir, claimed to ids by longest prefix"),
+  "session/archive/operations.ts::archivedFilesOf": NOT(
+    "archive dir, claimed to ids by longest prefix",
+  ),
+  "session/archive/operations.ts::holdHalfArchived": { records: true }, // which records are live, by the predicate
   "session/archive/operations.ts::archiveStatus": NOT(
     "archive dir, claimed to ids by longest prefix",
   ),

@@ -148,7 +148,12 @@ function safeDecode(safeId: string): string {
   }
 }
 
+/** A session with a live record of which the manifest says that some files are in the archive. */
+export type HalfArchived = { id: string; safeId: string; files: string[] };
+
 export type ArchivePlan = {
+  /** Left by a killed run; the apply step makes those whole again that hold undelivered work. Set by `planArchiveRun`. */
+  halfArchived?: HalfArchived[];
   /** Ordered: COMPANIONS BEFORE THEIR ANCHORS. See `orderForApply`. */
   selected: PlannedArchive[];
   blocked: BlockedArchive[];
