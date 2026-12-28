@@ -1,15 +1,17 @@
 /**
  * THE CONTEXT ALARM — brick 4f3fa88c, decided by Daniel 2026-10-07 (brick 7f61daf9
- * `decision/DECISION.md`, items A–D).
+ * `decision/DECISION.md`, items A–D). The default's 600,000-token limit: brick 726c6705,
+ * Daniel 2026-12-28.
  *
  * An agent whose context fills is told so early enough to hand its work to a successor in
  * its seat, instead of being silently squeezed by its harness's auto-compaction.
  *
- * - **The level is a SEAT field** (`SeatRecord.contextAlarm`): default 90, `0` = off. A
- *   successor shares it by construction; children and forks have their own seats.
- * - **The default fires at 90 %, never later than the compaction point minus a runway**
- *   of 40,000 tokens (at most 10 % of the window). An EXPLICIT level is honoured as given,
- *   with a warning when it sits at or past the compaction point.
+ * - **The level is a SEAT field** (`SeatRecord.contextAlarm`): no level = the default,
+ *   `0` = off. A successor shares it by construction; children and forks have their own seats.
+ * - **The default fires at the lowest of three points:** 90 % of the window, the compaction
+ *   point minus a runway of 40,000 tokens (at most 10 % of the window), and 600,000 tokens.
+ *   An EXPLICIT level is honoured as given — 90 on a 1,000,000 window is 900,000 — with a
+ *   warning when it sits at or past the compaction point.
  * - **The compaction point is read at runtime from each harness** — every adapter names it
  *   in `usage_update._meta.contextCompaction.atTokens`. No static table.
  * - **Unknown window ⇒ window 0, usage 0 %, no alarm** — and no "unconfirmed" wording.
@@ -25,6 +27,8 @@
  */
 
 export const DEFAULT_CONTEXT_ALARM_PCT = 90;
+/** The DEFAULT speaks at this fill at the latest, whatever the window. A seat's own level does not. */
+export const DEFAULT_CONTEXT_ALARM_MAX_TOKENS = 600_000;
 export const CONTEXT_ALARM_RUNWAY_TOKENS = 40_000;
 export const CONTEXT_ALARM_RUNWAY_MAX_FRACTION = 0.1;
 /** The fixed marker the agent (and acpx-ui's chat) recognises the notice by. */
@@ -39,7 +43,7 @@ export type ContextFill = {
 };
 
 export type ContextAlarm = {
-  /** The effective level in percent; `0` = off. */
+  /** The seat's level in percent, or the default's 90; `0` = off. Where it speaks is `atTokens`. */
   readonly levelPct: number;
   /** The seat carries its own level (vs. the default). */
   readonly explicit: boolean;
@@ -47,6 +51,8 @@ export type ContextAlarm = {
   readonly atTokens: number | undefined;
   /** The default was moved earlier to keep the runway before compaction. */
   readonly movedForRunway: boolean;
+  /** The default stands at 600,000 tokens, earlier than 90 % of the window. */
+  readonly heldAtMax: boolean;
   /** An explicit level at or past the compaction point — honoured, with a warning. */
   readonly pastCompaction: boolean;
 };
@@ -88,22 +94,37 @@ export function resolveContextAlarm(
 ): ContextAlarm {
   const explicit = seatLevel !== undefined;
   const levelPct = seatLevel ?? DEFAULT_CONTEXT_ALARM_PCT;
-  const silent = { levelPct, explicit, movedForRunway: false, pastCompaction: false };
+  const silent = {
+    levelPct,
+    explicit,
+    movedForRunway: false,
+    heldAtMax: false,
+    pastCompaction: false,
+  };
   if (levelPct === 0 || fill.window <= 0) {
     return { ...silent, atTokens: undefined };
   }
   const atLevel = Math.floor((fill.window * levelPct) / 100);
-  const compactAt = fill.compactAt;
-  if (compactAt === undefined || compactAt <= 0) {
-    return { ...silent, atTokens: atLevel };
-  }
+  const compactAt = fill.compactAt !== undefined && fill.compactAt > 0 ? fill.compactAt : undefined;
   if (explicit) {
-    return { ...silent, atTokens: atLevel, pastCompaction: atLevel >= compactAt };
+    const pastCompaction = compactAt !== undefined && atLevel >= compactAt;
+    return { ...silent, atTokens: atLevel, pastCompaction };
   }
-  const latest = compactAt - contextAlarmRunway(fill.window);
-  return latest < atLevel
-    ? { ...silent, atTokens: Math.max(1, latest), movedForRunway: true }
-    : { ...silent, atTokens: atLevel };
+  return { ...silent, ...defaultAlarmPoint(fill.window, atLevel, compactAt) };
+}
+
+/** The lowest of the default's three points, and which of them moved it off 90 %. */
+function defaultAlarmPoint(
+  window: number,
+  atLevel: number,
+  compactAt: number | undefined,
+): Partial<Pick<ContextAlarm, "movedForRunway" | "heldAtMax">> & { atTokens: number } {
+  const atMost = Math.min(atLevel, DEFAULT_CONTEXT_ALARM_MAX_TOKENS);
+  const beforeCompaction =
+    compactAt === undefined ? atMost : compactAt - contextAlarmRunway(window);
+  return beforeCompaction < atMost
+    ? { atTokens: Math.max(1, beforeCompaction), movedForRunway: true }
+    : { atTokens: atMost, heldAtMax: atMost < atLevel };
 }
 
 /** Percent of the window, one decimal; `0` when the window is unknown (Daniel's rule). */
@@ -175,7 +196,16 @@ function alarmClause(fill: ContextFill, alarm: ContextAlarm): string {
       contextAlarmRunway(fill.window),
     )}-token runway before auto-compaction)`;
   }
+  if (alarm.heldAtMax) {
+    return `your alarm (${heldAtMaxReason(fill)} of your window)`;
+  }
   return `your ${alarm.levelPct} % alarm`;
+}
+
+/** Why the default stands at 600,000 and not at 90 %; the caller says whose window. */
+function heldAtMaxReason(fill: ContextFill): string {
+  const share = pct((DEFAULT_CONTEXT_ALARM_MAX_TOKENS / fill.window) * 100);
+  return `default: ${tokens(DEFAULT_CONTEXT_ALARM_MAX_TOKENS)} tokens at the latest, here ${share}`;
 }
 
 /**
@@ -217,6 +247,8 @@ export function formatContextLine(fill: ContextFill, alarm: ContextAlarm): strin
   let level: string;
   if (alarm.levelPct === 0) {
     level = "alarm off";
+  } else if (alarm.heldAtMax) {
+    level = `alarm at ${tokens(DEFAULT_CONTEXT_ALARM_MAX_TOKENS)} (${heldAtMaxReason(fill)} of this window)`;
   } else {
     const where = alarm.atTokens !== undefined ? ` at ${tokens(alarm.atTokens)}` : "";
     const how = alarm.explicit ? "" : " (default)";
