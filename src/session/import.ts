@@ -8,6 +8,7 @@ import { effectiveCreateCwd } from "../config/session-root.js";
 import { AcpxOperationalError } from "../errors.js";
 import type { AcpJsonRpcMessage, SessionRecord } from "../types.js";
 import { UNKNOWN_TOP_LEVEL_FIELDS } from "../types.js";
+import { archivedRecordIdRefusal } from "./archive/record-id.js";
 import { defaultSessionEventLog, sessionEventActivePath } from "./event-log.js";
 import { setLoggedMessageCount } from "./messages-log-bookkeeping.js";
 import { messagesLogPath } from "./messages-log.js";
@@ -136,6 +137,10 @@ async function importRecordId(sessionsDir: string, requested: string | undefined
       "record-id destination already exists; refusing to import another session",
       "record-exists",
     );
+  }
+  const archived = await archivedRecordIdRefusal(requested);
+  if (archived) {
+    throw importError(archived, "record-exists");
   }
   return requested;
 }

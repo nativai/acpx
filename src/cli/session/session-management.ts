@@ -38,6 +38,7 @@ import {
 import { bindDefaultAccountToSessionOptionsAsync } from "../../runtime/engine/default-account-binding.js";
 import { applyLifecycleSnapshotToRecord } from "../../runtime/engine/lifecycle.js";
 import { persistSessionOptions } from "../../runtime/engine/session-options.js";
+import { archivedRecordIdRefusal } from "../../session/archive/record-id.js";
 import {
   persistAndApplyRequestedEffort,
   persistRequestedOutputStyle,
@@ -589,15 +590,29 @@ async function reconcileSeatAndBrickForCreate(
   };
 }
 
-function assertRecordIdFree(recordId: string | undefined): void {
-  if (recordId) {
-    // A plain existence check — it must not open the spawn ledger (that took the box-wide
-    // SQLite write lock on every session creation, brick 750d674d).
-    if (existsSync(path.join(sessionBaseDir(), sessionRecordFileName(recordId)))) {
+/**
+ * Before anything starts: the id the new record will carry is free. `resumedId` is what a
+ * `--resume-session` create without `--record-id` will use (`options.recordId ?? sessionId`): for it
+ * only the archive is looked at, an active record is as it always was.
+ */
+async function assertRecordIdFree(recordId: string | undefined, resumedId?: string): Promise<void> {
+  const id = recordId ?? resumedId;
+  if (!id) {
+    return;
+  }
+  // A plain existence check — it must not open the spawn ledger (that took the box-wide
+  // SQLite write lock on every session creation, brick 750d674d).
+  if (existsSync(path.join(sessionBaseDir(), sessionRecordFileName(id)))) {
+    if (recordId) {
       throw new Error(
         "record-id destination already exists; refusing to create another ACP session",
       );
     }
+    return;
+  }
+  const archived = await archivedRecordIdRefusal(id);
+  if (archived) {
+    throw new Error(archived);
   }
 }
 
@@ -698,7 +713,7 @@ async function createSessionRecordWithClient(
 ): Promise<SessionRecord> {
   const cwd = absolutePath(inputOptions.cwd);
   const options = await reconcileSeatAndBrickForCreate(inputOptions);
-  assertRecordIdFree(options.recordId);
+  await assertRecordIdFree(options.recordId, options.resumeSessionId);
   await withTimeout(client.start(), options.timeoutMs);
   let sessionId: string;
   let acpSessionId: string;
@@ -1023,7 +1038,7 @@ export async function createSleepingSession(
     ),
   };
   const options = await reconcileSeatAndBrickForCreate(bound);
-  assertRecordIdFree(options.recordId);
+  await assertRecordIdFree(options.recordId);
   const sessionOptions = options.forkFromSessionId
     ? options.sessionOptions
     : withDefaultModelForNewSession(options.agentCommand, options.sessionOptions);
