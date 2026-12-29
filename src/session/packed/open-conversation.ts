@@ -5,6 +5,7 @@ import { ZST_SUFFIX } from "../archive/compressed.js";
 import type { HeldLock } from "../persistence/identity-file-lock.js";
 import { namesAgentSession } from "../sleeping.js";
 import { stampConversationOpened, withConversationLock } from "./conversation-lock.js";
+import { askServerAgain } from "./fresh-dir.js";
 import { notUnpacked, opensAsFile, packedPathFor, unpackInPlace } from "./packed-file.js";
 
 /**
@@ -79,6 +80,8 @@ async function openOnFullDisk(
 /** Unpacks what is packed among these paths; returns the plain paths it put back. */
 export async function unpackAll(plainPaths: string[], lock: HeldLock): Promise<string[]> {
   const unpacked: string[] = [];
+  // Another pod may have packed or unpacked it a moment ago, holding the lock this start waited for.
+  await Promise.all([...new Set(plainPaths.map((file) => path.dirname(file)))].map(askServerAgain));
   // Asked side by side: a Claude conversation may lie under any of a dozen accounts, on a network disk.
   const packed = await Promise.all(
     plainPaths.map(async (plainPath) => await opensAsFile(packedPathFor(plainPath))),

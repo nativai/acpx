@@ -353,11 +353,8 @@ test("a sub-agent's file waits for its session: that session's lock held means i
       assert.equal(report.leftOut["in use right now"], 2);
     });
     assert.ok(isPlain(child));
-    const started = performance.now();
     await box.night();
     assert.ok(isPacked(child));
-    // Two questions about one session: the second must not be answered from the machine's memory.
-    assert.ok(performance.now() - started >= 1_500);
   });
 });
 
@@ -695,6 +692,51 @@ test("a dry run looks and changes nothing; leftovers and old stamps go with a re
     await box.night();
     assert.equal(await conversationOpenedAtMs(uuid(77)), undefined);
     assert.ok(await conversationOpenedAtMs(uuid(78)));
+  });
+});
+
+test("a killed unpacking's large leftover goes after an hour, never the last form of a conversation", async () => {
+  await withBox(async (box) => {
+    const plain = closed(box, 1);
+    const name = (n: number) => `${box.claude(n)}.4711.${uuid(900 + n)}.tmp`;
+    const own = name(1);
+    const lonely = name(2);
+    const foreign = `${plain}.backup.tmp`;
+    for (const file of [own, lonely, foreign]) {
+      put(file, "x".repeat(9_000), 30); // it carries the conversation's old time: its age is not its mtime
+    }
+    fs.rmSync(box.claude(2));
+    const later = (ms: number) => ({ now: () => Date.now() + ms });
+    const night = async (ms: number) =>
+      await packOldConversations({
+        folders: { hotDir: box.hot, archiveDir: box.archive },
+        apply: true,
+        ...later(ms),
+      });
+    await night(50 * 60_000);
+    assert.ok(fs.existsSync(own), "somebody may still be writing it");
+    const report = await night(61 * 60_000);
+    assert.ok(!fs.existsSync(own));
+    assert.ok(fs.existsSync(foreign), "not a name of ours");
+    assert.ok(fs.existsSync(lonely));
+    assert.match(report.failures[0]?.error ?? "", /all that is left of this conversation/);
+  });
+});
+
+test("the packed file's time is the original's or a hair earlier, never later", async () => {
+  await withBox(async (box) => {
+    const nanos = ["000000000", "000000001", "123456789", "499999999", "999999999"];
+    const files = Array.from({ length: 30 }, (_, n) => {
+      const plain = closed(box, n);
+      const nano = nanos[n] ?? String(Math.floor(Math.random() * 1e9)).padStart(9, "0");
+      spawnSync("touch", ["-d", `2026-11-01T10:00:00.${nano}Z`, plain]);
+      return { plain, at: fs.statSync(plain, { bigint: true }).mtimeNs };
+    });
+    await box.night();
+    for (const { plain, at } of files) {
+      const late = fs.statSync(`${plain}.zst`, { bigint: true }).mtimeNs - at;
+      assert.ok(late <= 0n && late > -2_000n, `${late} ns`);
+    }
   });
 });
 

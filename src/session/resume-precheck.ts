@@ -6,8 +6,10 @@ import {
   knownTranscriptConfigDirs,
   resolveExistingTranscriptPath,
   resolvePackedTranscriptPath,
+  transcriptJsonlPath,
 } from "../config/subscription-transcript.js";
 import { AcpxOperationalError } from "../errors.js";
+import { askServerAgain } from "./packed/fresh-dir.js";
 import { sessionBaseDir, sessionRecordFileName } from "./persistence.js";
 
 /**
@@ -66,6 +68,7 @@ function resumeNotFoundError(resumeSessionId: string, cwd: string): AcpxOperatio
 
 async function claudeTranscriptExists(cwd: string, acpSessionId: string): Promise<boolean> {
   for (const configDir of knownTranscriptConfigDirs()) {
+    await askServerAgain(path.dirname(transcriptJsonlPath(configDir, cwd, acpSessionId)));
     if (
       (await resolveExistingTranscriptPath(configDir, cwd, acpSessionId)) ||
       (await resolvePackedTranscriptPath(configDir, cwd, acpSessionId)) // unpacked by the start itself

@@ -7,7 +7,6 @@ import {
   fsyncDir,
   MAX_COMPRESS_INPUT_BYTES,
   MAX_COMPRESSED_RATIO,
-  setMtime,
   sha256Hex,
   writeNewFileSynced,
 } from "../archive/compressed.js";
@@ -23,6 +22,7 @@ import {
   opensAsFile,
   packedPathFor,
   readConversationFile,
+  setTimeNotLater,
   unpackInPlace,
   type OpenedFile,
 } from "./packed-file.js";
@@ -40,6 +40,8 @@ export type PackDeps = {
   /** Asked holding the lock; a reason leaves the conversation alone. */
   whyNot: (candidate: Candidate, mtimeMs: number) => Promise<string | undefined>;
 };
+
+const msOf = ({ mtimeNs }: OpenedFile): number => Number(mtimeNs) / 1e6;
 
 /** The packed form did not give back the very same bytes: something is wrong with this machine; stop. */
 export class PackProofError extends Error {}
@@ -105,7 +107,7 @@ async function writeProven(
     throw new PackProofError(`${packedPath}: the packed bytes do not unpack to the original`);
   }
   await fs.chmod(temp, plain.mode);
-  await setMtime(temp, plain.mtimeMs);
+  await setTimeNotLater(temp, plain.mtimeNs);
 }
 
 /** The second comparison, in the lock: the file is still the one that was packed, byte for byte. */
@@ -115,13 +117,13 @@ async function whyNotPack(
   deps: PackDeps,
 ): Promise<string | undefined> {
   const now = await openAndRead(candidate.plainPath);
-  if (!now || now.mtimeMs !== packedFrom.mtimeMs || !now.bytes.equals(packedFrom.bytes)) {
+  if (!now || now.mtimeNs !== packedFrom.mtimeNs || !now.bytes.equals(packedFrom.bytes)) {
     return "changed meanwhile";
   }
   if (await opensAsFile(packedPathFor(candidate.plainPath))) {
     return "both forms"; // settled by the next night
   }
-  return await deps.whyNot(candidate, now.mtimeMs);
+  return await deps.whyNot(candidate, msOf(now));
 }
 
 /**
@@ -146,7 +148,7 @@ async function dropPlain(
     size: plain.bytes.length,
     sha256: sha256Hex(plain.bytes),
     packedSize,
-    mtimeMs: plain.mtimeMs,
+    mtimeMs: msOf(plain),
     ...candidate.origin,
   });
   for (const lock of locks) {
@@ -213,6 +215,28 @@ export async function settleAside(
   return await ifFree(id, settle);
 }
 
+/**
+ * A temporary file that a killed packing or unpacking left, as large as its conversation. It goes only
+ * while a real form of that conversation is there: never the last form of anything.
+ */
+export async function removeLeftover({
+  file,
+  plainPath,
+  id,
+}: {
+  file: string;
+  plainPath: string;
+  id: string;
+}): Promise<{ status: "removed" } | { status: "left"; why: string }> {
+  return await ifFree(id, async () => {
+    if (!(await opensAsFile(plainPath)) && !(await opensAsFile(packedPathFor(plainPath)))) {
+      throw new Error(`${file} is all that is left of this conversation; it stays`);
+    }
+    await fs.rm(file, { force: true });
+    return { status: "removed" };
+  });
+}
+
 /** In one piece as a rule; line by line when a joining moved a late line behind a later one. */
 function holdsEveryLine(conversation: Buffer, original: Buffer): boolean {
   if (conversation.includes(original)) {
@@ -251,7 +275,7 @@ export async function settleBoth(candidate: Candidate, deps: PackDeps): Promise<
     if (!plain || !packed) {
       return { status: "left", why: "settled meanwhile" };
     }
-    const why = await deps.whyNot(candidate, plain.mtimeMs);
+    const why = await deps.whyNot(candidate, msOf(plain));
     return why === undefined
       ? await settleForms(candidate, plain, packed.bytes, locks, deps)
       : { status: "left", why };

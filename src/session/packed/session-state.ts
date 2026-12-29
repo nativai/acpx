@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { queueLockFilePath } from "../../cli/queue/paths.js";
+import { queueBaseDir, queueLockFilePath } from "../../cli/queue/paths.js";
 import {
   knownTranscriptConfigDirs,
   legacyTranscriptCwdHash,
@@ -9,6 +9,7 @@ import {
 import { deliveryBlockIn } from "../archive/delivery-file.js";
 import { isSessionRecordFileName } from "../persistence/session-dir-files.js";
 import { conversationOpenedAtMs } from "./conversation-lock.js";
+import { askServerAgain } from "./fresh-dir.js";
 import { IDLE_MS, type Candidate } from "./pack-select.js";
 import { opensAsFile } from "./packed-file.js";
 
@@ -66,25 +67,7 @@ export type StateDeps = {
   /** Real paths of the accounts' folders in which a start looks for a Claude conversation. */
   claudeDirs: ReadonlySet<string>;
   now: () => number;
-  /** When this run last asked about a conversation (`performance.now()`); see `askAfresh`. */
-  asked: Map<string, number>;
 };
-
-const NFS_ABSENCE_CACHE_MS = 1_500;
-
-/**
- * ⚠️ On the shared NFS volume "no such file" is remembered by this machine for up to a second (`acdirmin=1`).
- * Asked twice in a row about one session — a Codex session with several sub-agents — the second answer could
- * miss the lease or stamp of a start in between. So the second question waits the first one out.
- */
-async function askAfresh(id: string, deps: StateDeps): Promise<void> {
-  const last = deps.asked.get(id);
-  if (last !== undefined) {
-    const wait = last + NFS_ABSENCE_CACHE_MS - performance.now();
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, wait)));
-  }
-  deps.asked.set(id, performance.now());
-}
 
 export async function claudeDirsAStartKnows(): Promise<ReadonlySet<string>> {
   const dirs = knownTranscriptConfigDirs();
@@ -103,10 +86,13 @@ export async function whyNotNow(
   mtimeMs: number,
   deps: StateDeps,
 ): Promise<string | undefined> {
+  // Another machine's start may have written its lease, its message or its record a moment ago. The stamp
+  // asks for itself (`conversationOpenedAtMs`).
+  await askServerAgain(queueBaseDir());
+  await askServerAgain(deps.folders.hotDir);
   let lastUsed = mtimeMs;
   let sessions: SessionNow[] = [];
   for (const id of candidate.chain) {
-    await askAfresh(id, deps);
     const names = deps.records.get(id) ?? [];
     sessions = await Promise.all(names.map(async (name) => await readSession(name, deps.folders)));
     const blocked = sessions.find((session) => session.blocked !== undefined);

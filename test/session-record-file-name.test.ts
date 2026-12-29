@@ -582,6 +582,9 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   "session/packed/conversation-lock.ts::removeStampsOlderThan": NOT("the opened stamps"),
   "session/packed/pack-select.ts::names": NOT("the transcript folders of Claude and Codex"),
   "session/packed/pack-state.ts::readKnownOrigins": NOT("the packer's own lists"),
+  "session/packed/fresh-dir.ts::openFolder": NOT(
+    "nothing: it opens a folder so that NFS asks again",
+  ),
   "session/packed/open-conversation.ts::findCodexConversation": NOT("Codex's own conversations"),
   "session/packed/open-conversation.ts::namesIn": NOT("one day's folder of Codex's conversations"),
   "cli/transcripts-packed.ts::readdirOrEmpty": NOT("the transcript folders of Claude and Codex"),

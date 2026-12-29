@@ -137,6 +137,29 @@ test("opening puts the plain file back: same bytes, same time, packed one gone, 
   });
 });
 
+test("the time of the unpacked file is the packed one's or a hair earlier, never later", async () => {
+  await withBox(async (box) => {
+    const plain = box.plain("subA");
+    const timeOf = (file: string) => fs.statSync(file, { bigint: true }).mtimeNs;
+    const nanos = ["000000000", "000000001", "123456789", "499999999", "999999999", "123000000"];
+    for (let n = 0; n < 40; n += 1) {
+      const nano = nanos[n] ?? String(Math.floor(Math.random() * 1e9)).padStart(9, "0");
+      const packed = putPacked(plain);
+      spawnSync("touch", ["-d", `2026-11-01T10:00:00.${nano}Z`, packed]);
+      const before = timeOf(packed);
+      assert.equal(
+        before % 1_000_000_000n,
+        BigInt(nano),
+        "the control: the disk keeps nanoseconds",
+      );
+      await openConversation(ID, () => [plain]);
+      const late = timeOf(plain) - before;
+      assert.ok(late <= 0n && late > -2_000n, `${late} ns at .${nano}`);
+      fs.rmSync(plain);
+    }
+  });
+});
+
 test("both forms there: the plain one counts and neither is touched", async () => {
   await withBox(async (box) => {
     const plain = put(box.plain("subA"), `${TALK}later\n`);
@@ -475,6 +498,78 @@ test("no room to write the unpacked file: refused, the packed one stays, no left
   });
 });
 
+/**
+ * A machine's memory of "not there" (NFS, `acdirmax=1`), as measured between two machines: a remembered name
+ * is absent for every `open`, until somebody opens its folder. One process on a local disk cannot have it.
+ */
+function rememberAbsent(files: string[]): void {
+  const absent = new Set(files);
+  const { open, opendir, access, stat } = fsp;
+  const asked = <T>(real: (file: string, ...rest: never[]) => Promise<T>) =>
+    (async (file: string, ...rest: never[]) => {
+      if (absent.has(file)) {
+        throw Object.assign(new Error(`ENOENT, remembered: ${file}`), { code: "ENOENT" });
+      }
+      return await real(file, ...rest);
+    }) as never;
+  mock.method(fsp, "open", asked(open as never));
+  mock.method(fsp, "access", asked(access as never));
+  mock.method(fsp, "stat", asked(stat as never));
+  mock.method(fsp, "opendir", (async (dir: string) => {
+    for (const file of absent) {
+      if (path.dirname(file) === dir) {
+        absent.delete(file);
+      }
+    }
+    return await opendir(dir);
+  }) as typeof fsp.opendir);
+}
+
+test("packed by another pod a moment ago: a remembered 'not there' is no answer, for no reader and no start", async () => {
+  await withBox(async (box) => {
+    const claude = box.plain("subB");
+    const codex = codexPath(box);
+    const pack = (): void => {
+      mock.restoreAll();
+      for (const file of [claude, codex]) {
+        fs.rmSync(file, { force: true });
+      }
+      putPacked(claude);
+      put(`${codex}.zst`, codexFrame(TALK));
+      rememberAbsent([claude, codex, `${claude}.zst`, `${codex}.zst`]);
+    };
+    for (const file of [claude, codex]) {
+      pack();
+      assert.equal((await readConversationFile(file))?.form, "packed");
+      pack();
+      await openConversation(ID, () => [file]);
+      assert.equal(text(file), TALK);
+    }
+    pack();
+    assert.equal(await locateClaudeForkSourceTranscript(box.dir("subA"), CWD, ID), claude);
+    pack();
+    const moved = await ensureTranscriptAtConfigDir(record(), box.dir("subC"));
+    assert.equal(moved.status, "ported");
+    pack();
+    await refuseUnresumableConversation({
+      resumeSessionId: ID,
+      recordId: "none",
+      cwd: CWD,
+      agentCommand: CLAUDE,
+    });
+  });
+});
+
+test("a conversation that does not exist is 'missing' without any wait", async () => {
+  await withBox(async (box) => {
+    const started = performance.now();
+    const found = await ensureTranscriptAtConfigDir(record(), box.dir("subC"));
+    assert.equal(found.status, "missing");
+    assert.equal(await readConversationFile(box.plain("subA")), undefined);
+    assert.ok(performance.now() - started < 500);
+  });
+});
+
 // ─── the readers ───────────────────────────────────────────────────────────────────────────────────
 
 test("readers that do not read a packed file say that they met one", async () => {
@@ -637,6 +732,49 @@ test("unpack refuses before the first file when not everything fits, and says ho
   });
 });
 
+test("unpack --all goes on over a file that vanishes, a link to nothing and a folder; each has its row", async () => {
+  await withBox(async (box) => {
+    const ids = [1, 2, 3, 4].map((n) => `0a1b2c3d-1111-4222-8333-00000000000${n}`);
+    const [vanished, link, folder, good] = ids.map((id) => box.plain("subA", id));
+    putPacked(vanished);
+    putPacked(good);
+    fs.symlinkSync("/nowhere", `${link}.zst`);
+    fs.mkdirSync(`${folder}.zst`);
+    const run = async (params: { sessionId?: string; before?: () => void }) => {
+      const rows: Array<{ path: string; status: string; error?: string }> = [];
+      const code = await unpackConversations({
+        sessionId: params.sessionId,
+        all: params.sessionId === undefined,
+        json: true,
+        freeBytes: async () => {
+          params.before?.(); // between the list and the first file
+          return 2 ** 40;
+        },
+        print: (line) => rows.push(JSON.parse(line) as (typeof rows)[number]),
+      });
+      return { code, of: (file: string) => rows.find((row) => row.path === file) };
+    };
+    const opened = (): void => {
+      fs.rmSync(`${vanished}.zst`);
+      put(vanished, TALK);
+    };
+    const all = await run({ before: opened });
+    assert.equal(all.code, 1);
+    assert.equal(all.of(vanished)?.status, "gone");
+    assert.equal(all.of(good)?.status, "unpacked");
+    assert.match(all.of(link)?.error ?? "", /link to nothing/);
+    assert.match(all.of(folder)?.error ?? "", /EISDIR|directory/i);
+    assert.equal(text(good), TALK);
+
+    fs.rmSync(vanished);
+    putPacked(vanished);
+    const one = await run({ sessionId: ids[0], before: opened });
+    assert.deepEqual([one.code, one.of(vanished)?.status], [0, "gone"]);
+    assert.equal((await run({ sessionId: ids[1] })).code, 1);
+    assert.equal((await run({ sessionId: ids[2] })).code, 1);
+  });
+});
+
 test("acpx transcripts unpack: one conversation, or all; a damaged one is named and stops nothing", async () => {
   await withBox(async (box) => {
     const other = "0a1b2c3d-1111-4222-8333-777777777777";
@@ -658,5 +796,31 @@ test("acpx transcripts unpack: one conversation, or all; a damaged one is named 
     assert.equal(text(box.plain("subB", other)), TALK);
     assert.equal(text(codexPath(box)), TALK);
     assert.equal(Math.round(fs.statSync(codexPath(box)).mtimeMs), OLD.getTime());
+  });
+});
+
+// Independent test, brick 234fb6c8 (VERIFICATION-1.md, section 5): `--all` is the way back for a whole box,
+// so one entry that cannot be looked at must not stop it. Red on f3401d55: a raw ENOENT, nothing unpacked.
+test("unpack --all: a packed file that is gone before the check for room stops nobody else", async () => {
+  await withBox(async (box) => {
+    const { unpackConversations } = await import("../src/cli/transcripts-packed.js");
+    const good = [ID, "0a1b2c3d-1111-4222-8333-444455557777"].map((id) => box.plain("subA", id));
+    good.forEach((plain) => putPacked(plain));
+    // Listed by name, not there when opened: what a file looks like that a start has just put back.
+    fs.symlinkSync(
+      path.join(box.home, "gone"),
+      `${box.plain("subA", "0a1b2c3d-1111-4222-8333-000000000000")}.zst`,
+    );
+    const code = await unpackConversations({
+      sessionId: undefined,
+      all: true,
+      json: true,
+      freeBytes: async () => 2 ** 40,
+      print: () => {},
+    });
+    assert.ok(code === 0 || code === 1, `exit ${code}`);
+    for (const plain of good) {
+      assert.equal(text(plain), TALK);
+    }
   });
 });

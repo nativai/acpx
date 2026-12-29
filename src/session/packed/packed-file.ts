@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
-import { AcpxOperationalError } from "../../errors.js";
+import { ConversationNotOpenedError } from "../../errors.js";
 import { uniqueTempPath } from "../../temp-name.js";
 import {
   ArchivedFileCorrupt,
@@ -13,13 +13,13 @@ import {
   isArchivedFileCorrupt,
   parseFooter,
   permissionBits,
-  setMtime,
   sha256Hex,
   writeNewFileSynced,
   ZST_SUFFIX,
   zstdFrameLength,
 } from "../archive/compressed.js";
 import type { HeldLock } from "../persistence/identity-file-lock.js";
+import { askServerAgain } from "./fresh-dir.js";
 
 /**
  * A packed conversation file (brick 234fb6c8, CONTRACT.md 1, 2, 5): `<file>.jsonl.zst` beside where
@@ -27,7 +27,7 @@ import type { HeldLock } from "../persistence/identity-file-lock.js";
  * the plain zstd frame Codex itself reads. Both forms there: the plain one counts.
  *
  * ⚠️ NEVER REPORT A PACKED FILE THAT DOES NOT CHECK OUT AS "ABSENT". The harness would then start an
- * empty conversation; it is always `PackedConversationError`, and nothing on disk is changed.
+ * empty conversation; it is always `ConversationNotOpenedError`, and nothing on disk is changed.
  */
 
 export function packedPathFor(plainPath: string): string {
@@ -39,25 +39,8 @@ export function isCodexRolloutName(name: string): boolean {
   return name.startsWith("rollout-");
 }
 
-export class PackedConversationError extends AcpxOperationalError {
-  constructor(
-    readonly packedPath: string,
-    detailCode: "PACKED_CONVERSATION_DAMAGED" | "PACKED_CONVERSATION_NOT_UNPACKED",
-    message: string,
-    cause: unknown,
-  ) {
-    super(message, {
-      cause: cause instanceof Error ? cause : undefined,
-      outputCode: "RUNTIME",
-      detailCode,
-      origin: "runtime",
-    });
-  }
-}
-
-function damaged(packedPath: string, cause: ArchivedFileCorrupt): PackedConversationError {
-  return new PackedConversationError(
-    packedPath,
+function damaged(packedPath: string, cause: ArchivedFileCorrupt): ConversationNotOpenedError {
+  return new ConversationNotOpenedError(
     "PACKED_CONVERSATION_DAMAGED",
     `The packed conversation ${packedPath} is damaged (${cause.message}). Nothing was started and ` +
       `nothing was changed. To open it again, put a good copy of this file back from a backup of the ` +
@@ -66,10 +49,9 @@ function damaged(packedPath: string, cause: ArchivedFileCorrupt): PackedConversa
   );
 }
 
-export function notUnpacked(packedPath: string, cause: unknown): PackedConversationError {
+export function notUnpacked(packedPath: string, cause: unknown): ConversationNotOpenedError {
   const why = cause instanceof Error ? cause.message : String(cause);
-  return new PackedConversationError(
-    packedPath,
+  return new ConversationNotOpenedError(
     "PACKED_CONVERSATION_NOT_UNPACKED",
     `The packed conversation ${packedPath} could not be unpacked (${why}). Nothing was started; the ` +
       `packed file is untouched. Remove the cause (disk space, access rights) and try again`,
@@ -180,11 +162,11 @@ export function decodePacked(data: Buffer, packedPath: string): Buffer {
   }
 }
 
-export type OpenedFile = { bytes: Buffer; mtimeMs: number; mode: number };
+export type OpenedFile = { bytes: Buffer; mtimeNs: bigint; mode: number };
 
 /**
- * Undefined only when the file is not there. ⚠️ OPENED, NEVER `stat`ED FIRST: on the shared NFS volume a
- * stat may answer from this client's cache for a second after another pod replaced the file.
+ * Undefined only when the file is not there. Opened, never `stat`ed first: on NFS an open sees the newest
+ * content of a file that exists. ⚠️ "Not there" can still be a second old: see `askServerAgain`.
  */
 export async function openAndRead(file: string): Promise<OpenedFile | undefined> {
   let handle: fs.FileHandle;
@@ -197,11 +179,11 @@ export async function openAndRead(file: string): Promise<OpenedFile | undefined>
     throw error;
   }
   try {
-    const stat = await handle.stat();
+    const stat = await handle.stat({ bigint: true });
     return {
       bytes: await handle.readFile(),
-      mtimeMs: stat.mtimeMs,
-      mode: permissionBits(stat.mode),
+      mtimeNs: stat.mtimeNs,
+      mode: permissionBits(Number(stat.mode)),
     };
   } finally {
     await handle.close();
@@ -282,6 +264,8 @@ export async function readConversationFile(
 ): Promise<{ bytes: Buffer; form: "plain" | "packed" } | undefined> {
   const packedPath = packedPathFor(plainPath);
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    // Before the first look too: lines written beside a packed form count only together with it.
+    await askServerAgain(path.dirname(plainPath));
     const plain = await openAndRead(plainPath);
     const packed = await openAndRead(packedPath);
     if (plain) {
@@ -360,7 +344,7 @@ async function replaceByJoined(
   try {
     await writeNewFileSynced(temp, joined);
     await fs.chmod(temp, fragment.mode | 0o600);
-    await setMtime(temp, fragment.mtimeMs);
+    await setTimeNotLater(temp, fragment.mtimeNs);
     await lock.assertHeld();
     await fs.link(plainPath, aside);
     await fs.rename(temp, plainPath);
@@ -372,6 +356,22 @@ async function replaceByJoined(
     await fs.appendFile(plainPath, gained);
   }
   await fsyncDir(path.dirname(plainPath));
+}
+
+/**
+ * The original's modification time, or up to 2 µs EARLIER, never later: node sets a time only to about a
+ * microsecond, and atrium's cost recording opens every file again whose time moved forward.
+ */
+export async function setTimeNotLater(file: string, mtimeNs: bigint): Promise<void> {
+  for (let earlier = 0n; earlier < 4n; earlier += 1n) {
+    // Half a µs up: a double this large is off by up to 0.24 µs, and node cuts off what is below 1 µs.
+    const seconds = (Number(mtimeNs / 1000n - earlier) + 0.5) / 1e6;
+    await fs.utimes(file, seconds, seconds);
+    if ((await fs.stat(file, { bigint: true })).mtimeNs <= mtimeNs) {
+      return;
+    }
+  }
+  throw new Error(`the modification time of ${file} cannot be set`);
 }
 
 async function publishPlain(
@@ -387,7 +387,7 @@ async function publishPlain(
       throw new Error("the unpacked file reads back differently");
     }
     await fs.chmod(temp, packed.mode | 0o600);
-    await setMtime(temp, packed.mtimeMs);
+    await setTimeNotLater(temp, packed.mtimeNs);
     await lock.assertHeld();
     await fs.link(temp, plainPath);
   } finally {

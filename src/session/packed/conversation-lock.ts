@@ -2,12 +2,13 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { queueBaseDir, queueKeyForSession } from "../../cli/queue/paths.js";
-import { AcpxOperationalError } from "../../errors.js";
+import { ConversationNotOpenedError } from "../../errors.js";
 import {
   withIdentityFileLock,
   type HeldLock,
   type IdentityLockPolicy,
 } from "../persistence/identity-file-lock.js";
+import { askServerAgain } from "./fresh-dir.js";
 
 /**
  * One small lock per CONVERSATION (brick 234fb6c8, CONTRACT.md point 6): the nightly packer swaps a
@@ -45,16 +46,11 @@ function conversationLockPolicy(conversationId: string, budgetMs: number): Ident
     pollMaxMs: 100,
     legacyBody: () => ({ pid: process.pid, conversation: conversationId }),
     makeTimeoutError: (lockPath, holder) =>
-      new AcpxOperationalError(
+      new ConversationNotOpenedError(
+        "CONVERSATION_LOCKED",
         `Conversation ${conversationId} is being packed or unpacked by another process and did not ` +
           `come free within ${Math.round(budgetMs / 1000)} s; nothing was started and nothing is ` +
           `lost. Try again (lock ${lockPath}; holder ${holder})`,
-        {
-          outputCode: "RUNTIME",
-          detailCode: "CONVERSATION_LOCKED",
-          origin: "runtime",
-          retryable: true,
-        },
       ),
   };
 }
@@ -88,8 +84,8 @@ export async function stampConversationOpened(conversationId: string): Promise<v
 
 /** When the conversation was last opened; undefined when no start of this build opened it. */
 export async function conversationOpenedAtMs(conversationId: string): Promise<number | undefined> {
+  await askServerAgain(openedStampDir());
   try {
-    // Opened, not stat'ed: an open asks the NFS server, a stat may answer from the client's cache.
     const handle = await fs.open(openedStampPath(conversationId), "r");
     try {
       return (await handle.stat()).mtimeMs;

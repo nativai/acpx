@@ -33,8 +33,8 @@ export type Selection = {
   candidates: Candidate[];
   /** Both forms are there: an interrupted packing, or an unpacking that was killed. */
   both: Candidate[];
-  /** Temporary files a killed run left behind. */
-  leftovers: string[];
+  /** Temporary files a killed packing or unpacking left behind. */
+  leftovers: Array<{ file: string; plainPath: string; id: string }>;
   /** Originals an earlier night set aside, old enough to be compared once more and removed. */
   asides: Array<{ aside: string; plainPath: string; id: string }>;
   leftOut: Record<string, number>;
@@ -49,8 +49,9 @@ const CLAUDE_RE = new RegExp(`^(${UUID})\\.jsonl(\\.zst)?$`);
 const CLAUDE_ASIDE_RE = new RegExp(`^(${UUID})\\.superseded-.+\\.jsonl$`);
 const CODEX_RE = new RegExp(`^rollout-[0-9T-]{19}-(?:(${UUID})_)?(${UUID})\\.jsonl(\\.zst)?$`);
 /** Only the packer's and the unpacking's own names (`uniqueTempPath`). */
-const LEFTOVER_RE = new RegExp(`\\.jsonl(\\.zst)?\\.\\d+\\.${UUID}\\.tmp$`);
-const LEFTOVER_AGE_MS = DAY_MS;
+const LEFTOVER_RE = new RegExp(`^(.+\\.jsonl)(?:\\.zst)?\\.\\d+\\.${UUID}\\.tmp$`);
+/** No packing or unpacking of one file takes nearly as long. */
+const LEFTOVER_AGE_MS = 60 * 60 * 1000;
 const ASIDE_RE = new RegExp(`^(.+\\.jsonl)\\.(\\d+)\\.${UUID}\\.aside$`);
 /** The next night, also when that one begins a little earlier. */
 export const ASIDE_AGE_MS = 20 * 60 * 60 * 1000;
@@ -91,27 +92,23 @@ function sort(candidate: Candidate, found: Found, now: number, selection: Select
 /** True for a file of the packer's own: a temporary one, or an original set aside. */
 async function noteOwn(file: string, now: number, selection: Selection): Promise<boolean> {
   const aside = ASIDE_RE.exec(file);
-  if (aside) {
-    if (now - Number(aside[2]) >= ASIDE_AGE_MS) {
-      const name = path.basename(aside[1]);
-      const id = codexIds(name).id || name.slice(0, -".jsonl".length);
-      selection.asides.push({ aside: file, plainPath: aside[1], id });
+  const leftover = LEFTOVER_RE.exec(file);
+  if (aside && now - Number(aside[2]) >= ASIDE_AGE_MS) {
+    selection.asides.push({ aside: file, plainPath: aside[1], id: conversationOf(aside[1]) });
+  }
+  if (leftover) {
+    // ⚠️ `ctime`: these files carry the conversation's own old modification time.
+    const info = await fs.stat(file).catch(() => undefined);
+    if (info && now - info.ctimeMs > LEFTOVER_AGE_MS) {
+      const plainPath = leftover[1];
+      selection.leftovers.push({ file, plainPath, id: conversationOf(plainPath) });
     }
-    return true;
   }
-  if (!LEFTOVER_RE.test(file)) {
-    return false;
-  }
-  await noteLeftover(file, now, selection);
-  return true;
+  return aside !== null || leftover !== null;
 }
 
-async function noteLeftover(file: string, now: number, selection: Selection): Promise<void> {
-  // ⚠️ `ctime`: these files carry the conversation's own old modification time.
-  const info = await fs.stat(file).catch(() => undefined);
-  if (info && now - info.ctimeMs > LEFTOVER_AGE_MS) {
-    selection.leftovers.push(file);
-  }
+function conversationOf(plainPath: string): string {
+  return codexIds(plainPath).id || path.basename(plainPath, ".jsonl");
 }
 
 // ─── Claude ────────────────────────────────────────────────────────────────────────────────────────

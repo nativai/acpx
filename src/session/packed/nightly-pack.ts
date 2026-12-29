@@ -7,6 +7,7 @@ import { removeStampsOlderThan } from "./conversation-lock.js";
 import {
   packConversation,
   PackProofError,
+  removeLeftover,
   settleAside,
   settleBoth,
   type PackDeps,
@@ -131,7 +132,6 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
     records: await readRecordNames(options.folders, new Set(wanted)),
     claudeDirs: await claudeDirsAStartKnows(),
     now,
-    asked: new Map<string, number>(),
   };
   const list = new PackList(new Date(now()).toISOString());
   const deps: PackDeps = {
@@ -142,10 +142,7 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
     for (const seen of selection.newlySeen) {
       await list.add({ action: "seen", id: seen.id, path: seen.path, ...seen.origin });
     }
-    for (const leftover of selection.leftovers) {
-      await fs.rm(leftover, { force: true });
-    }
-    await settleAsides(selection, report, list);
+    await cleanUp(selection, report, list);
     report.ended = await packAll(selection, options, report, deps);
     await removeStampsOlderThan(Math.max(...Object.values(IDLE_MS)), now());
   } finally {
@@ -153,26 +150,38 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
   }
 }
 
-async function settleAsides(
-  selection: Selection,
-  report: PackReport,
-  list: PackList,
-): Promise<void> {
+/** What earlier runs left: temporary files of killed ones, and the originals set aside a night ago. */
+async function cleanUp(selection: Selection, report: PackReport, list: PackList): Promise<void> {
+  for (const leftover of selection.leftovers) {
+    await settle(leftover.plainPath, report, async () => await removeLeftover(leftover));
+  }
   for (const entry of selection.asides) {
-    if (process.uptime() >= LATEST_START_UPTIME_S) {
-      return;
-    }
-    try {
+    await settle(entry.plainPath, report, async () => {
       const outcome = await settleAside(entry, list);
-      if (outcome.status === "left") {
-        leave(report, outcome.why);
-      } else {
+      if (outcome.status === "removed") {
         report.removed.files += 1;
         report.removed.bytes += outcome.size;
       }
-    } catch (error) {
-      report.failures.push({ path: entry.plainPath, error: (error as Error).message });
+      return outcome;
+    });
+  }
+}
+
+async function settle(
+  plainPath: string,
+  report: PackReport,
+  action: () => Promise<{ status: "removed" } | { status: "left"; why: string }>,
+): Promise<void> {
+  if (process.uptime() >= LATEST_START_UPTIME_S) {
+    return;
+  }
+  try {
+    const outcome = await action();
+    if (outcome.status === "left") {
+      leave(report, outcome.why);
     }
+  } catch (error) {
+    report.failures.push({ path: plainPath, error: (error as Error).message });
   }
 }
 

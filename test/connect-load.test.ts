@@ -4,7 +4,9 @@ import path from "node:path";
 import test from "node:test";
 import type { SessionModelState, SetSessionConfigOptionResponse } from "@agentclientprotocol/sdk";
 import { AGENT_REGISTRY } from "../src/agent-registry.js";
+import { deliveryErrorFrom } from "../src/cli/session/runtime.js";
 import { transcriptJsonlPath } from "../src/config/subscription-transcript.js";
+import { ConversationNotOpenedError } from "../src/errors.js";
 import {
   connectAndLoadSession,
   type ConnectedSessionController,
@@ -3068,4 +3070,59 @@ test("a81e16a1 A-R2-model: the resume model goes through the replay's Fable guar
     session_options: { model: "fable", model_source: "inherited" },
   });
   assert.equal(resumeModel, "opus", "the guard's redirect, not the blocked pin");
+});
+
+test("234fb6c8: a conversation that cannot be opened reaches the caller with its own code, never a fresh session", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    const turn = { Agent: { content: [{ Text: "prior response" }], tool_results: {} } };
+    for (const [code, retryable] of [
+      ["PACKED_CONVERSATION_DAMAGED", false],
+      ["PACKED_CONVERSATION_NOT_UNPACKED", false],
+      ["CONVERSATION_LOCKED", true],
+    ] as const) {
+      for (const messages of [[turn], []]) {
+        for (const resumePolicy of ["same-session-only", "allow-new"] as const) {
+          const record = makeSessionRecord({
+            acpxRecordId: "not-opened",
+            acpSessionId: "stored-conversation",
+            agentCommand: AGENT_REGISTRY.claude,
+            cwd,
+            messages,
+          });
+          const refuse = async () => {
+            throw new ConversationNotOpenedError(code, "the file x is damaged");
+          };
+          const client: FakeClient = {
+            hasReusableSession: () => false,
+            start: async () => {},
+            markAdvertisement: () => 0,
+            advertisedConfigOptionsSince: () => undefined,
+            getAgentLifecycleSnapshot: () => ({ running: true }),
+            supportsLoadSession: () => true,
+            supportsResumeSession: () => false,
+            loadSessionWithOptions: refuse,
+            createSession: async () => {
+              throw new Error("a fresh, empty session was started");
+            },
+            setSessionMode: async () => {},
+            setSessionModel: async () => {},
+          };
+          const connect = connectAndLoadSession({
+            client: client as never,
+            record,
+            resumePolicy,
+            timeoutMs: 1_000,
+            activeController: ACTIVE_CONTROLLER,
+          });
+          await assert.rejects(connect, { detailCode: code, retryable });
+        }
+      }
+      // The sender's side: atrium knows this terminal as "not delivered, may be sent again by a person".
+      const told = deliveryErrorFrom(new ConversationNotOpenedError(code, "the file x is damaged"));
+      assert.equal(told.detailCode, "QUEUE_TURN_START_FAILED");
+      assert.match(told.message, /the file x is damaged/);
+    }
+  });
 });
