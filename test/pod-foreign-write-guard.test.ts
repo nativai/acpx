@@ -220,6 +220,7 @@ const SESSION_LOCKS = new Map<string, string>([
   ["session/persistence/record-file-lock.ts", "the session's record lock"],
   ["cli/queue/lease-mutation.ts", "the session's lease guard"],
   ["acp/fork-source-staging.ts", "the fork-source stage lock"],
+  ["session/packed/conversation-lock.ts", "the lock of one conversation (brick 234fb6c8)"],
   ["session/events.ts", "the session's stream lock (one writing pod, C10)"],
   ["acp/codex-pool-home.ts", "a pool pod's own ~/.codex (its lock lies beside it, pod-local)"],
 ]);
