@@ -202,6 +202,21 @@ function holderPid(body: Record<string, unknown>): number | undefined {
   return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
 }
 
+/**
+ * ⚠️ FOR EVERY MESSAGE: pid and pod, NEVER THE RAW TEXT (brick 234fb6c8). What stands in the place of a lock
+ * may be another file's second name, and the message goes to whoever called.
+ */
+function describeHolder(raw: string): string {
+  const body = parseBody(raw);
+  const pid = body && holderPid(body);
+  const pod = parsePodRef(body?.pod)?.name;
+  const known = [
+    ...(pid === undefined ? [] : [`pid ${pid}`]),
+    ...(pod !== undefined && /^[a-z0-9.-]{1,253}$/u.test(pod) ? [`pod ${pod}`] : []),
+  ];
+  return known.join(", ") || "unidentified";
+}
+
 function bodyToken(body: Record<string, unknown> | undefined): string | undefined {
   return typeof body?.token === "string" && body.token !== "" ? body.token : undefined;
 }
@@ -742,16 +757,16 @@ function reportBreak(
 ): void {
   if (plan.proof === "age") {
     process.stderr.write(
-      `[acpx] WARNING: broke stale ${policy.label} ${lockPath} (${plan.reason}); holder ${raw}\n`,
+      `[acpx] WARNING: broke stale ${policy.label} ${lockPath} (${plan.reason}); holder ${describeHolder(raw)}\n`,
     );
   } else if (plan.proof === "scope") {
     process.stderr.write(
-      `[acpx] broke ${policy.label} ${lockPath}: ${plan.reason}; breaker pod ${describePod(deps.ownPod())} pid ${process.pid}; holder ${raw}\n`,
+      `[acpx] broke ${policy.label} ${lockPath}: ${plan.reason}; breaker pod ${describePod(deps.ownPod())} pid ${process.pid}; holder ${describeHolder(raw)}\n`,
     );
   } else if (plan.proof !== "pid") {
     process.stderr.write(
       `[acpx] broke ${policy.label} ${lockPath}: ${plan.reason} — proven by the API server ` +
-        `(${plan.proof}, C3.3); breaker pod ${describePod(deps.ownPod())} pid ${process.pid}; holder ${raw}\n`,
+        `(${plan.proof}, C3.3); breaker pod ${describePod(deps.ownPod())} pid ${process.pid}; holder ${describeHolder(raw)}\n`,
     );
   }
 }
@@ -796,7 +811,7 @@ export async function acquireIdentityFileLockDetailed(
       continue;
     }
     if (Date.now() - started >= policy.budgetMs) {
-      throw policy.makeTimeoutError(lockPath, outcome.holder);
+      throw policy.makeTimeoutError(lockPath, describeHolder(outcome.holder));
     }
     await new Promise((resolve) => setTimeout(resolve, delay));
     delay = Math.min(maxBackoff, delay * 2 + Math.floor(Math.random() * 3));
@@ -830,7 +845,7 @@ function heldBy(raw: string | undefined, content: string): boolean {
 export async function assertLockHeld(lockPath: string, content: string): Promise<void> {
   const raw = await fs.readFile(lockPath, READ_LOCK).catch(() => undefined);
   if (!heldBy(raw, content)) {
-    throw new LockLostError(lockPath, raw ?? "");
+    throw new LockLostError(lockPath, raw === undefined ? "" : describeHolder(raw));
   }
 }
 
@@ -843,7 +858,7 @@ export function assertLockHeldSync(lockPath: string, content: string): void {
     raw = undefined;
   }
   if (!heldBy(raw, content)) {
-    throw new LockLostError(lockPath, raw ?? "");
+    throw new LockLostError(lockPath, raw === undefined ? "" : describeHolder(raw));
   }
 }
 

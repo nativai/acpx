@@ -19,6 +19,7 @@ import {
   readOwnFile,
   undefinedForForeign,
   writeOwnNewFile,
+  type NewFile,
 } from "./own-files.js";
 import type { Candidate } from "./pack-select.js";
 import type { CodexOrigin, PackAction, PackList } from "./pack-state.js";
@@ -69,19 +70,22 @@ export async function packConversation(candidate: Candidate, deps: PackDeps): Pr
   const packedName = path.basename(packedPath);
   const tempName = path.basename(uniqueTempPath(packedPath));
   return await inOwnFolder(path.dirname(packedPath), async (at) => {
+    let written: NewFile | undefined;
     try {
       // The slow part comes before the lock: nobody waits for the packing itself.
-      await writeOwnNewFile(at(tempName), packed, plain);
+      const temp = await writeOwnNewFile(at(tempName), packed, plain);
+      written = temp;
       return await underLocks(candidate, async (locks) => {
         const why = await whyNotPack(candidate, plain, deps);
         if (why !== undefined) {
           return { status: "left", why };
         }
-        await fs.link(at(tempName), at(packedName));
+        await temp.publishAs(at(packedName));
         await fsyncDir(at("."));
         return await dropPlain(candidate, plain, packed.length, "packed", locks, deps);
       });
     } finally {
+      await written?.close();
       await fs.rm(at(tempName), { force: true });
     }
   });
@@ -164,7 +168,7 @@ async function dropPlain(
     const asideAt = at(path.basename(aside));
     await fs.rename(at(path.basename(candidate.plainPath)), asideAt);
     await fsyncDir(at("."));
-    // Exchanged for a link in this very moment: not the same either.
+    // Exchanged for a link in this very moment: not the same either, and `putBack` leaves the packed form.
     const moved = await readOwnFile(asideAt).catch(undefinedForForeign);
     return moved?.equals(plain.bytes) ?? false;
   });

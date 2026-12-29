@@ -26,6 +26,7 @@ import {
   readOwnFile,
   undefinedForForeign,
   writeOwnNewFile,
+  type NewFile,
 } from "./own-files.js";
 
 /**
@@ -384,13 +385,21 @@ async function replaceByJoined(
   const tempName = path.basename(uniqueTempPath(plainPath));
   const asideName = path.basename(asidePathFor(plainPath));
   await inOwnFolder(path.dirname(plainPath), async (at) => {
+    let written: NewFile | undefined;
     try {
       const like = { mode: fragment.mode | 0o600, mtimeNs: fragment.mtimeNs };
-      await writeOwnNewFile(at(tempName), joined, like);
+      written = await writeOwnNewFile(at(tempName), joined, like);
       await lock.assertHeld();
       await fs.link(at(name), at(asideName));
       await fs.rename(at(tempName), at(name));
+      try {
+        await written.assertIs(at(name));
+      } catch (error) {
+        await fs.rename(at(asideName), at(name)); // both forms are there again, as before
+        throw error;
+      }
     } finally {
+      await written?.close();
       await fs.rm(at(tempName), { force: true });
     }
     const gained = (await readOwnFile(at(asideName)))?.subarray(fragment.bytes.length);
@@ -410,12 +419,14 @@ async function publishPlain(
   const name = path.basename(plainPath);
   const tempName = path.basename(uniqueTempPath(plainPath));
   await inOwnFolder(path.dirname(plainPath), async (at) => {
+    let written: NewFile | undefined;
     try {
       const like = { mode: packed.mode | 0o600, mtimeNs: packed.mtimeNs };
-      await writeOwnNewFile(at(tempName), logical, like);
+      written = await writeOwnNewFile(at(tempName), logical, like);
       await lock.assertHeld();
-      await fs.link(at(tempName), at(name));
+      await written.publishAs(at(name));
     } finally {
+      await written?.close();
       await fs.rm(at(tempName), { force: true });
     }
     await fsyncDir(at("."));

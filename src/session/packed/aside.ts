@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fsyncDir, sha256Hex, ZST_SUFFIX } from "../archive/compressed.js";
-import { inOwnFolder, readOwnFile, undefinedForForeign } from "./own-files.js";
+import { inOwnFolder, linkOwnFile, readOwnFile, undefinedForForeign } from "./own-files.js";
 import { findPackedRow } from "./pack-state.js";
 
 /** Originals on their way out (brick 234fb6c8): `<conversation>.jsonl.<ms>.<uuid>.aside`, for one night. */
@@ -22,14 +22,15 @@ export function parseAside(file: string): { plainPath: string; sinceMs: number }
 /**
  * The original becomes the plain file again; the packed form, which it holds in full (or which is
  * damaged), goes. Link, never rename: if a writer made a new file at that path meanwhile, false, and
- * nothing is changed.
+ * nothing is changed. An aside that was exchanged for a link is refused (`NotOwnFileError`): the packed
+ * form may be the last one, and stays.
  */
 export async function putBack(aside: string, plainPath: string): Promise<boolean> {
   const name = path.basename(plainPath);
   const asideName = path.basename(aside);
   return await inOwnFolder(path.dirname(plainPath), async (at) => {
     try {
-      await fs.link(at(asideName), at(name));
+      await linkOwnFile(at(asideName), at(name));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") {
         return false;
