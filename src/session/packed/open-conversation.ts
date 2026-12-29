@@ -88,7 +88,7 @@ export async function unpackAll(plainPaths: string[], lock: HeldLock): Promise<s
   );
   for (const plainPath of plainPaths.filter((_, index) => packed[index])) {
     const outcome = await unpackInPlace(plainPath, lock);
-    if (outcome === "unpacked" || outcome === "joined") {
+    if (outcome !== "plain" && outcome !== "absent") {
       process.stderr.write(`[acpx] ${outcome} conversation ${plainPath}\n`);
       unpacked.push(plainPath);
     }

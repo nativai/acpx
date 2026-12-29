@@ -6,6 +6,7 @@ import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import { knownTranscriptConfigDirs } from "../../config/subscription-transcript.js";
 import { MIN_COMPRESS_BYTES, ZST_SUFFIX } from "../archive/compressed.js";
+import { parseAside } from "./aside.js";
 import { codexSessionRoots } from "./open-conversation.js";
 import type { OwnFile } from "./pack-one.js";
 import type { CodexOrigin } from "./pack-state.js";
@@ -15,6 +16,12 @@ import type { CodexOrigin } from "./pack-state.js";
 const DAY_MS = 86_400_000;
 /** Counted from the last change of the file or the last opening, whichever is newer. */
 export const IDLE_MS = { claude: 7 * DAY_MS, codex: DAY_MS } as const;
+
+/**
+ * Packing holds a conversation in memory several times over: 1.1 GB for one of 250 MB (measured), beside
+ * atrium in a pod that has 4 GiB on the smallest box.
+ */
+const MAX_PACK_BYTES = 128 * 2 ** 20;
 
 export type Harness = keyof typeof IDLE_MS;
 
@@ -53,7 +60,6 @@ const CODEX_RE = new RegExp(`^rollout-[0-9T-]{19}-(?:(${UUID})_)?(${UUID})\\.jso
 const LEFTOVER_RE = new RegExp(`^(.+\\.jsonl)(?:\\.zst)?\\.\\d+\\.${UUID}\\.tmp$`);
 /** No packing or unpacking of one file takes nearly as long. */
 const LEFTOVER_AGE_MS = 60 * 60 * 1000;
-const ASIDE_RE = new RegExp(`^(.+\\.jsonl)\\.(\\d+)\\.${UUID}\\.aside$`);
 /** The next night, also when that one begins a little earlier. */
 export const ASIDE_AGE_MS = 20 * 60 * 60 * 1000;
 
@@ -86,6 +92,8 @@ function sort(candidate: Candidate, found: Found, now: number, selection: Select
     selection.both.push(candidate);
   } else if (candidate.size < MIN_COMPRESS_BYTES) {
     leaveOut(selection, "small");
+  } else if (candidate.size > MAX_PACK_BYTES) {
+    leaveOut(selection, "too big");
   } else if (now - candidate.mtimeMs < IDLE_MS[candidate.harness]) {
     leaveOut(selection, "young");
   } else {
@@ -95,10 +103,10 @@ function sort(candidate: Candidate, found: Found, now: number, selection: Select
 
 /** True for a file of the packer's own: a temporary one, or an original set aside. */
 async function noteOwn(file: string, now: number, selection: Selection): Promise<boolean> {
-  const aside = ASIDE_RE.exec(file);
+  const aside = parseAside(file);
   const leftover = LEFTOVER_RE.exec(file);
-  if (aside && now - Number(aside[2]) >= ASIDE_AGE_MS) {
-    const plainPath = aside[1];
+  if (aside && now - aside.sinceMs >= ASIDE_AGE_MS) {
+    const { plainPath } = aside;
     selection.asides.push({ file, plainPath, id: conversationOf(plainPath), origin: {} });
   }
   if (leftover) {
@@ -109,7 +117,7 @@ async function noteOwn(file: string, now: number, selection: Selection): Promise
       selection.leftovers.push({ file, plainPath, id: conversationOf(plainPath), origin: {} });
     }
   }
-  return aside !== null || leftover !== null;
+  return aside !== undefined || leftover !== null;
 }
 
 function conversationOf(plainPath: string): string {

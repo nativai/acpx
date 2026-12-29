@@ -5,9 +5,12 @@ import path from "node:path";
 /**
  * `~/.acpx/conversations-packed/` (brick 234fb6c8): the nightly packer's limit and its lists.
  *
- * `limit.json` is written by a person, after reading the first night's list:
- * `{"maxGiB": 5, "maxMinutes": 20}`; `{"maxGiB": 0}` switches the packer off. Without the file the small
- * first-night limit holds, every night.
+ * `limit.json` is written by a person, after reading the first night's list. Two different switches:
+ * - `{"maxGiB": 5, "maxMinutes": 20}`: the limit. `{"maxGiB": 0}`: nothing new is packed, but what earlier
+ *   nights began is cleaned up.
+ * - `{"off": true}`: nothing at all is touched, for the day somebody does not trust the packer itself.
+ *
+ * Without the file the small first-night limit holds, every night.
  */
 export type PackLimit = { maxBytes: number; maxMinutes: number };
 
@@ -22,7 +25,7 @@ export function packLockPath(): string {
 }
 
 /** ⚠️ A limit that cannot be understood throws — the night then packs nothing — and never falls back. */
-export async function readPackLimit(): Promise<PackLimit> {
+export async function readPackLimit(): Promise<PackLimit | "off"> {
   const file = path.join(packStateDir(), "limit.json");
   let raw: string;
   try {
@@ -33,16 +36,27 @@ export async function readPackLimit(): Promise<PackLimit> {
     }
     throw error;
   }
-  const { maxGiB, maxMinutes = FIRST_NIGHT.maxMinutes } = JSON.parse(raw) as {
-    maxGiB?: unknown;
-    maxMinutes?: unknown;
-  };
-  if (!isAmount(maxGiB) || !isAmount(maxMinutes)) {
+  const parsed: unknown = JSON.parse(raw);
+  const limit = isObject(parsed) ? parseLimit(parsed) : undefined;
+  if (!limit) {
     throw new Error(
-      `${file} needs {"maxGiB": <number>, "maxMinutes": <number>}; nothing is packed`,
+      `${file} needs {"maxGiB": <number>, "maxMinutes": <number>} or {"off": true}; nothing is packed`,
     );
   }
-  return { maxBytes: maxGiB * 2 ** 30, maxMinutes };
+  return limit;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function parseLimit(limit: Record<string, unknown>): PackLimit | "off" | undefined {
+  if (limit.off === true) {
+    return "off";
+  }
+  const { off = false, maxGiB, maxMinutes = FIRST_NIGHT.maxMinutes } = limit;
+  const clear = off === false && isAmount(maxGiB) && isAmount(maxMinutes);
+  return clear ? { maxBytes: maxGiB * 2 ** 30, maxMinutes } : undefined;
 }
 
 function isAmount(value: unknown): value is number {
@@ -61,7 +75,7 @@ export type PackAction =
   | "both-kept"
   /** The night after: the conversation holds every byte of the original set aside, so that one goes. */
   | "original-removed"
-  /** Somebody wrote to the original after it was set aside: it is the plain file again. */
+  /** The original set aside is the plain file again: somebody wrote to it later, or the packed form is damaged. */
   | "put-back"
   /** Somebody wrote by path beside the packed form: both together are the plain file again. */
   | "joined"
@@ -114,6 +128,21 @@ export class PackList {
 }
 
 export type CodexOrigin = { base?: string; parent?: string };
+
+/** The newest row that says how this file was when it was packed. Read only when a packed form is damaged. */
+export async function findPackedRow(plainPath: string): Promise<PackRow | undefined> {
+  const names = await fs.readdir(listsDir()).catch((): string[] => []);
+  for (const name of names.toSorted().toReversed()) {
+    const lines = (await fs.readFile(path.join(listsDir(), name), "utf8")).split("\n");
+    const row = lines
+      .map(parseRow)
+      .findLast((entry) => entry?.path === plainPath && entry.sha256 !== undefined);
+    if (row) {
+      return row;
+    }
+  }
+  return undefined;
+}
 
 /** These rows are written by somebody who read the file's first line: "no base" is then an answer. */
 const READ_THE_FILE: ReadonlySet<PackAction> = new Set(["packed", "finished", "seen"]);

@@ -11,12 +11,12 @@ import {
   writeNewFileSynced,
 } from "../archive/compressed.js";
 import type { HeldLock } from "../persistence/identity-file-lock.js";
+import { asidePathFor, compareWithList, putBack } from "./aside.js";
 import { removeOpenedStamp, withConversationLock } from "./conversation-lock.js";
 import { askServerAgain } from "./fresh-dir.js";
 import type { Candidate } from "./pack-select.js";
 import type { CodexOrigin, PackAction, PackList } from "./pack-state.js";
 import {
-  asidePathFor,
   decodePacked,
   joinForms,
   openAndRead,
@@ -34,7 +34,8 @@ import {
  */
 export type PackOutcome =
   | { status: "packed"; size: number; packedSize: number }
-  | { status: "left"; why: string };
+  /** `warning`: a person should look; said every night, and no failure of the packing. */
+  | { status: "left"; why: string; warning?: string };
 
 export type PackDeps = {
   list: PackList;
@@ -166,23 +167,6 @@ async function dropPlain(
   return true;
 }
 
-/** Link, never rename: if a writer made a new file at that path meanwhile, the aside stays for the next night. */
-async function putBack(aside: string, plainPath: string): Promise<boolean> {
-  try {
-    await fs.link(aside, plainPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      return false;
-    }
-    throw error;
-  }
-  await fs.unlink(aside);
-  // The plain file holds every byte of the packed form and more: that one is only an old copy now.
-  await fs.rm(packedPathFor(plainPath), { force: true });
-  await fsyncDir(path.dirname(plainPath));
-  return true;
-}
-
 export type AsideOutcome = { status: "removed"; size: number } | { status: "left"; why: string };
 
 /** A file of an earlier run and the conversation it belongs to. */
@@ -193,6 +177,13 @@ export type OwnFile = {
   origin: CodexOrigin;
 };
 
+export type SettleDeps = {
+  places: () => Promise<string[]>;
+  list: PackList;
+  /** `transcripts unpack`: only a conversation that is plain again lets its original go. */
+  plainOnly?: boolean;
+};
+
 /**
  * An original set aside by an earlier night: it goes when the conversation holds every line of it, wherever
  * a start would find that conversation now. `places` names its old place first, and the others only when
@@ -200,8 +191,7 @@ export type OwnFile = {
  */
 export async function settleAside(
   own: OwnFile,
-  places: () => Promise<string[]>,
-  list: PackList,
+  { places, list, plainOnly = false }: SettleDeps,
 ): Promise<AsideOutcome> {
   return await ifFree(own.id, async () => {
     const original = await openAndRead(own.file);
@@ -210,29 +200,65 @@ export async function settleAside(
     }
     const size = original.bytes.length;
     const row = { id: own.id, path: own.plainPath, size, ...own.origin };
-    const found = await findHolder(original.bytes, own.plainPath, places);
+    const found = await findHolder(original.bytes, own.plainPath, places, plainOnly);
+    if (found.damaged !== undefined) {
+      return await replaceDamaged(own, original.bytes, found, list);
+    }
     if (found.holder !== undefined) {
       await list.add({ action: "original-removed", ...row, detail: `held by ${found.holder}` });
       await fs.unlink(own.file);
       return { status: "removed", size };
     }
-    if (found.seen.length === 0) {
-      // Its conversation was deleted. ⚠️ This may be the last copy, so it stays; that is no failure.
-      return { status: "left", why: "set aside, and its conversation is gone" };
-    }
-    if (
-      isGrownOriginal(original.bytes, found.seen, own) &&
-      (await putBack(own.file, own.plainPath))
-    ) {
-      await list.add({ action: "put-back", ...row, detail: "written to later" });
-      return { status: "left", why: "written to after it was packed: plain again" };
-    }
-    // ⚠️ Not appended by a machine: an old line at the end could make the harness go on from there.
-    const detail = `${own.file} holds lines the conversation does not have`;
-    await list.add({ action: "aside-kept", ...row, detail });
-    throw new Error(detail);
+    return plainOnly && found.seen.some(({ form }) => form === "packed")
+      ? { status: "left", why: "still packed" }
+      : await keepOriginal(own, original.bytes, found.seen, list);
   });
 }
+
+/** No place holds every line of it. */
+async function keepOriginal(
+  own: OwnFile,
+  original: Buffer,
+  seen: Seen[],
+  list: PackList,
+): Promise<AsideOutcome> {
+  if (seen.length === 0) {
+    // Its conversation was deleted. ⚠️ This may be the last copy, so it stays; that is no failure.
+    return { status: "left", why: "set aside, and its conversation is gone" };
+  }
+  const row = { id: own.id, path: own.plainPath, size: original.length, ...own.origin };
+  if (isGrownOriginal(original, seen, own) && (await putBack(own.file, own.plainPath))) {
+    await list.add({ action: "put-back", ...row, detail: "written to later" });
+    return { status: "left", why: "written to after it was packed: plain again" };
+  }
+  // ⚠️ Not appended by a machine: an old line at the end could make the harness go on from there.
+  const detail = `${own.file} holds lines the conversation does not have`;
+  await list.add({ action: "aside-kept", ...row, detail });
+  throw new Error(detail);
+}
+
+/**
+ * The packed form in the original's own place is damaged. The original goes back, proven whole by the list.
+ * ⚠️ One that grew since goes back only when no other account has the conversation: see `isGrownOriginal`.
+ */
+async function replaceDamaged(
+  own: OwnFile,
+  original: Buffer,
+  { seen, damaged }: Found,
+  list: PackList,
+): Promise<AsideOutcome> {
+  const state = await compareWithList(original, own.plainPath);
+  const mayGoBack = state === "same" || (state === "grown" && seen.length === 0);
+  if (!mayGoBack || !(await putBack(own.file, own.plainPath))) {
+    throw damaged;
+  }
+  const row = { id: own.id, path: own.plainPath, size: original.length, ...own.origin };
+  await list.add({ action: "put-back", ...row, detail: "the packed form was damaged" });
+  return { status: "left", why: "the packed form was damaged: plain again" };
+}
+
+/** `damaged`: why the packed form in the ORIGINAL's own place cannot be read. */
+type Found = { holder?: string; seen: Seen[]; damaged?: unknown };
 
 type Seen = { place: string; form: "plain" | "packed"; bytes: Buffer };
 
@@ -241,24 +267,36 @@ async function findHolder(
   original: Buffer,
   oldPlace: string,
   places: () => Promise<string[]>,
-): Promise<{ holder?: string; seen: Seen[] }> {
+  plainOnly: boolean,
+): Promise<Found> {
   const seen: Seen[] = [];
+  let damaged: unknown;
   const look = async (place: string): Promise<boolean> => {
-    const found = await readConversationFile(place);
+    const found = await readConversationFile(place).catch((error: unknown) => {
+      if (place !== oldPlace) {
+        throw error;
+      }
+      damaged = error;
+      return undefined;
+    });
     if (found) {
       seen.push({ place, ...found });
     }
-    return found !== undefined && holdsEveryLine(found.bytes, original);
+    return (
+      found !== undefined &&
+      (found.form === "plain" || !plainOnly) &&
+      holdsEveryLine(found.bytes, original)
+    );
   };
   if (await look(oldPlace)) {
     return { holder: oldPlace, seen };
   }
   for (const place of (await places()).filter((other) => other !== oldPlace)) {
     if (await look(place)) {
-      return { holder: place, seen };
+      return { holder: place, seen, damaged };
     }
   }
-  return { seen };
+  return { seen, damaged };
 }
 
 /**
@@ -351,7 +389,11 @@ async function settleForms(
   const row = { id: candidate.id, path: candidate.plainPath, ...candidate.origin };
   const keep = async (detail: string): Promise<PackOutcome> => {
     await deps.list.add({ action: "both-kept", ...row, detail });
-    return { status: "left", why: "both forms, unclear" };
+    return {
+      status: "left",
+      why: "both forms, unclear",
+      warning: `both forms are there: ${detail}`,
+    };
   };
   let old: Buffer;
   try {

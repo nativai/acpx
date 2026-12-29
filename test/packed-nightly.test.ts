@@ -10,6 +10,7 @@ import test, { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { queueLockFilePath } from "../src/cli/queue/paths.js";
+import { unpackConversations } from "../src/cli/transcripts-packed.js";
 import {
   ensureTranscriptAtConfigDir,
   legacyTranscriptJsonlPath,
@@ -24,7 +25,7 @@ import {
 } from "../src/session/packed/conversation-lock.js";
 import { packOldConversations, type PackReport } from "../src/session/packed/nightly-pack.js";
 import { openConversation } from "../src/session/packed/open-conversation.js";
-import { readConversationFile } from "../src/session/packed/packed-file.js";
+import { joinForms, readConversationFile } from "../src/session/packed/packed-file.js";
 import { makePod, makeServiceAccountDir, makeTestHome, podEnv } from "./pod-kit/two-pods.js";
 
 // brick 234fb6c8, CONTRACT.md: the nightly packer never loses a word, never touches a conversation in
@@ -428,6 +429,13 @@ test("both forms: an interrupted night is finished; an old packed form never rep
         .toSorted((a, b) => a.localeCompare(b)),
       ["both-kept", "both-kept", "finished", "old-packed-removed"],
     );
+    assert.equal(report.failures.length, 2, "both that stay are told, every night");
+    assert.equal((await box.night()).failures.length, 2);
+    const said: string[] = [];
+    mock.method(process.stderr, "write", (line: string) => said.push(line) > 0);
+    await openConversation(uuid(3), () => [other]);
+    mock.restoreAll();
+    assert.match(said.join(""), /two different states of one conversation; the plain one counts/);
     await box.night();
     assert.ok(isPacked(grown));
     assert.equal((await readConversationFile(grown))?.bytes.toString(), `${texts[1]}and went on\n`);
@@ -777,12 +785,90 @@ test("a conversation deleted while its original is set aside: the file stays, to
   });
 });
 
+test("only the new lines beside a packed form: always joined, whatever the clocks say; a whole state never", () => {
+  const line = (uuid: string, at: number, more = {}): string =>
+    `${JSON.stringify({ type: "user", uuid, timestamp: new Date(1_796_000_000_000 + at).toISOString(), ...more })}\n`;
+  const mode = `${JSON.stringify({ type: "mode", mode: "normal" })}\n`; // Claude repeats it word for word
+  const packed = mode + line("a", 0) + line("b", 1000) + mode + line("c", 2000);
+  const join = (plain: string, old = packed): string =>
+    joinForms(Buffer.from(plain), Buffer.from(old)).toString();
+  const news: Array<[string, string]> = [
+    ["later", line("d", 9000)],
+    ["a clock behind", line("d", 500)],
+    ["the same millisecond", line("d", 2000)],
+    ["a repeated line without a time first", mode + line("d", 9000)],
+    ["only lines without a time", mode + mode],
+    ["a torn first line", `tamp":"x"}\n${line("d", 9000)}`],
+    ["bytes that are no text", `${line("d", 9000)}\u00e4\u{1F600}\n`],
+  ];
+  for (const [name, plain] of news) {
+    assert.equal(join(plain), packed + plain, name);
+  }
+  assert.equal(join(line("c", 2000) + line("d", 1)), packed + line("d", 1), "an old line first");
+  assert.equal(join(line("d", 9) + line("b", 1000)), packed + line("d", 9), "an old line later");
+  assert.equal(join(line("d", 9), packed.trimEnd()), packed + line("d", 9), "no glued line");
+  assert.equal(join(""), packed);
+  for (const [name, plain] of [
+    ["shorter", mode + line("a", 0)],
+    ["written anew", line("a", 0) + line("x", 9000)],
+    ["its first line changed", line("a", 0, { more: 1 }) + line("b", 1000)],
+  ]) {
+    assert.equal(join(plain), "different", name);
+  }
+  assert.equal(join(packed + line("d", 9)), "plain");
+  // Codex: no uuid, every line has a time.
+  const codex = (n: number): string => `{"timestamp":"2026-12-01T00:00:0${n}.000Z","type":"x"}\n`;
+  assert.equal(join(codex(3), codex(1) + codex(5)), codex(1) + codex(5) + codex(3));
+  assert.equal(join(codex(1) + codex(9), codex(1) + codex(5)), "different");
+});
+
+test("the packed file is damaged while the original is still set aside: a start or the next night puts it back", async () => {
+  await withBox(async (box) => {
+    const [started, nightly, forged, codex] = [
+      closed(box, 1),
+      closed(box, 2),
+      closed(box, 3),
+      box.codex(4),
+    ];
+    box.session(4);
+    const codexText = fs.readFileSync(codex, "utf8");
+    assert.equal((await box.night()).packed.files, 4);
+    for (const file of [started, nightly, forged, codex]) {
+      fs.truncateSync(`${file}.zst`, 100);
+    }
+    await openConversation(uuid(1), () => [started]);
+    assert.ok(isPlain(started));
+    assert.equal(fs.readFileSync(started, "utf8"), body(1));
+
+    const asides = aDayLater(box);
+    assert.equal(asides.length, 3);
+    const changed = asides.find((file) => file.startsWith(forged)) ?? "";
+    fs.writeFileSync(changed, body(3).replace("word 3 7", "word X 7"));
+    await assert.rejects(
+      openConversation(uuid(3), () => [forged]),
+      { detailCode: "PACKED_CONVERSATION_DAMAGED" },
+    );
+    const report = await box.night();
+    assert.ok(isPlain(nightly) && isPlain(codex));
+    assert.equal(fs.readFileSync(nightly, "utf8"), body(2));
+    assert.equal(fs.readFileSync(codex, "utf8"), codexText);
+    assert.equal(rows(report).filter((row) => row.action === "put-back").length, 2);
+    assert.equal(
+      report.failures.length,
+      1,
+      "an original that is not the listed one proves nothing",
+    );
+    assert.ok(fs.existsSync(changed) && fs.existsSync(`${forged}.zst`));
+  });
+});
+
 test("limits: bytes, time, off, no room, and one that cannot be read packs nothing", async () => {
   await withBox(async (box) => {
     const files = [1, 2, 3].map((n) => closed(box, n, { days: 30 + n }));
     const { size } = fs.statSync(files[0]);
     box.limit({ maxGiB: 0 });
-    assert.equal((await box.night()).outcome, "off");
+    assert.equal((await box.night()).ended, "packing is off");
+    assert.ok(files.every(isPlain));
     box.limit({ maxGiB: "much" });
     const unreadable = await box.night();
     assert.deepEqual([unreadable.outcome, unreadable.packed.files], ["failed", 0]);
@@ -797,6 +883,115 @@ test("limits: bytes, time, off, no room, and one that cannot be read packs nothi
     const small = await box.night();
     assert.deepEqual([small.ended, small.packed.files], ["bytes", 1]);
     assert.ok(isPacked(files[2]), "the oldest first");
+  });
+});
+
+test("two switches: maxGiB 0 still cleans up after earlier nights, off touches nothing at all", async () => {
+  await withBox(async (box) => {
+    closed(box, 1);
+    await box.night();
+    aDayLater(box);
+    const fresh = closed(box, 2);
+    const everything = () =>
+      (fs.readdirSync(box.home, { recursive: true }) as string[]).toSorted().join("\n");
+    box.limit({ off: true });
+    const before = everything();
+    const off = await box.night();
+    assert.deepEqual([off.outcome, off.eligible.claude.files, off.list], ["off", 0, undefined]);
+    assert.equal(everything(), before);
+    for (const unclear of [{ off: "yes" }, { off: false }, { off: true, maxGiB: 5 }]) {
+      box.limit(unclear);
+      const { outcome } = await box.night();
+      assert.equal(outcome, unclear.off === true ? "off" : "failed");
+    }
+    assert.equal(everything(), before);
+
+    box.limit({ maxGiB: 0 });
+    const zero = await box.night();
+    assert.deepEqual([zero.removed.files, zero.packed.files, zero.failures], [1, 0, []]);
+    assert.ok(isPlain(fresh));
+  });
+});
+
+test("too late for the search: no search, a report at once; too late after it: nothing is begun", async () => {
+  await withBox(async (box) => {
+    const plain = closed(box, 1);
+    const night = async (uptimes: number[]): Promise<PackReport> =>
+      await packOldConversations({
+        folders: { hotDir: box.hot, archiveDir: box.archive },
+        apply: true,
+        uptimeS: () => (uptimes.length > 1 ? (uptimes.shift() ?? 0) : uptimes[0]),
+      });
+    const late = await night([20 * 60]);
+    assert.deepEqual(
+      [late.outcome, late.ended, late.eligible.claude.files],
+      ["applied", "time", 0],
+    );
+    const during = await night([60, 25 * 60]);
+    assert.deepEqual([during.ended, during.eligible.claude.files], ["time", 1]);
+    assert.ok(isPlain(plain));
+    assert.equal((await night([60])).packed.files, 1);
+  });
+});
+
+test("a conversation above 128 MiB is left alone, unread", async () => {
+  await withBox(async (box) => {
+    const [big, fits] = [closed(box, 1), closed(box, 2)];
+    const at = fs.statSync(big).mtime;
+    fs.truncateSync(big, 128 * 2 ** 20 + 1);
+    fs.utimesSync(big, at, at);
+    const report = await box.night();
+    assert.deepEqual([report.leftOut, report.packed.files], [{ "too big": 1 }, 1]);
+    assert.ok(isPlain(big) && isPacked(fits));
+  });
+});
+
+test("the way back leaves nothing twice: unpack settles the originals set aside, and counts them for the room", async () => {
+  await withBox(async (box) => {
+    const [one, two, written, reopened] = [1, 2, 3, 4].map((n) => closed(box, n));
+    const open = fs.openSync(written, "a");
+    await box.night();
+    await openConversation(uuid(4), () => [reopened]);
+    const asides = () =>
+      (fs.readdirSync(box.home, { recursive: true }) as string[]).filter((name) =>
+        name.endsWith(".aside"),
+      );
+    assert.equal(asides().length, 4);
+    const unpack = async (sessionId: string | undefined, free: number) => {
+      const said: Array<{ path: string; status: string; error?: string }> = [];
+      const code = await unpackConversations({
+        sessionId,
+        all: sessionId === undefined,
+        json: true,
+        freeBytes: async () => free,
+        print: (line) => said.push(JSON.parse(line) as (typeof said)[number]),
+      });
+      return { code, statuses: said.map(({ status }) => status) };
+    };
+    // Its plain file needs exactly the room its original gives back.
+    const single = await unpack(uuid(1), 2 ** 30);
+    assert.deepEqual(single, { code: 0, statuses: ["unpacked", "original-removed"] });
+    assert.ok(isPlain(one));
+
+    fs.writeSync(open, late(1));
+    fs.closeSync(open);
+    const tight = await unpack(undefined, 2 ** 30);
+    assert.deepEqual(
+      tight,
+      { code: 1, statuses: [] },
+      "a grown original may stay: it gives no room",
+    );
+    const all = await unpack(undefined, 2 ** 40);
+    assert.equal(all.code, 1);
+    assert.deepEqual(
+      all.statuses.toSorted((a, b) => a.localeCompare(b)),
+      ["failed", "original-removed", "original-removed", "unpacked", "unpacked"],
+    );
+    assert.ok([two, written, reopened].every(isPlain));
+    assert.equal(asides().length, 1, "the one that holds a line nothing else has");
+    for (const [n, file] of [one, two, written, reopened].entries()) {
+      assert.equal(fs.readFileSync(file, "utf8"), body(n + 1));
+    }
   });
 });
 

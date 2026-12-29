@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -19,6 +18,7 @@ import {
   zstdFrameLength,
 } from "../archive/compressed.js";
 import type { HeldLock } from "../persistence/identity-file-lock.js";
+import { asidePathFor, restoreOriginal } from "./aside.js";
 import { askServerAgain } from "./fresh-dir.js";
 
 /**
@@ -125,15 +125,15 @@ function statedContentSize(data: Buffer): number | undefined {
   return flag === 2 ? data.readUInt32LE(offset) : Number(data.readBigUInt64LE(offset));
 }
 
-/** How many bytes more the plain form takes, by what the packed file states; 0 when it states nothing. */
-export async function packedGrowth(packedPath: string): Promise<number> {
+/** The file's own size, and the plain form's by what the file states; 0 when it states nothing. */
+export async function packedSizes(packedPath: string): Promise<{ packed: number; plain: number }> {
   const handle = await fs.open(packedPath, "r");
   try {
     const { size } = await handle.stat();
     const codex = isCodexRolloutName(path.basename(packedPath));
     const bytes = Buffer.alloc(FOOTER_BYTES);
     await handle.read(bytes, 0, FOOTER_BYTES, codex ? 0 : Math.max(0, size - FOOTER_BYTES));
-    return Math.max(0, (codex ? headerSize(bytes) : footerSize(bytes, packedPath)) - size);
+    return { packed: size, plain: codex ? headerSize(bytes) : footerSize(bytes, packedPath) };
   } finally {
     await handle.close();
   }
@@ -205,39 +205,42 @@ export async function opensAsFile(file: string): Promise<boolean> {
 /**
  * Both forms are there. Normally the plain one is the whole conversation and counts. But a writer that knew
  * nothing of the packing — a `claude` in a terminal, a process whose session was wrongly taken for closed —
- * appends by PATH and creates a plain file that holds only its own new lines. Those continue the packed
- * form; taken alone they would be an almost empty conversation. Told apart by content: the first time in
- * the plain file is LATER than the last one in the packed (or it names no time at all).
+ * appends by PATH and creates a plain file that holds only its own new lines. Taken alone they would be an
+ * almost empty conversation, so they are joined to the packed form.
  *
- * ⚠️ NOT "LATER OR EQUAL": a plain file that begins with the same first line is another state of the whole
- * conversation, and joining it would show every turn, and count its cost, twice.
+ * Another state of the WHOLE conversation holds its first line; what does not is a continuation, whatever
+ * the clocks say. A line it repeats is not written twice.
+ *
+ * ⚠️ "FIRST LINE" MEANS THE FIRST ONE WITH A `uuid` OR A `timestamp`, AND "NO LINE IN COMMON" WOULD BE WRONG.
+ * Claude repeats its lines without a time word for word (`mode`, `ai-title`, …: 24,733 of 45,221 in 236
+ * real files); lines with a time never came twice (0 of 122,105, Codex included).
  */
 export function joinForms(plain: Buffer, packed: Buffer): "plain" | "different" | Buffer {
   if (plain.subarray(0, packed.length).equals(packed)) {
     return "plain";
   }
-  const from = firstTime(plain, 1);
-  const to = firstTime(packed, -1);
-  const continues = to !== undefined && (from === undefined || from > to);
-  return continues ? Buffer.concat([packed, plain]) : "different";
-}
-
-/** The first line with a `timestamp`, from the start (1) or from the end (-1), in ms. */
-function firstTime(bytes: Buffer, step: 1 | -1): number | undefined {
-  const lines = bytes.toString("utf8").split("\n");
-  for (let at = step === 1 ? 0 : lines.length - 1; at >= 0 && at < lines.length; at += step) {
-    const time = timeOf(lines[at]);
-    if (time !== undefined) {
-      return time;
-    }
+  // latin1: every byte survives the way there and back.
+  const old = packed.toString("latin1").split("\n");
+  const added = plain.toString("latin1").split("\n");
+  // Without any such line (no harness writes that) its very first one has to do.
+  const first = old.map(markOf).find((mark) => mark !== undefined) ?? old[0];
+  if (added.some((line) => (markOf(line) ?? line) === first)) {
+    return "different";
   }
-  return undefined;
+  const held = new Set(old.filter((line) => markOf(line) !== undefined));
+  const news = added.filter((line) => !held.has(line)).join("\n");
+  const newline = packed.at(-1) === 0x0a ? "" : "\n";
+  return Buffer.concat([packed, Buffer.from(newline + news, "latin1")]);
 }
 
-function timeOf(line: string): number | undefined {
+/** What tells a line from every other one of its conversation; undefined for metadata without a time. */
+function markOf(line: string): string | undefined {
   try {
-    const time = Date.parse(String((JSON.parse(line) as { timestamp?: unknown }).timestamp));
-    return Number.isNaN(time) ? undefined : time;
+    const { uuid, timestamp } = JSON.parse(line) as { uuid?: unknown; timestamp?: unknown };
+    if (typeof uuid === "string") {
+      return uuid;
+    }
+    return timestamp === undefined ? undefined : line;
   } catch {
     return undefined;
   }
@@ -247,6 +250,11 @@ function timeOf(line: string): number | undefined {
 function joinedWith(plain: OpenedFile, packed: OpenedFile, packedPath: string): Buffer | undefined {
   try {
     const joined = joinForms(plain.bytes, decodePacked(packed.bytes, packedPath));
+    if (joined === "different") {
+      process.stderr.write(
+        `[acpx] two different states of one conversation; the plain one counts, look at both: ${packedPath}\n`,
+      );
+    }
     return typeof joined === "string" ? undefined : joined;
   } catch (error) {
     process.stderr.write(`[acpx] the plain form counts: ${(error as Error).message}\n`);
@@ -279,7 +287,7 @@ export async function readConversationFile(
   return undefined;
 }
 
-export type UnpackOutcome = "plain" | "unpacked" | "joined" | "absent";
+export type UnpackOutcome = "plain" | "unpacked" | "joined" | "put-back" | "absent";
 
 /**
  * Puts the plain file back in place of its packed form: decode and check, write beside it, read back and
@@ -295,7 +303,15 @@ export async function unpackInPlace(plainPath: string, lock: HeldLock): Promise<
   if (plain) {
     return await joinInPlace(plainPath, plain, packed, lock);
   }
-  const logical = decodePacked(packed.bytes, packedPath);
+  let logical: Buffer;
+  try {
+    logical = decodePacked(packed.bytes, packedPath);
+  } catch (error) {
+    if (await restoreOriginal(plainPath)) {
+      return "put-back"; // damaged, but the original of the last night is still there, and whole
+    }
+    throw error;
+  }
   try {
     await publishPlain(plainPath, logical, packed, lock);
     await fs.rm(packedPath, { force: true });
@@ -322,11 +338,6 @@ async function joinInPlace(
   } catch (error) {
     throw notUnpacked(packedPath, error);
   }
-}
-
-/** `<conversation>.jsonl.<ms>.<uuid>.aside`: an original on its way out, removed by a later night. */
-export function asidePathFor(plainPath: string): string {
-  return `${plainPath}.${Date.now()}.${randomUUID()}.aside`;
 }
 
 /**

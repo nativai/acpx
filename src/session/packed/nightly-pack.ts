@@ -40,7 +40,7 @@ export type PackReport = {
   outcome: "applied" | "dry-run" | "off" | "failed";
   limit?: PackLimit;
   /** Why the night ended: everything looked at, or which limit was reached. */
-  ended?: "done" | "bytes" | "time" | "disk full" | "too many failures";
+  ended?: "done" | "bytes" | "time" | "disk full" | "too many failures" | "packing is off";
   eligible: Record<Candidate["harness"], { files: number; bytes: number }>;
   packed: { files: number; bytes: number; packedBytes: number };
   /** Originals of earlier nights, compared once more and removed: this is the room gained tonight. */
@@ -56,12 +56,15 @@ export type NightlyPackOptions = {
   folders: SessionFolders;
   apply: boolean;
   now?: () => number;
-  /** A SEAM, NOT API. */
+  /** SEAMS, NOT API: the free room, and how long this process has run. */
   freeBytes?: (dir: string) => Promise<number>;
+  uptimeS?: () => number;
 };
 
 /** atrium ends the whole child after 30 minutes; no new file is begun after this. */
 const LATEST_START_UPTIME_S = 25 * 60;
+/** ⚠️ The search alone takes about 3 minutes on devbox. Begun later, atrium could end it, report and all. */
+const LATEST_SEARCH_UPTIME_S = 20 * 60;
 const MAX_FAILURES = 10;
 /** Read at most this fast, on average: atrium and every agent use the same disk. */
 const BYTES_PER_MS = 40_000;
@@ -84,9 +87,13 @@ function emptyReport(outcome: PackReport["outcome"]): PackReport {
 export async function packOldConversations(options: NightlyPackOptions): Promise<PackReport> {
   const report = emptyReport(options.apply ? "applied" : "dry-run");
   try {
-    report.limit = await readPackLimit();
-    if (report.limit.maxBytes === 0) {
+    const limit = await readPackLimit();
+    if (limit === "off") {
       return { ...report, outcome: "off" };
+    }
+    report.limit = limit;
+    if (uptimeOf(options) >= LATEST_SEARCH_UPTIME_S) {
+      return { ...report, ended: "time" };
     }
     if (!options.apply) {
       await look(options, report);
@@ -105,6 +112,8 @@ export async function packOldConversations(options: NightlyPackOptions): Promise
   }
   return report;
 }
+
+const uptimeOf = (options: NightlyPackOptions): number => options.uptimeS?.() ?? process.uptime();
 
 const PACKER_LOCK = {
   label: "packer lock",
@@ -129,6 +138,10 @@ async function look(options: NightlyPackOptions, report: PackReport): Promise<Se
 async function night(options: NightlyPackOptions, report: PackReport): Promise<void> {
   const now = options.now ?? Date.now;
   const selection = await look(options, report);
+  if (uptimeOf(options) >= LATEST_START_UPTIME_S) {
+    report.ended = "time";
+    return;
+  }
   const wanted = [
     ...[...selection.candidates, ...selection.both].flatMap(({ chain }) => chain),
     ...[...selection.asides, ...selection.leftovers].map(({ id }) => id),
@@ -149,7 +162,7 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
     for (const seen of selection.newlySeen) {
       await list.add({ action: "seen", id: seen.id, path: seen.path, ...seen.origin });
     }
-    await cleanUp(selection, report, list, state);
+    await cleanUp(selection, options, report, list, state);
     report.ended = await packAll(selection, options, report, deps);
     await removeStampsOlderThan(Math.max(...Object.values(IDLE_MS)), now());
   } finally {
@@ -160,6 +173,7 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
 /** What earlier runs left: temporary files of killed ones, and the originals set aside a night ago. */
 async function cleanUp(
   selection: Selection,
+  options: NightlyPackOptions,
   report: PackReport,
   list: PackList,
   state: StateDeps,
@@ -168,12 +182,16 @@ async function cleanUp(
     ({ id, plainPath }: OwnFile) =>
     async () =>
       await placesOfConversation(id, plainPath, state);
+  const timeLeft = (): boolean => uptimeOf(options) < LATEST_START_UPTIME_S;
   for (const own of selection.leftovers) {
     await settle(own.plainPath, report, async () => await removeLeftover(own, placesOf(own)));
   }
   for (const own of selection.asides) {
+    if (!timeLeft()) {
+      return;
+    }
     await settle(own.plainPath, report, async () => {
-      const outcome = await settleAside(own, placesOf(own), list);
+      const outcome = await settleAside(own, { places: placesOf(own), list });
       if (outcome.status === "removed") {
         report.removed.files += 1;
         report.removed.bytes += outcome.size;
@@ -188,9 +206,6 @@ async function settle(
   report: PackReport,
   action: () => Promise<{ status: "removed" } | { status: "left"; why: string }>,
 ): Promise<void> {
-  if (process.uptime() >= LATEST_START_UPTIME_S) {
-    return;
-  }
   try {
     const outcome = await action();
     if (outcome.status === "left") {
@@ -238,11 +253,14 @@ async function packAll(
   deps: NightDeps,
 ): Promise<PackReport["ended"]> {
   const limit = report.limit as PackLimit;
+  if (limit.maxBytes === 0) {
+    return "packing is off";
+  }
   const started = performance.now();
   let read = 0;
   let over = false;
   for (const work of inOrder(selection)) {
-    if (timeIsUp(started, limit)) {
+    if (timeIsUp(started, limit, options)) {
       return "time";
     }
     if (report.packed.bytes + work.candidate.size > limit.maxBytes) {
@@ -264,9 +282,9 @@ async function packAll(
   return over ? "bytes" : "done";
 }
 
-function timeIsUp(started: number, limit: PackLimit): boolean {
+function timeIsUp(started: number, limit: PackLimit, options: NightlyPackOptions): boolean {
   const elapsed = performance.now() - started;
-  return elapsed >= limit.maxMinutes * 60_000 || process.uptime() >= LATEST_START_UPTIME_S;
+  return elapsed >= limit.maxMinutes * 60_000 || uptimeOf(options) >= LATEST_START_UPTIME_S;
 }
 
 async function hasRoom(
@@ -291,6 +309,9 @@ async function packNext(
     const outcome = await run(candidate, deps);
     if (outcome.status === "left") {
       leave(report, outcome.why);
+      if (outcome.warning) {
+        report.failures.push({ path: candidate.plainPath, error: outcome.warning });
+      }
     } else {
       report.packed.files += 1;
       report.packed.bytes += outcome.size;
