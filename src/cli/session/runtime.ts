@@ -37,6 +37,7 @@ import {
   BridgeAuthGatedError,
   FableShareExhaustedError,
   isModelFloorUnmetError,
+  ConversationNotOpenedError,
   isSessionResumeRequiredError,
   PermissionPromptUnavailableError,
   CodexStartRefusedError,
@@ -791,10 +792,11 @@ function recordPersistErrorOf(error: unknown): unknown {
 /** A harness refused before its spawn: the error itself, or the one a first wake's materialisation wrapped. */
 function harnessStartRefusalOf(
   error: unknown,
-): PiSessionStoreUnwritableError | CodexStartRefusedError | undefined {
+): PiSessionStoreUnwritableError | CodexStartRefusedError | ConversationNotOpenedError | undefined {
   const refusal = error instanceof SessionMaterialisationError ? error.wrapped : error;
   return refusal instanceof PiSessionStoreUnwritableError ||
-    refusal instanceof CodexStartRefusedError
+    refusal instanceof CodexStartRefusedError ||
+    refusal instanceof ConversationNotOpenedError // brick 234fb6c8: the stored conversation stayed shut
     ? refusal
     : undefined;
 }
@@ -2609,7 +2611,7 @@ async function mirrorUnrecoveredTerminalTurnError(
   // ever saw status:"queued" (brick://de3645c6). Surface it to BOTH sinks so the
   // board renders lastError (SESSION_RESUME_REQUIRED) and the parent/spawner is
   // TOLD via messages.ndjson — reusing the exact terminal-error plumbing above.
-  if (isSessionResumeRequiredError(error)) {
+  if (isSessionResumeRequiredError(error) || error instanceof ConversationNotOpenedError) {
     const record = await resolveSessionRecord(sessionRecordId).catch(() => undefined);
     if (record) {
       await persistTerminalTurnError(record, error).catch(() => {});

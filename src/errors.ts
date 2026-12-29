@@ -395,6 +395,31 @@ export class CodexStartRefusedError extends AcpxOperationalError {
 }
 
 /**
+ * brick 234fb6c8 — a stored conversation could not be opened, so its harness was not asked and the prompt
+ * reached nobody. ⚠️ It goes to the caller AS IT IS, never wrapped into `SessionResumeRequiredError`: that
+ * one says `retryable: true`, and a caller that repeats by itself would never stop on a damaged file.
+ */
+const CONVERSATION_NOT_OPENED_RETRYABLE = {
+  PACKED_CONVERSATION_DAMAGED: false,
+  PACKED_CONVERSATION_NOT_UNPACKED: false,
+  CONVERSATION_LOCKED: true,
+} as const;
+
+export type ConversationNotOpenedCode = keyof typeof CONVERSATION_NOT_OPENED_RETRYABLE;
+
+export class ConversationNotOpenedError extends AcpxOperationalError {
+  constructor(code: ConversationNotOpenedCode, message: string, cause?: unknown) {
+    super(message, {
+      cause: cause instanceof Error ? cause : undefined,
+      outputCode: "RUNTIME",
+      detailCode: code,
+      origin: "runtime",
+      retryable: CONVERSATION_NOT_OPENED_RETRYABLE[code],
+    });
+  }
+}
+
+/**
  * P1 (brick e9f71106, ruling row (c)) — a fork of a Pi session whose source pi JSONL, as THIS pod sees it, is
  * shorter than the source's owner recorded at its last completed turn (`acpx.pi_transcript_bytes`). On a pool
  * box the source can live in a pod on another machine whose writes this machine's NFS client has not seen yet;

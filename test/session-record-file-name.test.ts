@@ -578,6 +578,7 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   "acp/claude-managed-policy.ts::claudeManagedSettingsFiles": NOT(
     "Claude Code's managed-settings drop-in directory",
   ),
+  "session/packed/fresh-dir.ts::askServerAgain": NOT("nothing: it opens a folder so that NFS asks again"),
   "session/packed/open-conversation.ts::findCodexConversation": NOT("Codex's own conversations"),
   "session/packed/open-conversation.ts::namesIn": NOT("one day's folder of Codex's conversations"),
   "cli/transcripts-packed.ts::readdirOrEmpty": NOT("the transcript folders of Claude and Codex"),

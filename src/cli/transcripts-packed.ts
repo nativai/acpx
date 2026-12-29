@@ -9,7 +9,12 @@ import {
   withConversationLock,
 } from "../session/packed/conversation-lock.js";
 import { codexSessionRoots } from "../session/packed/open-conversation.js";
-import { isCodexRolloutName, packedGrowth, unpackInPlace } from "../session/packed/packed-file.js";
+import {
+  isCodexRolloutName,
+  packedGrowth,
+  unpackInPlace,
+  type UnpackOutcome,
+} from "../session/packed/packed-file.js";
 import { resolveSessionRecord } from "../session/persistence.js";
 import { EXIT_CODES } from "../types.js";
 
@@ -26,7 +31,12 @@ function fail(code: number, message: string): number {
 }
 
 type PackedFile = { conversationId: string; plainPath: string; packedPath: string };
-type UnpackRow = { path: string; status: "unpacked" | "already-plain" | "failed"; error?: string };
+type UnpackRow = {
+  path: string;
+  /** `gone`: the packed file went away meanwhile — somebody opened that session. No failure. */
+  status: "unpacked" | "already-plain" | "gone" | "failed";
+  error?: string;
+};
 
 export async function unpackConversations(params: {
   sessionId: string | undefined;
@@ -76,7 +86,9 @@ async function noRoomFor(
   }
   let growth = 0;
   for (const file of files) {
-    growth += await packedGrowth(file.packedPath);
+    // An entry that cannot be read (gone meanwhile, a dangling link, a folder) must not stop the others:
+    // it counts as nothing here, and its own row says what it was.
+    growth += await packedGrowth(file.packedPath).catch(() => 0);
   }
   const missing = growth + RESERVE_BYTES - (await freeBytes(path.dirname(files[0].packedPath)));
   if (missing <= 0) {
@@ -121,10 +133,23 @@ async function unpackOne(file: PackedFile, stamp: boolean): Promise<UnpackRow> {
       }
       return await unpackInPlace(file.plainPath, lock);
     });
-    return { path: file.plainPath, status: outcome === "unpacked" ? "unpacked" : "already-plain" };
+    return { path: file.plainPath, ...(await rowFor(outcome, file)) };
   } catch (error) {
     return { path: file.plainPath, status: "failed", error: (error as Error).message };
   }
+}
+
+async function rowFor(outcome: UnpackOutcome, file: PackedFile): Promise<Omit<UnpackRow, "path">> {
+  if (outcome === "unpacked") {
+    return { status: "unpacked" };
+  }
+  const entry = await fs.lstat(file.packedPath).catch(() => undefined);
+  if (!entry) {
+    return { status: "gone" };
+  }
+  return outcome === "plain"
+    ? { status: "already-plain" }
+    : { status: "failed", error: `${file.packedPath} is a link to nothing` };
 }
 
 /** The id as given, and the harness's own id when acpx has a record of that session. */

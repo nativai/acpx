@@ -34,6 +34,7 @@ import {
   SessionMaterialisationError,
   SessionModeReplayError,
   SessionModelReplayError,
+  ConversationNotOpenedError,
   SessionResumeRequiredError,
 } from "../../errors.js";
 import { incrementPerfCounter } from "../../perf-metrics.js";
@@ -1489,6 +1490,9 @@ async function recoverRuntimeSessionLoadFailure(
   },
   error: unknown,
 ): Promise<RuntimeSessionLoadState> {
+  if (error instanceof ConversationNotOpenedError) {
+    throw error; // its own code and its own word on retrying (brick 234fb6c8); never a fresh session
+  }
   const loadError = resumeFailureReason(params.record, error);
   if (params.sameSessionOnly) {
     throw makeSessionResumeRequiredError({
