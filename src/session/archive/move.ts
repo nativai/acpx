@@ -378,9 +378,11 @@ export async function revalidateBeforeApply(
   hadRecord: boolean,
   quietMs: number,
   nowMs: number,
+  /** ⚠️ The ORDINARY path of `hotDir`, when that one is a held folder: the seat store lies BESIDE it. */
+  seatDir: string = hotDir,
 ): Promise<ApplyRevalidation> {
   const revalidatedRecord = hadRecord
-    ? await revalidateRecord(hotDir, safeId)
+    ? await revalidateRecord(hotDir, seatDir, safeId)
     : ({ ok: true, view: undefined } as const);
   if (!revalidatedRecord.ok) {
     return revalidatedRecord;
@@ -414,6 +416,7 @@ export async function revalidateBeforeApply(
 
 async function revalidateRecord(
   hotDir: string,
+  seatDir: string,
   safeId: string,
 ): Promise<{ ok: true; view: ArchiveRecordView } | { ok: false; reason: string; detail?: string }> {
   const read = await readArchiveRecord(hotDir, recordFileNameFor(safeId));
@@ -426,7 +429,7 @@ async function revalidateRecord(
   if (read.view.hasTemplate) {
     return { ok: false, reason: "template" };
   }
-  if (await favoriteBlocksArchival(hotDir, read.view)) {
+  if (await favoriteBlocksArchival(seatDir, read.view)) {
     return { ok: false, reason: "favorite" };
   }
   return { ok: true, view: read.view };

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -497,12 +498,21 @@ test("killed while the session was going back: the next night finishes it", asyn
   });
 });
 
+const realOf = (dir: unknown): string => {
+  try {
+    return realpathSync(String(dir));
+  } catch {
+    return String(dir);
+  }
+};
+
 test("a killed move with finished messages is completed the next night, and a normal night never lists the archive for it", async () => {
   const listings = async (store: Store): Promise<number> => {
     const original = fs.readdir;
     let count = 0;
     const counting = (dir: unknown, ...rest: unknown[]): unknown => {
-      count += dir === store.archive ? 1 : 0;
+      // Also through a held folder (`/proc/self/fd/N`): the run lists the archive by its open handle.
+      count += realOf(dir) === realOf(store.archive) ? 1 : 0;
       return (original as (...args: unknown[]) => unknown)(dir, ...rest);
     };
     fs.readdir = counting as unknown as typeof original;

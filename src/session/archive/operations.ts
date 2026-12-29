@@ -505,6 +505,7 @@ async function archiveInFolders(
     candidate.recordStatus === "ok",
     boundaries.quietMs,
     Date.now(),
+    context.hotDir,
   );
   if (!revalidated.ok) {
     result.skippedAtApply.push({
