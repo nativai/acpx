@@ -7,6 +7,7 @@ import { readSeatStore, seatFromStore } from "../persistence/seat-store.js";
 import { deliveryBlockIn, deliveryFileNameFor } from "./delivery-file.js";
 import { recordFileNameFor } from "./identity.js";
 import type { ArchiveManifestRow, ArchiveManifestWriter } from "./manifest.js";
+import { archiveIndexDir } from "./paths.js";
 import { holdsStarredSeat, readArchiveRecord, type ArchiveRecordView } from "./record-view.js";
 
 /**
@@ -26,6 +27,18 @@ export class ArchiveRefusal extends Error {
 }
 
 /**
+ * The archive and its index, each itself. Asked before a session file moves: a linked archive would take the
+ * files elsewhere, and a linked index would leave a moved session without its entry.
+ */
+export async function assertOwnArchiveIndex(archiveDir: string): Promise<void> {
+  await assertOwnFolders([archiveDir, archiveIndexDir(archiveDir)]).catch((error: unknown) => {
+    throw error instanceof NotOwnFileError
+      ? new ArchiveRefusal(error.message, "not-own-file")
+      : error;
+  });
+}
+
+/**
  * ⚠️ REFUSE THE RUN ON A DEVICE MISMATCH — DO NOT FALL BACK TO COPY-THEN-UNLINK.
  * `rename(2)` across devices fails `EXDEV`, and a copy fallback is not atomic and
  * doubles peak disk. A half-copied multi-MB transcript that a crash leaves behind
@@ -39,12 +52,7 @@ export class ArchiveRefusal extends Error {
  * reported as if it did otherwise.
  */
 export async function assertSameDevice(hotDir: string, archiveDir: string): Promise<void> {
-  // Before `mkdir` and every `rename` into it: a linked archive would take the files somewhere else.
-  await assertOwnFolders([archiveDir]).catch((error: unknown) => {
-    throw error instanceof NotOwnFileError
-      ? new ArchiveRefusal(error.message, "not-own-file")
-      : error;
-  });
+  await assertOwnArchiveIndex(archiveDir);
   await fs.mkdir(archiveDir, { recursive: true });
   const [hot, archive] = await Promise.all([fs.stat(hotDir), fs.stat(archiveDir)]);
   if (hot.dev !== archive.dev) {

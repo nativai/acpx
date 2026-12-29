@@ -45,6 +45,7 @@ import {
 } from "./manifest.js";
 import {
   ArchiveRefusal,
+  assertOwnArchiveIndex,
   assertSameDevice,
   buildArchiveRows,
   buildRestoreRows,
@@ -57,12 +58,7 @@ import {
   type FileStat,
   type SessionMove,
 } from "./move.js";
-import {
-  archiveIndexDir,
-  archiveManifestPath,
-  compressionStagingDir,
-  sessionArchiveDirFor,
-} from "./paths.js";
+import { archiveManifestPath, compressionStagingDir, sessionArchiveDirFor } from "./paths.js";
 import { readArchiveRecord, type ArchiveRecordView } from "./record-view.js";
 import {
   anchorIdFor,
@@ -1723,6 +1719,7 @@ export async function reindexArchive(
   options: { month?: string; warnings?: string[] } = {},
 ): Promise<{ months: string[]; entries: number }> {
   const warnings = options.warnings ?? [];
+  await assertOwnArchiveIndex(context.archiveDir);
   const files = await fs.readdir(context.archiveDir);
   const fileSets = claimArchiveFileSets(files);
   const fold = await foldArchiveManifest(context.archiveDir);
@@ -1746,7 +1743,6 @@ export async function reindexArchive(
   }
 
   await withArchiveIndexLock(context.archiveDir, async () => {
-    await fs.mkdir(archiveIndexDir(context.archiveDir), { recursive: true });
     for (const [shardKey, entries] of byShard) {
       // A full rebuild REPLACES the shard: remove-then-upsert is not enough,
       // because an entry that should no longer exist must not survive.

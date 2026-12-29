@@ -648,7 +648,9 @@ async function preflightBase(context: SweepContext, initialize: boolean): Promis
   }
   await assertOwnArchive(context.archiveDir);
   assertZstdAvailable();
-  if (!initialize && !(await isCompressionInitialized(context.archiveDir))) {
+  // Asked with `--initialize` too: it throws for a link or a pipe in the marker's place.
+  const initialized = await isCompressionInitialized(context.archiveDir);
+  if (!initialize && !initialized) {
     throw new SweepRefusal(
       `compression is not initialised on this box: ${compressionInitializedMarkerPath(context.archiveDir)} does not exist. The first compression of a box is an operator run with --initialize; the nightly sweep never initialises.`,
       "compression-not-initialized",
@@ -676,11 +678,12 @@ async function preflightSpace(archiveDir: string, largest: number): Promise<numb
 
 /** The arming signal — see `compressionInitializedMarkerPath`. */
 export async function isCompressionInitialized(archiveDir: string): Promise<boolean> {
-  try {
-    return (await fs.lstat(compressionInitializedMarkerPath(archiveDir))).isFile();
-  } catch {
-    return false;
+  const marker = compressionInitializedMarkerPath(archiveDir);
+  const found = await fs.lstat(marker).catch(() => undefined);
+  if (found && !found.isFile()) {
+    throw new NotOwnFileError(marker, "is a link or no regular file");
   }
+  return found !== undefined;
 }
 
 /** Write the marker once (`wx`); `true` when THIS run armed the box. */

@@ -1,7 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { readExisting } from "../packed/own-files.js";
+import {
+  assertOwnFolders,
+  inOwnFolder,
+  NotOwnFileError,
+  readExisting,
+} from "../packed/own-files.js";
 import { withAdvisoryLock } from "../persistence/index-lock.js";
 import { archiveIndexDir } from "./paths.js";
 
@@ -69,20 +75,34 @@ export function shardKeyForArchivedAt(archivedAt: string): string {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
-export function shardPath(archiveDir: string, shardKey: string): string {
-  return path.join(archiveIndexDir(archiveDir), `${shardKey}.json`);
+/** The index folder held open by `withArchiveIndexLock`, and the path through that open folder. */
+const heldIndex = new AsyncLocalStorage<{ dir: string; open: string }>();
+
+function indexFolderOf(archiveDir: string): string {
+  const dir = archiveIndexDir(archiveDir);
+  const held = heldIndex.getStore();
+  return held?.dir === dir ? held.open : dir;
 }
 
-function archiveIndexLockPath(archiveDir: string): string {
-  return path.join(archiveIndexDir(archiveDir), ".lock");
+export function shardPath(archiveDir: string, shardKey: string): string {
+  return path.join(indexFolderOf(archiveDir), `${shardKey}.json`);
 }
 
 export async function withArchiveIndexLock<T>(
   archiveDir: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  await fs.mkdir(archiveIndexDir(archiveDir), { recursive: true });
-  return await withAdvisoryLock(archiveIndexLockPath(archiveDir), fn);
+  const dir = archiveIndexDir(archiveDir);
+  // The commands refuse a linked index before they move a session. A link found here was put there since:
+  // it is removed (its target is not touched), so that no moved session is left without its entry.
+  if ((await fs.lstat(dir).catch(() => undefined))?.isSymbolicLink()) {
+    await fs.rm(dir, { force: true });
+  }
+  await fs.mkdir(dir, { recursive: true });
+  // Lock, shards and quarantine all go through the open folder: exchanging it meanwhile changes nothing.
+  return await inOwnFolder(dir, async (at) =>
+    withAdvisoryLock(at(".lock"), async () => heldIndex.run({ dir, open: at(".") }, fn)),
+  );
 }
 
 /**
@@ -272,6 +292,11 @@ async function readShardJson(
   try {
     payload = (await readExisting(shardPath(archiveDir, shardKey))).toString("utf8");
   } catch (error) {
+    // Refused because of the folder: not this shard's fault, so nothing is renamed. A shard that is itself
+    // a link is "corrupt" and moved aside. (A folder held by the lock is checked already.)
+    if (error instanceof NotOwnFileError && heldIndex.getStore() === undefined) {
+      await assertOwnFolders([archiveIndexDir(archiveDir)]);
+    }
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { status: "absent" };
     }
@@ -369,7 +394,7 @@ export async function writeArchiveIndexShard(
   entries: readonly ArchiveIndexEntry[],
   generatedAt: string,
 ): Promise<void> {
-  const dir = archiveIndexDir(archiveDir);
+  const dir = indexFolderOf(archiveDir);
   await fs.mkdir(dir, { recursive: true });
   const filePath = shardPath(archiveDir, shardKey);
   // randomUUID is REQUIRED, not decorative: `${pid}.${Date.now()}` alone collides
@@ -455,7 +480,7 @@ export async function mutateArchiveIndexShard(
 export async function listArchiveIndexShardKeys(archiveDir: string): Promise<string[]> {
   let names: string[];
   try {
-    names = await fs.readdir(archiveIndexDir(archiveDir));
+    names = await fs.readdir(indexFolderOf(archiveDir));
   } catch {
     return [];
   }
