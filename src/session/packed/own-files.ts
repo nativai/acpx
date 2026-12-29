@@ -126,6 +126,8 @@ async function assertOwnFolder(handle: fs.FileHandle, dir: string, name: string)
 }
 
 const OPEN_FOLDERS = "/proc/self/fd/";
+/** A folder that `inOwnFolder` holds open, as its `at(".")` names it. */
+const HELD_FOLDER = /^\/proc\/self\/fd\/\d+$/;
 
 const stateDir = (): string => path.resolve(process.env.ACPX_STATE_HOME || os.homedir(), ".acpx");
 
@@ -246,6 +248,17 @@ async function sessionNames(file: string): Promise<string[]> {
  * whoever exchanges the folder meanwhile exchanges nothing for us.
  */
 export async function inOwnFolder<T>(
+  dir: string,
+  action: (at: (name: string) => string) => Promise<T>,
+): Promise<T> {
+  // Held and checked by a call around this one (`commitStagedPlain` gets paths through it): opened again, the
+  // handle's own link would be refused.
+  return HELD_FOLDER.test(dir)
+    ? await action((name) => path.join(dir, name))
+    : await inOpenedFolder(dir, action);
+}
+
+async function inOpenedFolder<T>(
   dir: string,
   action: (at: (name: string) => string) => Promise<T>,
 ): Promise<T> {

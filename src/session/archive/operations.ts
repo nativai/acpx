@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { SPAWN_STATE_SUFFIX } from "../../pod/spawn-state.js";
-import { NotOwnFileError, readExisting } from "../packed/own-files.js";
+import { assertOwnFolders, NotOwnFileError, readExisting } from "../packed/own-files.js";
 import {
   reconcileSeatArchive,
   type SeatArchiveReconcileResult,
@@ -50,15 +50,26 @@ import {
   buildArchiveRows,
   buildRestoreRows,
   findClobbers,
+  inDir,
+  inHeldFolder,
+  inSessionFolders,
   moveFileSet,
   moveSessionToArchive,
   reconcileHotIndex,
   revalidateBeforeApply,
   statFileSet,
+  type At,
   type FileStat,
+  type Named,
+  type SessionFolders,
   type SessionMove,
 } from "./move.js";
-import { archiveManifestPath, compressionStagingDir, sessionArchiveDirFor } from "./paths.js";
+import {
+  archiveIndexDir,
+  archiveManifestPath,
+  compressionStagingDir,
+  sessionArchiveDirFor,
+} from "./paths.js";
 import { readArchiveRecord, type ArchiveRecordView } from "./record-view.js";
 import {
   anchorIdFor,
@@ -291,33 +302,74 @@ export async function applyArchiveRun(options: ArchiveRunOptions): Promise<Archi
 
   await removeLoneSpawnStates(context, plan.loneSpawnStates, options.boundaries, result.warnings);
   const seatStore = await readSeatStoreForNames(context, result.warnings);
-  const writer = await ArchiveManifestWriter.open(context.archiveDir, context.at, context.wave);
-  const shardEntries: ArchiveIndexEntry[] = [];
-  try {
-    const healed = await healHalfArchived(context, writer, plan.halfArchived ?? [], result);
-    for (const planned of plan.selected.filter((entry) => !healed.has(entry.candidate.id))) {
-      const entry = await archiveOneId(
-        context,
-        writer,
-        planned,
-        options.boundaries,
-        seatStore,
-        result,
-      );
-      if (entry) {
-        shardEntries.push(entry);
+  // The list of the archived goes where the files go: the archive as it is now, held for the whole run.
+  await inHeldFolder(context.archiveDir, async (atRun, named) => {
+    const writer = await ArchiveManifestWriter.open(context.archiveDir, context.at, context.wave);
+    const shardEntries: ArchiveIndexEntry[] = [];
+    try {
+      const healed = await healHalfArchived(context, writer, plan.halfArchived ?? [], result);
+      for (const planned of plan.selected.filter((entry) => !healed.has(entry.candidate.id))) {
+        const entry = await archiveOneId(
+          context,
+          writer,
+          planned,
+          options.boundaries,
+          seatStore,
+          result,
+        );
+        if (entry) {
+          shardEntries.push(entry);
+        }
       }
+    } finally {
+      await writer.close();
     }
-  } finally {
-    await writer.close();
-  }
+    await writeShardEntries(context, atRun("."), shardEntries, result.warnings, named);
+  });
 
-  await writeShardEntries(context, shardEntries, result.warnings);
-  result.indexReconciled = (await reconcileHotIndex(context.hotDir)).drift;
+  const own = await reconcileOwnHotIndex(context, result);
   // Every seat, not only this run's: the next wave also folds a backlog left by an earlier one.
-  result.seatArchive = await reconcileSeatsAfter(context, undefined, result.warnings);
+  if (own) {
+    result.seatArchive = await reconcileSeatsAfter(context, undefined, result.warnings);
+  }
   result.applied = true;
   return result;
+}
+
+async function isOwnNow(dir: string): Promise<boolean> {
+  try {
+    await assertOwnFolders([dir]);
+    return true;
+  } catch (error) {
+    if (error instanceof NotOwnFileError) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * The hot index and the seats are written by path: not into a folder that was exchanged for a link during the
+ * run. True when the seats may be written too (they read the archive).
+ */
+async function reconcileOwnHotIndex(
+  context: ArchiveContext,
+  result: { indexReconciled: boolean; warnings: string[] },
+): Promise<boolean> {
+  const [hot, archive] = await Promise.all([
+    isOwnNow(context.hotDir),
+    isOwnNow(context.archiveDir),
+  ]);
+  if (hot) {
+    result.indexReconciled = (await reconcileHotIndex(context.hotDir)).drift;
+  }
+  if (!hot || !archive) {
+    const which = hot ? context.archiveDir : context.hotDir;
+    result.warnings.push(
+      `${which} is a link or no folder of acpx's own: ${hot ? "the seats" : "the session index and the seats"} were left as they are`,
+    );
+  }
+  return hot && archive;
 }
 
 /**
@@ -335,20 +387,25 @@ async function removeLoneSpawnStates(
 ): Promise<void> {
   for (const file of files) {
     const recordFile = recordFileNameFor(file.slice(0, -SPAWN_STATE_SUFFIX.length));
+    const couldNot = (why: string): void => {
+      warnings.push(`could not remove orphan spawn-state ${file}: ${why}`);
+    };
     try {
-      // The quiet window is judged again here: atrium may have republished it since the plan.
-      const { mtimeMs } = await fs.stat(path.join(context.hotDir, file));
-      if (
-        boundaries.nowMs - mtimeMs < boundaries.quietMs ||
-        (await pathExists(path.join(context.hotDir, recordFile))) ||
-        (await pathExists(path.join(context.archiveDir, recordFile)))
-      ) {
-        continue;
-      }
-      await fs.rm(path.join(context.hotDir, file), { force: true });
-      warnings.push(`removed orphan spawn-state ${file}: no record, hot or archived`);
+      await inSessionFolders(context, couldNot, async ({ atHot, atArchive }) => {
+        // The quiet window is judged again here: atrium may have republished it since the plan.
+        const { mtimeMs } = await fs.stat(atHot(file));
+        if (
+          boundaries.nowMs - mtimeMs < boundaries.quietMs ||
+          (await pathExists(atHot(recordFile))) ||
+          (await pathExists(atArchive(recordFile)))
+        ) {
+          return;
+        }
+        await fs.rm(atHot(file), { force: true });
+        warnings.push(`removed orphan spawn-state ${file}: no record, hot or archived`);
+      });
     } catch (error) {
-      warnings.push(`could not remove orphan spawn-state ${file}: ${(error as Error).message}`);
+      couldNot((error as Error).message);
     }
   }
 }
@@ -421,11 +478,28 @@ async function archiveOneId(
   seatStore: SeatStore | undefined,
   result: ArchiveRunResult,
 ): Promise<ArchiveIndexEntry | undefined> {
+  const refused = (why: string): undefined => {
+    result.skippedAtApply.push({ id: planned.candidate.id, reason: "not-own-file", detail: why });
+  };
+  return await inSessionFolders(context, refused, async (folders) =>
+    archiveInFolders(context, folders, writer, planned, boundaries, seatStore, result),
+  );
+}
+
+async function archiveInFolders(
+  context: ArchiveContext,
+  folders: SessionFolders,
+  writer: ArchiveManifestWriter,
+  planned: PlannedArchive,
+  boundaries: RetentionBoundaries,
+  seatStore: SeatStore | undefined,
+  result: ArchiveRunResult,
+): Promise<ArchiveIndexEntry | undefined> {
   const { candidate } = planned;
 
   // Steps 1-2 of formats §6: stat, then re-validate against the LIVE record.
   const revalidated = await revalidateBeforeApply(
-    context.hotDir,
+    folders.atHot("."),
     candidate.safeId,
     candidate.files,
     candidate.recordStatus === "ok",
@@ -436,7 +510,7 @@ async function archiveOneId(
     result.skippedAtApply.push({
       id: candidate.id,
       reason: revalidated.reason,
-      detail: revalidated.detail,
+      detail: revalidated.detail && folders.named(revalidated.detail),
     });
     return undefined;
   }
@@ -445,7 +519,7 @@ async function archiveOneId(
   // ⚠️ A11: probe the `.zst` form too. Re-archiving a restored id whose `.zst` still
   // lingers in the archive would otherwise create two diverging forms of one file.
   const names = revalidated.stats.map((stat) => stat.file);
-  const clobbers = await findClobbers(context.archiveDir, [...names, ...names.map(zstNameFor)]);
+  const clobbers = await findClobbers(folders.atArchive, [...names, ...names.map(zstNameFor)]);
   if (clobbers.length > 0) {
     result.skippedAtApply.push({
       id: candidate.id,
@@ -471,7 +545,7 @@ async function archiveOneId(
   await writer.appendIdBlock(rows);
 
   // Steps 5-6: sidecars, then the record LAST.
-  const outcome = await moveOrUndo(context, writer, candidate, revalidated, result);
+  const outcome = await moveOrUndo(context, folders, writer, candidate, revalidated, result);
   if (!outcome) {
     return undefined;
   }
@@ -495,39 +569,38 @@ async function archiveOneId(
 /** Steps 5-6; `undefined` when undelivered work turned up during the move and the session went back. */
 async function moveOrUndo(
   context: ArchiveContext,
+  folders: SessionFolders,
   writer: ArchiveManifestWriter,
   candidate: PlannedArchive["candidate"],
   revalidated: { view: ArchiveRecordView | undefined; stats: FileStat[] },
   result: ArchiveRunResult,
 ): Promise<SessionMove | undefined> {
+  const files = revalidated.stats.map((stat) => stat.file);
   // An orphan's delivery files never block, so its move is the plain one.
-  const move = revalidated.view ? moveSessionToArchive : moveFileSet;
-  const outcome: SessionMove = await move(
-    context.hotDir,
-    context.archiveDir,
-    candidate.safeId,
-    revalidated.stats.map((stat) => stat.file),
-  );
+  const outcome: SessionMove = revalidated.view
+    ? await moveSessionToArchive(folders, candidate.safeId, files)
+    : await moveFileSet(folders.atHot, folders.atArchive, candidate.safeId, files);
   for (const failure of outcome.failed) {
     result.failures.push({ id: candidate.id, ...failure });
   }
   if (!outcome.undelivered) {
     return outcome;
   }
-  await undoMove(context, writer, candidate, revalidated.stats, outcome, result);
+  await undoMove(context, folders, writer, candidate, revalidated.stats, outcome, result);
   return undefined;
 }
 
 /** The session goes back whole and is tried again another night. */
 async function undoMove(
   context: ArchiveContext,
+  folders: SessionFolders,
   writer: ArchiveManifestWriter,
   candidate: PlannedArchive["candidate"],
   stats: readonly FileStat[],
   outcome: SessionMove,
   result: ArchiveRunResult,
 ): Promise<void> {
-  const { stayed } = await bringBack(context, writer, {
+  const { stayed } = await bringBack(context, folders, writer, {
     id: candidate.id,
     safeId: candidate.safeId,
     files: stats.map((stat) => stat.file),
@@ -551,16 +624,17 @@ async function undoMove(
  */
 async function bringBack(
   context: ArchiveContext,
+  folders: SessionFolders,
   writer: ArchiveManifestWriter,
   session: HalfArchived,
 ): Promise<{ back: string[]; stayed: { file: string; error: string }[] }> {
-  const archived = await archivedFilesOf(context, session.safeId);
-  const stayed = await putBackFiles(context, session.safeId, archived);
+  const archived = await archivedFilesOf(folders.atArchive("."), session.safeId);
+  const stayed = await putBackFiles(context, folders, session.safeId, archived);
   const staying = new Set(stayed.map((entry) => entry.file));
   const settled = [...new Set([...session.files, ...archived])].filter(
     (file) => !staying.has(file),
   );
-  const live = await statFileSet(context.hotDir, settled);
+  const live = await statFileSet(folders.atHot("."), settled);
   if (live.length > 0) {
     await writer.appendIdBlock(buildRestoreRows(writer, session.id, live));
   }
@@ -568,8 +642,8 @@ async function bringBack(
 }
 
 /** The logical names of the id's files in the archive. Lists the folder: for the rare case only. */
-async function archivedFilesOf(context: ArchiveContext, safeId: string): Promise<string[]> {
-  const names = await fs.readdir(context.archiveDir);
+async function archivedFilesOf(archiveDir: string, safeId: string): Promise<string[]> {
+  const names = await fs.readdir(archiveDir);
   // The record is named although it is live, so that an id with a dot in it claims its own files.
   const recordFile = recordFileNameFor(safeId);
   const claimed = claimArchiveFileSets([...new Set([...names, recordFile])]).get(safeId) ?? [];
@@ -582,6 +656,7 @@ async function archivedFilesOf(context: ArchiveContext, safeId: string): Promise
 /** Record last, a name that is taken stays in the archive. */
 async function putBackFiles(
   context: ArchiveContext,
+  folders: SessionFolders,
   safeId: string,
   files: readonly string[],
 ): Promise<{ file: string; error: string }[]> {
@@ -592,7 +667,7 @@ async function putBackFiles(
     ...files.filter((name) => name === recordFile),
   ]) {
     try {
-      await putBackOne(context, file);
+      await putBackOne(context, folders, file);
     } catch (error) {
       stayed.push({ file, error: (error as NodeJS.ErrnoException).code ?? "put-back-failed" });
     }
@@ -601,32 +676,54 @@ async function putBackFiles(
 }
 
 /** ⚠️ `link` + `unlink`, NOT `rename`: a rename would overwrite a file atrium has written in the meantime. */
-async function putBackOne(context: ArchiveContext, file: string): Promise<void> {
-  const live = path.join(context.hotDir, file);
-  const archived = await resolveArchivedFile(context.archiveDir, file);
+async function putBackOne(
+  context: ArchiveContext,
+  folders: SessionFolders,
+  file: string,
+): Promise<void> {
+  const { atHot, atArchive } = folders;
+  const archived = await resolveArchivedFile(atArchive("."), file);
   if (archived.form === "absent") {
     return;
   }
   if (archived.form === "zst") {
-    const stagingDir = compressionStagingDir(context.archiveDir);
-    await fs.mkdir(stagingDir, { recursive: true });
-    await commitStagedPlain(
-      await stageDecompressed(archived.path, file, stagingDir),
-      live,
-      archived.path,
-    );
+    await inStagingFolder(context, folders, async (stagingDir) => {
+      const staged = await stageDecompressed(archived.path, file, stagingDir);
+      await commitStagedPlain(staged, atHot(file), archived.path);
+    });
     return;
   }
   try {
-    await fs.link(archived.path, live);
+    await fs.link(atArchive(file), atHot(file));
   } catch (error) {
-    const [a, b] = await Promise.all([fs.lstat(archived.path), fs.lstat(live)]);
+    const [a, b] = await Promise.all([fs.lstat(atArchive(file)), fs.lstat(atHot(file))]);
     // The same file under both names: killed between `link` and `unlink`.
     if (a.ino !== b.ino || a.dev !== b.dev) {
       throw error;
     }
   }
-  await fs.unlink(archived.path);
+  await fs.unlink(atArchive(file));
+}
+
+/**
+ * The archive's staging folder, made if need be and held open. Reached through the held archive, one level at a
+ * time: a link at either level is refused before anything is made or written behind it.
+ */
+async function inStagingFolder<T>(
+  context: ArchiveContext,
+  folders: SessionFolders,
+  action: (stagingDir: string, named: Named) => Promise<T>,
+): Promise<T> {
+  const ordinary = compressionStagingDir(context.archiveDir);
+  const compression = folders.atArchive(path.basename(path.dirname(ordinary)));
+  await fs.mkdir(compression, { recursive: true });
+  return await inHeldFolder(compression, async (atCompression, namedCompression) => {
+    const staging = atCompression(path.basename(ordinary));
+    await fs.mkdir(staging, { recursive: true });
+    return await inHeldFolder(staging, async (at, named) =>
+      action(at("."), (text) => folders.named(namedCompression(named(text)))),
+    );
+  });
 }
 
 /**
@@ -652,16 +749,16 @@ type HeldWork = { block: string; archived: string[]; taken: string[]; toldBefore
 
 /** Does a half-archived session hold undelivered work, live OR in the archive? `undefined`: no, its move may be finished. */
 async function heldWorkOf(
-  context: ArchiveContext,
+  dirs: { hotDir: string; archiveDir: string },
   session: HalfArchived,
 ): Promise<HeldWork | undefined> {
-  const waiting = await deliveryBlockIn(context.archiveDir, session.safeId);
-  const block = waiting ?? (await deliveryBlockIn(context.hotDir, session.safeId));
+  const waiting = await deliveryBlockIn(dirs.archiveDir, session.safeId);
+  const block = waiting ?? (await deliveryBlockIn(dirs.hotDir, session.safeId));
   if (block === undefined) {
     return undefined;
   }
-  const archived = await archivedFilesOf(context, session.safeId);
-  const taken = await findClobbers(context.hotDir, archived);
+  const archived = await archivedFilesOf(dirs.archiveDir, session.safeId);
+  const taken = await findClobbers(inDir(dirs.hotDir), archived);
   // A finished delivery file that stayed behind a newer one, reported when it happened: nothing left to do or to say.
   const toldBefore =
     waiting === undefined && archived.length > 0 && taken.length === archived.length;
@@ -677,26 +774,33 @@ async function healHalfArchived(
 ): Promise<Set<string>> {
   const healed = new Set<string>();
   for (const session of sessions) {
-    const work = await heldWorkOf(context, session);
-    if (!work) {
-      continue;
-    }
-    healed.add(session.id);
-    if (work.toldBefore) {
-      continue;
-    }
-    const why = `${session.id}: an earlier run was interrupted, and ${work.block}`;
-    if (!writer) {
-      result.warnings.push(`${why}; its archived files would be brought back on apply`);
-      continue;
-    }
-    const { back, stayed } = await bringBack(context, writer, session);
-    if (back.length + stayed.length > 0) {
-      result.warnings.push(`${why}; ${back.length} archived file(s) brought back`);
-    }
-    for (const { file, error } of stayed) {
-      result.failures.push({ id: session.id, file, error });
-    }
+    const refused = (why: string): void => {
+      healed.add(session.id);
+      result.skippedAtApply.push({ id: session.id, reason: "not-own-file", detail: why });
+    };
+    await inSessionFolders(context, refused, async (folders) => {
+      const dirs = { hotDir: folders.atHot("."), archiveDir: folders.atArchive(".") };
+      const work = await heldWorkOf(dirs, session);
+      if (!work) {
+        return;
+      }
+      healed.add(session.id);
+      if (work.toldBefore) {
+        return;
+      }
+      const why = `${session.id}: an earlier run was interrupted, and ${work.block}`;
+      if (!writer) {
+        result.warnings.push(`${why}; its archived files would be brought back on apply`);
+        return;
+      }
+      const { back, stayed } = await bringBack(context, folders, writer, session);
+      if (back.length + stayed.length > 0) {
+        result.warnings.push(`${why}; ${back.length} archived file(s) brought back`);
+      }
+      for (const { file, error } of stayed) {
+        result.failures.push({ id: session.id, file, error });
+      }
+    });
   }
   return healed;
 }
@@ -721,23 +825,35 @@ function indexEntryFor(
   });
 }
 
+/** `withArchiveIndexLock` replaces a link put there during the run by an empty folder: say what is gone. */
+async function warnIfIndexWasLinked(archiveDir: string, warnings: string[]): Promise<void> {
+  if ((await fs.lstat(archiveIndexDir(archiveDir)).catch(() => undefined))?.isSymbolicLink()) {
+    warnings.push(
+      "ARCHIVE-INDEX was exchanged for a link during the run and is made anew: earlier months are missing from the list of archived sessions, `acpx sessions archive --reindex` brings them back",
+    );
+  }
+}
+
 async function writeShardEntries(
   context: ArchiveContext,
+  archiveDir: string,
   entries: readonly ArchiveIndexEntry[],
   warnings: string[],
+  named: Named,
 ): Promise<void> {
   if (entries.length === 0) {
     return;
   }
   const byShard = groupByShard(entries);
-  await withArchiveIndexLock(context.archiveDir, async () => {
+  await warnIfIndexWasLinked(archiveDir, warnings);
+  await withArchiveIndexLock(archiveDir, async () => {
     for (const [shardKey, shardEntries] of byShard) {
       await mutateArchiveIndexShard(
-        context.archiveDir,
+        archiveDir,
         shardKey,
         { upsert: shardEntries },
         context.at,
-        (message) => warnings.push(message),
+        (message) => warnings.push(named(message)),
       );
     }
   });
@@ -796,21 +912,23 @@ export async function runRestore(
   const fileSets = claimArchiveFileSets(archiveFiles);
   const ordered = await orderRestoreSet(context, ids, fileSets, result.warnings);
 
-  const writer = await ArchiveManifestWriter.open(context.archiveDir, context.at, context.wave);
-  try {
-    for (const safeId of ordered) {
-      await restoreOneId(context, writer, safeId, fileSets.get(safeId) ?? [], result);
+  // As in the archive direction: the list of the archived is taken from where the files were.
+  await inHeldFolder(context.archiveDir, async (atRun, named) => {
+    const writer = await ArchiveManifestWriter.open(context.archiveDir, context.at, context.wave);
+    try {
+      for (const safeId of ordered) {
+        await restoreOneId(context, writer, safeId, fileSets.get(safeId) ?? [], result);
+      }
+    } finally {
+      await writer.close();
     }
-  } finally {
-    await writer.close();
-  }
+    const ids = result.restored.map((entry) => entry.id);
+    await removeShardEntries(context, atRun("."), ids, result.warnings, named);
+  });
 
-  await removeShardEntries(
-    context,
-    result.restored.map((entry) => entry.id),
-    result.warnings,
-  );
-  result.indexReconciled = (await reconcileHotIndex(context.hotDir)).drift;
+  if (!(await reconcileOwnHotIndex(context, result))) {
+    return result;
+  }
   // Every REQUESTED holder, not only the ones moved now: a holder already back in the hot dir
   // (restored by acpx-ui, whose seat call then failed) gets its seat back here too.
   result.seatArchive = await reconcileSeatsAfter(
@@ -939,21 +1057,13 @@ async function planRestoreFiles(
  * `.zst` stays byte-identical (AC-2).
  */
 async function stageRestoreZsts(
-  archiveDir: string,
+  stagingDir: string,
   planned: readonly RestorePlanEntry[],
 ): Promise<Map<string, StagedPlain>> {
   const staged = new Map<string, StagedPlain>();
-  const zsts = planned.filter((entry) => entry.form === "zst");
-  if (zsts.length === 0) {
-    return staged;
-  }
-  await fs.mkdir(compressionStagingDir(archiveDir), { recursive: true });
   try {
-    for (const entry of zsts) {
-      staged.set(
-        entry.file,
-        await stageDecompressed(entry.path, entry.file, compressionStagingDir(archiveDir)),
-      );
+    for (const entry of planned.filter((one) => one.form === "zst")) {
+      staged.set(entry.file, await stageDecompressed(entry.path, entry.file, stagingDir));
     }
   } catch (error) {
     for (const temp of staged.values()) {
@@ -990,6 +1100,7 @@ type RestoreSkip = RestoreResult["skipped"][number];
  */
 async function logicalFilesToRestore(
   context: ArchiveContext,
+  atHot: At,
   safeId: string,
   files: readonly string[],
   warnings: string[],
@@ -999,7 +1110,7 @@ async function logicalFilesToRestore(
   const isNewer =
     files.includes(recordFileNameFor(safeId)) &&
     files.includes(deliveryFile) &&
-    (await fileExists(path.join(context.hotDir, deliveryFile)));
+    (await fileExists(atHot(deliveryFile)));
   if (!isNewer) {
     return logical;
   }
@@ -1012,6 +1123,7 @@ async function logicalFilesToRestore(
 /** Everything decidable before a single byte moves: no-clobber, residency, space. */
 async function planRestoreOrSkip(
   context: ArchiveContext,
+  { atHot, atArchive }: SessionFolders,
   safeId: string,
   files: readonly string[],
   warnings: string[],
@@ -1020,8 +1132,8 @@ async function planRestoreOrSkip(
     return { skip: { id: safeId, reason: "not-in-archive" } };
   }
   // No-clobber against LOGICAL names: the hot dir only ever holds plain files.
-  const logical = await logicalFilesToRestore(context, safeId, files, warnings);
-  const clobbers = await findClobbers(context.hotDir, logical);
+  const logical = await logicalFilesToRestore(context, atHot, safeId, files, warnings);
+  const clobbers = await findClobbers(atHot, logical);
   if (clobbers.length > 0) {
     const detail = clobbers.slice(0, 3).join(", ");
     return { skip: { id: safeId, reason: "already-in-hot-dir", detail } };
@@ -1032,26 +1144,26 @@ async function planRestoreOrSkip(
   // "truncated .zst" restore test.
   let planned: RestorePlanEntry[];
   try {
-    planned = await planRestoreFiles(context.archiveDir, logical);
+    planned = await planRestoreFiles(atArchive("."), logical);
   } catch (error) {
     return { skip: corruptSkipOrThrow(safeId, error) };
   }
   if (planned.length === 0) {
     return { skip: { id: safeId, reason: "nothing-to-move" } };
   }
-  const noSpace = await hasRestoreSpace(context.hotDir, planned);
+  const noSpace = await hasRestoreSpace(atHot("."), planned);
   return noSpace
     ? { skip: { id: safeId, reason: "insufficient-space", detail: noSpace } }
     : { planned };
 }
 
 async function stageOrSkip(
-  context: ArchiveContext,
+  stagingDir: string,
   safeId: string,
   planned: readonly RestorePlanEntry[],
 ): Promise<{ staged: Map<string, StagedPlain> } | { skip: RestoreSkip }> {
   try {
-    return { staged: await stageRestoreZsts(context.archiveDir, planned) };
+    return { staged: await stageRestoreZsts(stagingDir, planned) };
   } catch (error) {
     return { skip: corruptSkipOrThrow(safeId, error) };
   }
@@ -1077,34 +1189,50 @@ async function restoreOneId(
   files: readonly string[],
   result: RestoreResult,
 ): Promise<void> {
-  const plan = await planRestoreOrSkip(context, safeId, files, result.warnings);
-  if ("skip" in plan) {
-    result.skipped.push(plan.skip);
-    return;
-  }
-  const staging = await stageOrSkip(context, safeId, plan.planned);
-  if ("skip" in staging) {
-    result.skipped.push(staging.skip);
-    return;
-  }
-
-  const id = await resolveRestoredId(context, safeId, files);
-  // Write-ahead, same contract as the archive direction — LOGICAL names and bytes.
-  const stats = plan.planned.map((entry) => ({
-    file: entry.file,
-    bytes: entry.logicalBytes,
-    mtimeMs: entry.mtimeMs,
-  }));
-  // A record that never left (a killed archive move) gets its row too. Its last one says "archive", and `--repair` would
-  // go by it and move the record away from the files that come back here.
-  const recordFile = recordFileNameFor(safeId);
-  const liveRecord = files.includes(recordFile)
-    ? []
-    : await statFileSet(context.hotDir, [recordFile]);
-  await writer.appendIdBlock(buildRestoreRows(writer, id, [...stats, ...liveRecord]));
-  result.restored.push(
-    await moveRestorePlan(context, id, safeId, plan.planned, staging.staged, result),
-  );
+  const refused = (why: string): void => {
+    result.skipped.push({ id: safeId, reason: "not-own-file", detail: why });
+  };
+  await inSessionFolders(context, refused, async (folders) => {
+    const skip = (entry: RestoreSkip, named: Named): void => {
+      result.skipped.push(entry.detail ? { ...entry, detail: named(entry.detail) } : entry);
+    };
+    const plan = await planRestoreOrSkip(context, folders, safeId, files, result.warnings);
+    if ("skip" in plan) {
+      skip(plan.skip, folders.named);
+      return;
+    }
+    const move = async (staged: Map<string, StagedPlain>): Promise<void> => {
+      const id = await resolveRestoredId(folders.atArchive("."), safeId, files);
+      // Write-ahead, same contract as the archive direction — LOGICAL names and bytes.
+      const stats = plan.planned.map((entry) => ({
+        file: entry.file,
+        bytes: entry.logicalBytes,
+        mtimeMs: entry.mtimeMs,
+      }));
+      // A record that never left (a killed archive move) gets its row too. Its last one says "archive", and
+      // `--repair` would go by it and move the record away from the files that come back here.
+      const recordFile = recordFileNameFor(safeId);
+      const liveRecord = files.includes(recordFile)
+        ? []
+        : await statFileSet(folders.atHot("."), [recordFile]);
+      await writer.appendIdBlock(buildRestoreRows(writer, id, [...stats, ...liveRecord]));
+      result.restored.push(
+        await moveRestorePlan(context, folders, id, safeId, plan.planned, staged, result),
+      );
+    };
+    if (!plan.planned.some((entry) => entry.form === "zst")) {
+      await move(new Map());
+      return;
+    }
+    await inStagingFolder(context, folders, async (stagingDir, named) => {
+      const staging = await stageOrSkip(stagingDir, safeId, plan.planned);
+      if ("skip" in staging) {
+        skip(staging.skip, named);
+        return;
+      }
+      await move(staging.staged);
+    });
+  });
 }
 
 /**
@@ -1114,6 +1242,7 @@ async function restoreOneId(
  */
 async function moveRestorePlan(
   context: ArchiveContext,
+  folders: SessionFolders,
   id: string,
   safeId: string,
   planned: readonly RestorePlanEntry[],
@@ -1128,7 +1257,13 @@ async function moveRestorePlan(
   const restored = { id, files: [] as string[], bytes: 0, decompressed: [] as string[] };
   for (const entry of ordered) {
     try {
-      const how = await placeInHot(context, entry.file, staged.get(entry.file), result.warnings);
+      const how = await placeInHot(
+        context,
+        folders,
+        entry.file,
+        staged.get(entry.file),
+        result.warnings,
+      );
       restored.files.push(entry.file);
       restored.bytes += entry.logicalBytes;
       if (how === "decompressed") {
@@ -1160,12 +1295,13 @@ class MissingInBothForms extends Error {
  */
 async function placeInHot(
   context: ArchiveContext,
+  folders: SessionFolders,
   file: string,
   staged: StagedPlain | undefined,
   warnings: string[],
 ): Promise<"renamed" | "decompressed"> {
   try {
-    return await placeOnce(context, file, staged, warnings);
+    return await placeOnce(context, folders, file, staged, warnings);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw error;
@@ -1173,32 +1309,38 @@ async function placeInHot(
     if (staged) {
       await discardStaged(staged);
     }
-    return await placeOnce(context, file, undefined, warnings);
+    return await placeOnce(context, folders, file, undefined, warnings);
   }
 }
 
 async function placeOnce(
   context: ArchiveContext,
+  folders: SessionFolders,
   file: string,
   staged: StagedPlain | undefined,
   warnings: string[],
 ): Promise<"renamed" | "decompressed"> {
-  const dest = path.join(context.hotDir, file);
-  const resolved = await resolveArchivedFile(context.archiveDir, file);
+  const { atHot, atArchive } = folders;
+  const resolved = await resolveArchivedFile(atArchive("."), file);
   if (resolved.form === "absent") {
     throw new MissingInBothForms(`${file} is absent from the archive in both forms`);
   }
   if (resolved.form === "plain") {
-    await fs.rename(resolved.path, dest);
+    await fs.rename(atArchive(file), atHot(file));
     if (staged) {
       await discardStaged(staged);
     }
-    await settleLeftoverZst(context, file, dest, warnings);
+    await settleLeftoverZst(context, folders, file, warnings);
     return "renamed";
   }
-  const stagingDir = compressionStagingDir(context.archiveDir);
-  const plain = staged ?? (await stageDecompressed(resolved.path, file, stagingDir));
-  await commitStagedPlain(plain, dest, resolved.path);
+  if (staged) {
+    await commitStagedPlain(staged, atHot(file), resolved.path);
+  } else {
+    await inStagingFolder(context, folders, async (stagingDir) => {
+      const plain = await stageDecompressed(resolved.path, file, stagingDir);
+      await commitStagedPlain(plain, atHot(file), resolved.path);
+    });
+  }
   return "decompressed";
 }
 
@@ -1213,24 +1355,24 @@ async function placeOnce(
  */
 async function settleLeftoverZst(
   context: ArchiveContext,
+  { atHot, atArchive, named }: SessionFolders,
   file: string,
-  hotPath: string,
   warnings: string[],
 ): Promise<void> {
-  const zstPath = path.join(context.archiveDir, zstNameFor(file));
+  const zstPath = atArchive(zstNameFor(file));
   let zst: Buffer;
   let verdict: string;
   try {
     zst = await readExisting(zstPath);
-    verdict = await leftoverVerdict(zst, zstPath, hotPath);
+    verdict = await leftoverVerdict(zst, zstPath, atHot(file));
   } catch (error) {
     if (error instanceof NotOwnFileError) {
-      warnings.push(`left out: ${error.message}`);
+      warnings.push(`left out: ${named(error.message)}`);
     }
     return;
   }
   if (verdict === "identical") {
-    await fs.unlink(zstPath);
+    await fs.unlink(atArchive(zstNameFor(file)));
     return;
   }
   const target = await quarantineZst(context.archiveDir, file);
@@ -1265,7 +1407,7 @@ async function leftoverVerdict(zst: Buffer, zstPath: string, hotPath: string): P
 }
 
 async function resolveRestoredId(
-  context: ArchiveContext,
+  archiveDir: string,
   safeId: string,
   files: readonly string[],
 ): Promise<string> {
@@ -1273,27 +1415,26 @@ async function resolveRestoredId(
   if (!recordFile) {
     return safeId;
   }
-  const read = await readArchiveRecord(context.archiveDir, recordFile);
+  const read = await readArchiveRecord(archiveDir, recordFile);
   return read.status === "ok" ? (read.view.id ?? safeId) : safeId;
 }
 
 async function removeShardEntries(
   context: ArchiveContext,
+  archiveDir: string,
   ids: readonly string[],
   warnings: string[],
+  named: Named,
 ): Promise<void> {
   if (ids.length === 0) {
     return;
   }
-  const shardKeys = await listArchiveIndexShardKeys(context.archiveDir);
-  await withArchiveIndexLock(context.archiveDir, async () => {
+  await warnIfIndexWasLinked(archiveDir, warnings);
+  const shardKeys = await listArchiveIndexShardKeys(archiveDir);
+  await withArchiveIndexLock(archiveDir, async () => {
     for (const shardKey of shardKeys) {
-      await mutateArchiveIndexShard(
-        context.archiveDir,
-        shardKey,
-        { remove: ids },
-        context.at,
-        (message) => warnings.push(message),
+      await mutateArchiveIndexShard(archiveDir, shardKey, { remove: ids }, context.at, (message) =>
+        warnings.push(named(message)),
       );
     }
   });
@@ -1573,25 +1714,29 @@ export async function repairArchive(context: ArchiveContext): Promise<RepairResu
 
   const touchedMonths = new Set<string>();
   const held = await holdHalfArchived(context, fold, result);
-  for (const entry of fold.lastByFile.values()) {
-    const found = await locateFile(context, entry.file);
-    if (found === "neither") {
-      result.lost.push(entry.file);
-      continue;
+  await inHeldFolder(context.archiveDir, async (atRun, named) => {
+    for (const entry of fold.lastByFile.values()) {
+      const found = await locateFile(context, entry.file);
+      if (found === "neither") {
+        result.lost.push(entry.file);
+        continue;
+      }
+      const target = entry.action === "archive" ? "archive" : "hot";
+      if (found === target || isHeld(held, entry)) {
+        continue;
+      }
+      await completeRename(context, entry.file, target, result);
+      touchedMonths.add(shardKeyForArchivedAt(entry.at));
     }
-    const target = entry.action === "archive" ? "archive" : "hot";
-    if (found === target || isHeld(held, entry)) {
-      continue;
-    }
-    await completeRename(context, entry.file, target, result);
-    touchedMonths.add(shardKeyForArchivedAt(entry.at));
-  }
 
-  result.indexReconciled = (await reconcileHotIndex(context.hotDir)).drift;
-  for (const month of touchedMonths) {
-    await reindexArchive(context, { month, warnings: result.warnings });
-    result.reindexedMonths.push(month);
-  }
+    await reconcileOwnHotIndex(context, result);
+    for (const month of touchedMonths) {
+      const warnings: string[] = [];
+      await reindexArchive({ ...context, archiveDir: atRun(".") }, { month, warnings });
+      result.warnings.push(...warnings.map(named));
+      result.reindexedMonths.push(month);
+    }
+  });
   return result;
 }
 
@@ -1645,20 +1790,28 @@ async function completeRename(
   target: "archive" | "hot",
   result: RepairResult,
 ): Promise<void> {
-  if (target === "hot" && (await resolveArchivedFile(context.archiveDir, file)).form === "zst") {
-    await completeZstToHot(context, file, result);
-    return;
-  }
-  const from = target === "archive" ? context.hotDir : context.archiveDir;
-  const to = target === "archive" ? context.archiveDir : context.hotDir;
-  try {
-    await fs.rename(path.join(from, file), path.join(to, file));
-    result.completed.push({ file, direction: target === "archive" ? "to-archive" : "to-hot" });
-  } catch (error) {
-    result.warnings.push(
-      `could not complete ${file} -> ${target}: ${(error as NodeJS.ErrnoException).code ?? "rename-failed"}`,
-    );
-  }
+  const couldNot = (why: string): void => {
+    result.warnings.push(`could not complete ${file} -> ${target}: ${why}`);
+  };
+  await inSessionFolders(context, couldNot, async (folders) => {
+    const { atHot, atArchive } = folders;
+    // Looked at again through the two open folders that the move then goes through.
+    const dirs = { ...context, hotDir: atHot("."), archiveDir: atArchive(".") };
+    if ((await locateFile(dirs, file)) === target) {
+      return;
+    }
+    if (target === "hot" && (await resolveArchivedFile(dirs.archiveDir, file)).form === "zst") {
+      await completeZstToHot(context, folders, file, result);
+      return;
+    }
+    const [atFrom, atTo] = target === "archive" ? [atHot, atArchive] : [atArchive, atHot];
+    try {
+      await fs.rename(atFrom(file), atTo(file));
+      result.completed.push({ file, direction: target === "archive" ? "to-archive" : "to-hot" });
+    } catch (error) {
+      couldNot((error as NodeJS.ErrnoException).code ?? "rename-failed");
+    }
+  });
 }
 
 /**
@@ -1669,29 +1822,27 @@ async function completeRename(
  */
 async function completeZstToHot(
   context: ArchiveContext,
+  folders: SessionFolders,
   file: string,
   result: RepairResult,
 ): Promise<void> {
-  const zstPath = path.join(context.archiveDir, zstNameFor(file));
-  const hotPath = path.join(context.hotDir, file);
+  const { atHot, atArchive } = folders;
+  const zstPath = atArchive(zstNameFor(file));
   try {
-    if (await fileExists(hotPath)) {
+    if (await fileExists(atHot(file))) {
       const decoded = decodeArchiveZst(await readExisting(zstPath), zstPath);
-      if (sha256Hex(decoded) !== sha256Hex(await readExisting(hotPath))) {
+      if (sha256Hex(decoded) !== sha256Hex(await readExisting(atHot(file)))) {
         result.warnings.push(
           `conflict: ${file} is in the hot dir and as a DIFFERENT ${zstNameFor(file)} in the archive; touched nothing`,
         );
         return;
       }
-      await fs.unlink(zstPath);
+      await fs.unlink(atArchive(zstNameFor(file)));
     } else {
-      await fs.mkdir(compressionStagingDir(context.archiveDir), { recursive: true });
-      const staged = await stageDecompressed(
-        zstPath,
-        file,
-        compressionStagingDir(context.archiveDir),
-      );
-      await commitStagedPlain(staged, hotPath, zstPath);
+      await inStagingFolder(context, folders, async (stagingDir) => {
+        const staged = await stageDecompressed(zstPath, file, stagingDir);
+        await commitStagedPlain(staged, atHot(file), zstPath);
+      });
     }
     result.completed.push({ file, direction: "to-hot" });
   } catch (error) {

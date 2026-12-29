@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { assertOwnFolders, NotOwnFileError } from "../packed/own-files.js";
+import { assertOwnFolders, inOwnFolder, NotOwnFileError } from "../packed/own-files.js";
 import { withSessionIndexLock } from "../persistence/index-lock.js";
 import { reconcileSessionIndex, writeSessionIndex } from "../persistence/index.js";
 import { readSeatStore, seatFromStore } from "../persistence/seat-store.js";
@@ -23,6 +23,72 @@ export class ArchiveRefusal extends Error {
   ) {
     super(message);
     this.name = "ArchiveRefusal";
+  }
+}
+
+/** A name inside one folder. For a held folder (`inHeldFolder`): a path through the open folder itself. */
+export type At = (name: string) => string;
+
+export const inDir =
+  (dir: string): At =>
+  (name) =>
+    path.join(dir, name);
+
+/** A message without the `/proc/self/fd` paths of held folders: their ordinary paths instead. */
+export type Named = (text: string) => string;
+
+/**
+ * `inOwnFolder` for what moves files: whoever exchanges the folder meanwhile exchanges nothing for us, and no
+ * error that leaves here carries the path of the open handle.
+ */
+export async function inHeldFolder<T>(
+  dir: string,
+  action: (at: At, named: Named) => Promise<T>,
+): Promise<T> {
+  return await inOwnFolder(dir, async (at) => {
+    const held = new RegExp(`${at(".")}(?![0-9])`, "g");
+    const named: Named = (text) => text.replace(held, () => dir);
+    try {
+      return await action(at, named);
+    } catch (error) {
+      if (error instanceof Error) {
+        error.message = named(error.message);
+      }
+      throw error;
+    }
+  });
+}
+
+/** The two folders of one session, both held open. */
+export type SessionFolders = { atHot: At; atArchive: At; named: Named };
+
+/**
+ * ⚠️ THE LOOK FOR NAMES AND THE MOVE OF A SESSION GO THROUGH THE SAME TWO OPEN FOLDERS (brick fb0c577c). Every
+ * agent of the box can exchange `sessions` or `sessions-archive` for a link; by path, a `rename` then overwrites
+ * a file of the same name wherever that link leads. Opened per session, so the next one after an exchange is
+ * refused: `refused` gets the reason, and nothing of that session has moved.
+ */
+export async function inSessionFolders<T>(
+  dirs: { hotDir: string; archiveDir: string },
+  refused: (why: string) => T,
+  action: (folders: SessionFolders) => Promise<T>,
+): Promise<T> {
+  let entered = false;
+  try {
+    return await inHeldFolder(dirs.hotDir, (atHot, namedHot) =>
+      inHeldFolder(dirs.archiveDir, async (atArchive, namedArchive) => {
+        entered = true;
+        const named: Named = (text) => namedHot(namedArchive(text));
+        return await action({ atHot, atArchive, named });
+      }),
+    );
+  } catch (error) {
+    // Renamed away and nothing put there yet: also not to be had.
+    const gone = !entered && (error as NodeJS.ErrnoException).code === "ENOENT";
+    if (error instanceof NotOwnFileError || gone) {
+      return refused((error as Error).message);
+    }
+    throw error;
   }
 }
 
@@ -86,11 +152,11 @@ export async function statFileSet(dir: string, files: readonly string[]): Promis
  * renames are atomic and the two directions move disjoint sets, so the worst
  * outcome is a PARTIAL move, which `--repair` folds back to a consistent side.
  */
-export async function findClobbers(destDir: string, files: readonly string[]): Promise<string[]> {
+export async function findClobbers(atDest: At, files: readonly string[]): Promise<string[]> {
   const clobbers: string[] = [];
   for (const file of files) {
     try {
-      await fs.access(path.join(destDir, file));
+      await fs.access(atDest(file));
       clobbers.push(file);
     } catch {
       // ENOENT is the happy path.
@@ -198,8 +264,8 @@ export type MoveOutcome =
  * moved out from under it).
  */
 export async function moveFileSet(
-  fromDir: string,
-  toDir: string,
+  atFrom: At,
+  atTo: At,
   safeId: string,
   files: readonly string[],
 ): Promise<{ moved: string[]; failed: { file: string; error: string }[] }> {
@@ -211,7 +277,7 @@ export async function moveFileSet(
   const failed: { file: string; error: string }[] = [];
   for (const file of [...sidecars, ...record]) {
     try {
-      await fs.rename(path.join(fromDir, file), path.join(toDir, file));
+      await fs.rename(atFrom(file), atTo(file));
       moved.push(file);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? "rename-failed";
@@ -242,8 +308,7 @@ export type SessionMove = {
  * at on both sides of the record's move. Moving the delivery file earlier only widens that window.
  */
 export async function moveSessionToArchive(
-  hotDir: string,
-  archiveDir: string,
+  { atHot, atArchive }: SessionFolders,
   safeId: string,
   files: readonly string[],
 ): Promise<SessionMove> {
@@ -251,34 +316,34 @@ export async function moveSessionToArchive(
   const recordFile = recordFileNameFor(safeId);
   const move: SessionMove = { moved: [], failed: [] };
   const take = async (some: readonly string[]): Promise<void> => {
-    const step = await moveFileSet(hotDir, archiveDir, safeId, some);
+    const step = await moveFileSet(atHot, atArchive, safeId, some);
     move.moved.push(...step.moved);
     move.failed.push(...step.failed);
   };
 
   await take(files.filter((file) => file !== deliveryFile && file !== recordFile));
-  move.undelivered = await deliveryBlockIn(hotDir, safeId);
+  move.undelivered = await deliveryBlockIn(atHot("."), safeId);
   if (move.undelivered) {
     return move;
   }
   await take(files.filter((file) => file === deliveryFile));
   move.undelivered =
-    (await deliveryBlockIn(archiveDir, safeId)) ?? (await newDeliveryFileIn(hotDir, safeId));
+    (await deliveryBlockIn(atArchive("."), safeId)) ?? (await newDeliveryFileIn(atHot, safeId));
   if (move.undelivered) {
     return move;
   }
   await take(files.filter((file) => file === recordFile));
-  move.undelivered = await newDeliveryFileIn(hotDir, safeId);
+  move.undelivered = await newDeliveryFileIn(atHot, safeId);
   return move;
 }
 
 /** After the session's own delivery file has left, any other one is new: its content no longer matters, it needs its session. */
-async function newDeliveryFileIn(hotDir: string, safeId: string): Promise<string | undefined> {
-  const block = await deliveryBlockIn(hotDir, safeId);
+async function newDeliveryFileIn(atHot: At, safeId: string): Promise<string | undefined> {
+  const block = await deliveryBlockIn(atHot("."), safeId);
   if (block) {
     return `${block}, written during the move`;
   }
-  return (await findClobbers(hotDir, [deliveryFileNameFor(safeId)])).length > 0
+  return (await findClobbers(atHot, [deliveryFileNameFor(safeId)])).length > 0
     ? "a delivery file was written during the move"
     : undefined;
 }

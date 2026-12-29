@@ -14,7 +14,7 @@ import {
   writeArchiveIndexShard,
   type ArchiveIndexEntry,
 } from "../src/session/archive/archive-index.js";
-import { findClobbers, moveFileSet, statFileSet } from "../src/session/archive/move.js";
+import { findClobbers, inDir, moveFileSet, statFileSet } from "../src/session/archive/move.js";
 import {
   archiveStatus,
   createContext,
@@ -198,7 +198,7 @@ test("🛑 the RECORD is renamed LAST — the instant it leaves, the id is archi
     await fs.writeFile(path.join(hot, file), file, "utf8");
   }
 
-  const { moved, failed } = await moveFileSet(hot, archive, id, files);
+  const { moved, failed } = await moveFileSet(inDir(hot), inDir(archive), id, files);
   assert.deepEqual(failed, []);
   assert.equal(moved.at(-1), `${id}.json`, "the record must be the final rename");
   assert.equal(moved.length, 3);
@@ -208,7 +208,7 @@ test("🛑 the RECORD is renamed LAST — the instant it leaves, the id is archi
 test("no-clobber: an id already at the destination is reported, never overwritten", async () => {
   const dir = await tempDir();
   await fs.writeFile(path.join(dir, "a.json"), "x", "utf8");
-  assert.deepEqual(await findClobbers(dir, ["a.json", "b.json"]), ["a.json"]);
+  assert.deepEqual(await findClobbers(inDir(dir), ["a.json", "b.json"]), ["a.json"]);
   await fs.rm(dir, { recursive: true, force: true });
 });
 
