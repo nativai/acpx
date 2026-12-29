@@ -36,6 +36,7 @@ import { sweepOwnPodLocks } from "../src/session/persistence/identity-file-lock.
 import { refuseUnresumableConversation } from "../src/session/resume-precheck.js";
 import type { SessionRecord } from "../src/types.js";
 import { makePod, makeServiceAccountDir, makeTestHome, podEnv } from "./pod-kit/two-pods.js";
+import { removeTempHomeSync } from "./temp-home.js";
 
 // brick 234fb6c8, CONTRACT.md: a packed conversation of Claude or Codex is never lost, never empty and
 // never silent. Every row works on a made-up conversation in its own HOME.
@@ -89,7 +90,7 @@ async function withBox(run: (box: Box) => Promise<void>): Promise<void> {
         process.env[key] = value;
       }
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    removeTempHomeSync(home);
   }
 }
 

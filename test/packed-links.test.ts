@@ -20,6 +20,7 @@ import {
 import { openConversation } from "../src/session/packed/open-conversation.js";
 import { readConversationFile } from "../src/session/packed/packed-file.js";
 import { assertLockHeld } from "../src/session/persistence/identity-file-lock.js";
+import { removeTempHomeSync } from "./temp-home.js";
 
 // brick 234fb6c8: every agent of the box can write where conversations and notes lie; `unpack` and the
 // packer run on the control pod, which sees files no agent sees. In every row such a file lies OUTSIDE,
@@ -75,7 +76,7 @@ async function withBox(run: (box: Box) => Promise<void>): Promise<void> {
         process.env[key] = value;
       }
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    removeTempHomeSync(home);
   }
 }
 
