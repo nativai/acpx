@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { readExisting } from "../packed/own-files.js";
 import { withAdvisoryLock } from "../persistence/index-lock.js";
 import { archiveIndexDir } from "./paths.js";
 
@@ -269,7 +270,7 @@ async function readShardJson(
 > {
   let payload: string;
   try {
-    payload = await fs.readFile(shardPath(archiveDir, shardKey), "utf8");
+    payload = (await readExisting(shardPath(archiveDir, shardKey))).toString("utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { status: "absent" };

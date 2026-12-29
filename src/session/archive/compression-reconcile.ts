@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { NotOwnFileError, readOwnFile } from "../packed/own-files.js";
 import {
   decodeArchiveZst,
   isArchivedFileCorrupt,
@@ -78,17 +79,6 @@ function begins(count: number): string {
   return count === 1 ? "1 begin" : `${count} begins`;
 }
 
-async function readIfPresent(target: string): Promise<Buffer | undefined> {
-  try {
-    return await fs.readFile(target);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return undefined;
-    }
-    throw error;
-  }
-}
-
 /** `.zst` alone: verified ⇒ the `compress` row the crash never wrote; corrupt ⇒ `fail`. */
 function planCommitted(
   file: string,
@@ -127,7 +117,7 @@ async function planOne(
   const head = `recovered: resolves ${begins(count)} of an interrupted wave`;
   const plain = (await resolveArchivedFile(archiveDir, file)).form === "plain";
   const zstPath = path.join(archiveDir, zstNameFor(file));
-  const zst = await readIfPresent(zstPath);
+  const zst = await readOwnFile(zstPath);
   if (plain) {
     return zst
       ? { file, action: "resolve-both", detail: `${head}; both forms` }
@@ -147,6 +137,7 @@ async function planOne(
 export async function planReconcile(
   archiveDir: string,
   rows: readonly CompressionJournalRow[],
+  onForeign: (error: NotOwnFileError) => void = () => {},
 ): Promise<ReconcilePlan[]> {
   const lone = findLoneBegins(rows);
   if (lone.size === 0) {
@@ -160,7 +151,14 @@ export async function planReconcile(
   }
   const plans: ReconcilePlan[] = [];
   for (const [file, count] of [...lone].toSorted(([a], [b]) => a.localeCompare(b))) {
-    plans.push({ ...(await planOne(archiveDir, file, count)), safeId: owners.get(file) });
+    try {
+      plans.push({ ...(await planOne(archiveDir, file, count)), safeId: owners.get(file) });
+    } catch (error) {
+      if (!(error instanceof NotOwnFileError)) {
+        throw error;
+      }
+      onForeign(error); // its `begin` stays open until the file is itself again
+    }
   }
   return plans;
 }

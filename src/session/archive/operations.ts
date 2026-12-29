@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { SPAWN_STATE_SUFFIX } from "../../pod/spawn-state.js";
+import { NotOwnFileError, readExisting } from "../packed/own-files.js";
 import {
   reconcileSeatArchive,
   type SeatArchiveReconcileResult,
@@ -623,7 +624,7 @@ async function putBackOne(context: ArchiveContext, file: string): Promise<void> 
   try {
     await fs.link(archived.path, live);
   } catch (error) {
-    const [a, b] = await Promise.all([fs.stat(archived.path), fs.stat(live)]);
+    const [a, b] = await Promise.all([fs.lstat(archived.path), fs.lstat(live)]);
     // The same file under both names: killed between `link` and `unlink`.
     if (a.ino !== b.ino || a.dev !== b.dev) {
       throw error;
@@ -1062,6 +1063,9 @@ async function stageOrSkip(
 
 /** A corrupt `.zst` skips THIS id (cli-contract §2); anything else is a real error. */
 function corruptSkipOrThrow(safeId: string, error: unknown): RestoreSkip {
+  if (error instanceof NotOwnFileError) {
+    return { id: safeId, reason: "not-own-file", detail: error.message };
+  }
   if (!isArchivedFileCorrupt(error)) {
     throw error;
   }
@@ -1219,12 +1223,16 @@ async function settleLeftoverZst(
 ): Promise<void> {
   const zstPath = path.join(context.archiveDir, zstNameFor(file));
   let zst: Buffer;
+  let verdict: string;
   try {
-    zst = await fs.readFile(zstPath);
-  } catch {
+    zst = await readExisting(zstPath);
+    verdict = await leftoverVerdict(zst, zstPath, hotPath);
+  } catch (error) {
+    if (error instanceof NotOwnFileError) {
+      warnings.push(`left out: ${error.message}`);
+    }
     return;
   }
-  const verdict = await leftoverVerdict(zst, zstPath, hotPath);
   if (verdict === "identical") {
     await fs.unlink(zstPath);
     return;
@@ -1249,7 +1257,7 @@ async function settleLeftoverZst(
 async function leftoverVerdict(zst: Buffer, zstPath: string, hotPath: string): Promise<string> {
   try {
     const decoded = decodeArchiveZst(zst, zstPath);
-    return sha256Hex(decoded) === sha256Hex(await fs.readFile(hotPath))
+    return sha256Hex(decoded) === sha256Hex(await readExisting(hotPath))
       ? "identical"
       : "differs from";
   } catch (error) {
@@ -1501,9 +1509,11 @@ async function verifyEveryZst(
     }
     const zstPath = path.join(archiveDir, name);
     try {
-      decodeArchiveZst(await fs.readFile(zstPath), zstPath);
+      decodeArchiveZst(await readExisting(zstPath), zstPath);
     } catch (error) {
-      if (isArchivedFileCorrupt(error)) {
+      if (error instanceof NotOwnFileError) {
+        corrupt.push({ file: name.slice(0, -".zst".length), check: "not-own-file" });
+      } else if (isArchivedFileCorrupt(error)) {
         corrupt.push({ file: name.slice(0, -".zst".length), check: error.check });
       } else if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         throw error;
@@ -1670,8 +1680,8 @@ async function completeZstToHot(
   const hotPath = path.join(context.hotDir, file);
   try {
     if (await fileExists(hotPath)) {
-      const decoded = decodeArchiveZst(await fs.readFile(zstPath), zstPath);
-      if (sha256Hex(decoded) !== sha256Hex(await fs.readFile(hotPath))) {
+      const decoded = decodeArchiveZst(await readExisting(zstPath), zstPath);
+      if (sha256Hex(decoded) !== sha256Hex(await readExisting(hotPath))) {
         result.warnings.push(
           `conflict: ${file} is in the hot dir and as a DIFFERENT ${zstNameFor(file)} in the archive; touched nothing`,
         );

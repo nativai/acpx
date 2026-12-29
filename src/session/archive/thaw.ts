@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { NotOwnFileError } from "../packed/own-files.js";
 import {
   ARCHIVE_ZST_FORMAT,
   ArchivedFileCorrupt,
@@ -146,6 +147,13 @@ async function removeWritten(to: string, written: readonly string[]): Promise<vo
   }
 }
 
+/** atrium shows a refusal by its code: never an empty conversation, never a part of one. */
+function asArchiveRefusal(error: unknown): unknown {
+  return error instanceof NotOwnFileError
+    ? new ArchiveRefusal(error.message, "not-own-file")
+    : error;
+}
+
 export async function thawArchivedSession(params: {
   id: string;
   to: string;
@@ -155,7 +163,9 @@ export async function thawArchivedSession(params: {
 }): Promise<ThawResult> {
   const safeId = encodeSessionSafeId(params.id);
   const to = await assertThawTarget(params.to, params.hotDir, params.archiveDir);
-  const planned = await planThaw(params.archiveDir, safeId);
+  const planned = await planThaw(params.archiveDir, safeId).catch((error: unknown) => {
+    throw asArchiveRefusal(error);
+  });
   const logicalBytes = planned.reduce((sum, entry) => sum + entry.logicalBytes, 0);
   if (params.maxBytes != null && logicalBytes > params.maxBytes) {
     throw new ThawRefusal(
@@ -190,7 +200,7 @@ export async function thawArchivedSession(params: {
     }
   } catch (error) {
     await removeWritten(to, written);
-    throw error;
+    throw asArchiveRefusal(error);
   }
   return {
     action: "thaw",
@@ -236,10 +246,12 @@ export function thawErrorJson(id: string, to: string, error: Error & { code?: st
 export async function catArchivedFile(archiveDir: string, name: string): Promise<Buffer> {
   const logical = assertArchiveFileName(name).replace(/\.zst$/, "");
   const resolved = await resolveArchivedFile(archiveDir, logical);
-  if (resolved.form !== "absent" && !(await fs.stat(resolved.path)).isFile()) {
+  if (resolved.form !== "absent" && !(await fs.lstat(resolved.path)).isFile()) {
     throw new ArchiveRefusal(`--cat ${name}: ${logical} is not a regular file`, "bad-argument");
   }
-  const read = await readArchivedFileVerified(archiveDir, logical);
+  const read = await readArchivedFileVerified(archiveDir, logical).catch((error: unknown) => {
+    throw asArchiveRefusal(error);
+  });
   if (!read) {
     throw new ArchiveRefusal(`${path.join(archiveDir, logical)} is absent in both forms`, "absent");
   }

@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { openToAppend, readOwnFile } from "../packed/own-files.js";
 import { fsyncDir } from "./compressed.js";
 import { compressionDir, compressionJournalPath } from "./paths.js";
 
@@ -96,14 +97,8 @@ export function parseJournal(payload: string): CompressionJournalRow[] {
 }
 
 export async function readCompressionJournal(archiveDir: string): Promise<CompressionJournalRow[]> {
-  try {
-    return parseJournal(await fs.readFile(compressionJournalPath(archiveDir), "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return [];
-    }
-    throw error;
-  }
+  const payload = await readOwnFile(compressionJournalPath(archiveDir));
+  return payload ? parseJournal(payload.toString("utf8")) : [];
 }
 
 /** The header, written ONCE with O_CREAT|O_EXCL; an existing journal is left alone. */
@@ -138,7 +133,7 @@ export class CompressionJournalWriter {
     wave: string,
   ): Promise<CompressionJournalWriter> {
     await ensureCompressionJournal(archiveDir);
-    const handle = await fs.open(compressionJournalPath(archiveDir), "a");
+    const handle = await openToAppend(compressionJournalPath(archiveDir));
     return new CompressionJournalWriter(handle, at, wave);
   }
 

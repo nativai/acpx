@@ -1,7 +1,7 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { parseRecordPidIdentity, type RecordPidIdentity } from "../../process-identity.js";
 import { isBywaySessionRecord } from "../byway.js";
+import { readExisting } from "../packed/own-files.js";
 import type { SeatRecord } from "../persistence/seat-store.js";
 
 /**
@@ -192,7 +192,7 @@ export async function readArchiveRecord(
 ): Promise<ArchiveRecordRead> {
   let payload: string;
   try {
-    payload = await fs.readFile(path.join(dir, recordFileName), "utf8");
+    payload = (await readExisting(path.join(dir, recordFileName))).toString("utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { status: "absent" };

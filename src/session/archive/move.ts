@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { assertOwnFolders, NotOwnFileError } from "../packed/own-files.js";
 import { withSessionIndexLock } from "../persistence/index-lock.js";
 import { reconcileSessionIndex, writeSessionIndex } from "../persistence/index.js";
 import { readSeatStore, seatFromStore } from "../persistence/seat-store.js";
@@ -38,6 +39,12 @@ export class ArchiveRefusal extends Error {
  * reported as if it did otherwise.
  */
 export async function assertSameDevice(hotDir: string, archiveDir: string): Promise<void> {
+  // Before `mkdir` and every `rename` into it: a linked archive would take the files somewhere else.
+  await assertOwnFolders([archiveDir]).catch((error: unknown) => {
+    throw error instanceof NotOwnFileError
+      ? new ArchiveRefusal(error.message, "not-own-file")
+      : error;
+  });
   await fs.mkdir(archiveDir, { recursive: true });
   const [hot, archive] = await Promise.all([fs.stat(hotDir), fs.stat(archiveDir)]);
   if (hot.dev !== archive.dev) {
@@ -54,7 +61,7 @@ export async function statFileSet(dir: string, files: readonly string[]): Promis
   const stats: FileStat[] = [];
   for (const file of files) {
     try {
-      const stat = await fs.stat(path.join(dir, file));
+      const stat = await fs.lstat(path.join(dir, file)); // a link is moved as it is, never followed
       stats.push({ file, bytes: stat.size, mtimeMs: stat.mtimeMs });
     } catch {
       // Vanished between plan and apply. Not an error: the file is simply not

@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
+import { openToAppend, readExisting } from "../packed/own-files.js";
 import { archiveManifestPath } from "./paths.js";
 
 /**
@@ -131,7 +132,7 @@ export class ArchiveManifestWriter {
   static async open(archiveDir: string, at: string, wave: string): Promise<ArchiveManifestWriter> {
     const manifestPath = archiveManifestPath(archiveDir);
     await writeManifestHeaderOnce(manifestPath);
-    const handle = await fs.open(manifestPath, "a");
+    const handle = await openToAppend(manifestPath);
     return new ArchiveManifestWriter(handle, at, wave);
   }
 
@@ -225,7 +226,7 @@ export async function foldArchiveManifest(archiveDir: string): Promise<ManifestF
 
   let payload: string;
   try {
-    payload = await fs.readFile(archiveManifestPath(archiveDir), "utf8");
+    payload = (await readExisting(archiveManifestPath(archiveDir))).toString("utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       fold.absent = true;

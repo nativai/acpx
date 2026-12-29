@@ -77,6 +77,10 @@ const ALLOWED_NAME_READS: ReadonlyMap<string, { count: number; why: string }> = 
       why: "prints an ARCHIVE shard row's seat-sourced name (D3, brick b0c59024)",
     },
   ],
+  [
+    "session/archive/compress-sweep.ts",
+    { count: 3, why: "fs Dirent names in the night's listing" },
+  ],
   ["session/archive/operations.ts", { count: 1, why: "an fs Dirent name in the archive sweep" }],
   ["session/archive/retention.ts", { count: 2, why: "fs Dirent names in the retention sweep" }],
   [

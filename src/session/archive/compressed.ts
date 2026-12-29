@@ -2,6 +2,14 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
+import {
+  inOwnFolder,
+  NotOwnFileError,
+  openExisting,
+  readExisting,
+  writeOwnNewFile,
+  type NewFile,
+} from "../packed/own-files.js";
 
 /**
  * `acpx-archive-zst/v1` — THE ONLY IMPLEMENTATION of the compressed archived-file
@@ -430,7 +438,7 @@ export async function readArchivedFileVerified(
       return undefined;
     }
     try {
-      const handle = await fs.open(resolved.path, "r");
+      const handle = await openExisting(resolved.path);
       try {
         const stat = await handle.stat();
         const data = await handle.readFile();
@@ -474,24 +482,7 @@ export async function statArchivedFile(
       return undefined;
     }
     try {
-      const stat = await fs.stat(resolved.path);
-      if (resolved.form === "plain") {
-        return {
-          form: "plain",
-          path: resolved.path,
-          logicalBytes: stat.size,
-          diskBytes: stat.size,
-          mtimeMs: stat.mtimeMs,
-        };
-      }
-      const footer = parseFooter(await readTail(resolved.path, FOOTER_BYTES), resolved.path);
-      return {
-        form: "zst",
-        path: resolved.path,
-        logicalBytes: footer.logicalBytes,
-        diskBytes: stat.size,
-        mtimeMs: stat.mtimeMs,
-      };
+      return await statOpened(resolved);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt === 1) {
         throw error;
@@ -501,14 +492,20 @@ export async function statArchivedFile(
   return undefined;
 }
 
-async function readTail(filePath: string, length: number): Promise<Buffer> {
-  const handle = await fs.open(filePath, "r");
+async function statOpened(resolved: {
+  form: "plain" | "zst";
+  path: string;
+}): Promise<ArchivedFileStat> {
+  const handle = await openExisting(resolved.path);
   try {
-    const { size } = await handle.stat();
-    const take = Math.min(size, length);
-    const buffer = Buffer.alloc(take);
-    await handle.read(buffer, 0, take, size - take);
-    return buffer;
+    const stat = await handle.stat();
+    let logicalBytes = stat.size;
+    if (resolved.form === "zst") {
+      const tail = Buffer.alloc(Math.min(stat.size, FOOTER_BYTES));
+      await handle.read(tail, 0, tail.length, stat.size - tail.length);
+      logicalBytes = parseFooter(tail, resolved.path).logicalBytes;
+    }
+    return { ...resolved, logicalBytes, diskBytes: stat.size, mtimeMs: stat.mtimeMs };
   } finally {
     await handle.close();
   }
@@ -549,6 +546,11 @@ export async function writeNewFileSynced(target: string, data: Buffer): Promise<
 export async function setMtime(target: string, mtimeMs: number): Promise<void> {
   const seconds = (Math.round(mtimeMs * 1000) + 0.5) / 1e6;
   await fs.utimes(target, seconds, seconds);
+}
+
+/** The time `setMtime` sets, as `writeOwnNewFile` takes it. */
+function mtimeNsOf(mtimeMs: number): bigint {
+  return BigInt(Math.round(mtimeMs * 1000)) * 1000n;
 }
 
 export function stagingTempName(stagingDir: string, logicalName: string): string {
@@ -666,7 +668,7 @@ type ReadPlain =
 async function readPlainForCompress(plainPath: string): Promise<ReadPlain> {
   let handle: fs.FileHandle;
   try {
-    handle = await fs.open(plainPath, "r");
+    handle = await openExisting(plainPath);
   } catch (error) {
     if (errnoOf(error, "") === "ENOENT") {
       return { ok: false, outcome: { status: "aborted", reason: "vanished" } };
@@ -675,9 +677,6 @@ async function readPlainForCompress(plainPath: string): Promise<ReadPlain> {
   }
   try {
     const stat = await handle.stat();
-    if (!stat.isFile()) {
-      return { ok: false, outcome: { status: "failed", error: "not-a-regular-file" } };
-    }
     if (stat.size > MAX_COMPRESS_INPUT_BYTES) {
       const detail = `${stat.size} bytes > ${MAX_COMPRESS_INPUT_BYTES}`;
       return { ok: false, outcome: { status: "failed", error: "too-large", detail } };
@@ -696,16 +695,18 @@ async function readPlainForCompress(plainPath: string): Promise<ReadPlain> {
   }
 }
 
-/** Steps 4-6: write-ahead `begin`, staging temp (wx + fsync), verify FROM DISK, mtime. */
+/** Steps 4-6: staging temp (new, fsync, mode, mtime — through its open file), verify FROM DISK. */
 async function stageCompressed(
   temp: string,
   encoded: Buffer,
   logical: Buffer,
   logicalSha256: string,
   plain: PlainIdentity,
-): Promise<{ ok: true } | { ok: false; error: string; detail: string }> {
+): Promise<{ ok: true; staged: NewFile } | { ok: false; error: string; detail: string }> {
+  let staged: NewFile;
   try {
-    await writeNewFileSynced(temp, encoded);
+    const like = { mode: plain.mode, mtimeNs: mtimeNsOf(plain.mtimeMs) };
+    staged = await writeOwnNewFile(temp, encoded, like);
   } catch (error) {
     await unlinkQuietly(temp);
     return { ok: false, error: errnoOf(error, "write-failed"), detail: (error as Error).message };
@@ -714,18 +715,46 @@ async function stageCompressed(
   crashSeam(4);
   try {
     // The same verifier every reader uses — not a comparison against `encoded`.
-    const decoded = decodeArchiveZst(await fs.readFile(temp), temp);
+    const decoded = decodeArchiveZst(await readExisting(temp), temp);
     if (decoded.length !== logical.length || sha256Hex(decoded) !== logicalSha256) {
       throw new ArchivedFileCorrupt(temp, "hash", "staged file decodes to different bytes");
     }
   } catch (error) {
+    await staged.close();
     await unlinkQuietly(temp);
     return { ok: false, error: "verify-failed", detail: (error as Error).message };
   }
   crashSeam(5);
-  await fs.chmod(temp, plain.mode);
-  await setMtime(temp, plain.mtimeMs);
-  return { ok: true };
+  return { ok: true, staged };
+}
+
+/** Step 7: commit by link (no-clobber) and unlink the temp; the outcome when nothing was committed. */
+async function commitByLink(
+  staged: NewFile,
+  temp: string,
+  zstPath: string,
+  sizes: { logicalBytes: number; logicalSha256: string },
+): Promise<CompressOutcome | undefined> {
+  try {
+    await staged.publishAs(zstPath);
+    return undefined;
+  } catch (error) {
+    if (errnoOf(error, "") === "EEXIST") {
+      return { status: "both-forms" };
+    }
+    if (error instanceof NotOwnFileError) {
+      throw error;
+    }
+    return {
+      status: "failed",
+      error: errnoOf(error, "link-failed"),
+      detail: (error as Error).message,
+      ...sizes,
+    };
+  } finally {
+    await unlinkQuietly(temp);
+    await staged.close();
+  }
 }
 
 /**
@@ -786,6 +815,20 @@ async function earlyOutcome(
   return (await isPresent(zstPath)) ? { status: "both-forms" } : undefined;
 }
 
+/** Step 3: compress (one-shot ⇒ one frame) + footer; the outcome instead when it saves too little. */
+function encodeIfWorthIt(logical: Buffer, identity: PlainIdentity): Buffer | CompressOutcome {
+  assertZstdAvailable();
+  const encoded = encodeArchiveZst(logical);
+  return encoded.length > logical.length * MAX_COMPRESSED_RATIO
+    ? {
+        status: "skipped",
+        reason: "ratio",
+        logicalBytes: logical.length,
+        mtimeMs: identity.mtimeMs,
+      }
+    : encoded;
+}
+
 /**
  * Compress `<dir>/<logical>` into `<dir>/<logical>.zst` and unlink the plain — the
  * nine steps of CONCEPTION §3.6.
@@ -795,8 +838,24 @@ async function earlyOutcome(
  * the plain alone (+ a staging temp the next sweep removes) or both forms, identical.
  * A concurrent restore that moved the plain away makes us drop OUR `.zst` (steps 8-9),
  * so the outcome is always exactly one complete copy.
+ *
+ * A link, a hard link or a pipe in the place of the file, or a linked folder ⇒ `NotOwnFileError`, nothing
+ * read or changed. Both folders are held open, so exchanging one for a link meanwhile changes nothing.
  */
 export async function compressArchivedFile(params: {
+  dir: string;
+  logicalName: string;
+  stagingDir: string;
+  journal: CompressJournal;
+}): Promise<CompressOutcome> {
+  return await inOwnFolder(params.dir, async (atDir) =>
+    inOwnFolder(params.stagingDir, async (atStaging) =>
+      compressInOpenFolders({ ...params, dir: atDir("."), stagingDir: atStaging(".") }),
+    ),
+  );
+}
+
+async function compressInOpenFolders(params: {
   dir: string;
   logicalName: string;
   stagingDir: string;
@@ -816,16 +875,9 @@ export async function compressArchivedFile(params: {
     return early;
   }
 
-  // Step 3: compress (one-shot ⇒ one frame) + footer.
-  assertZstdAvailable();
-  const encoded = encodeArchiveZst(logical);
-  if (encoded.length > logical.length * MAX_COMPRESSED_RATIO) {
-    return {
-      status: "skipped",
-      reason: "ratio",
-      logicalBytes: logical.length,
-      mtimeMs: identity.mtimeMs,
-    };
+  const encoded = encodeIfWorthIt(logical, identity);
+  if (!Buffer.isBuffer(encoded)) {
+    return encoded;
   }
   const logicalSha256 = sha256Hex(logical);
   const sizes = { logicalBytes: logical.length, logicalSha256 };
@@ -837,22 +889,10 @@ export async function compressArchivedFile(params: {
     return { status: "failed", error: staged.error, detail: staged.detail, ...sizes };
   }
 
-  // Step 7: commit by link (no-clobber), unlink the temp, fsync the dir.
-  try {
-    await fs.link(temp, zstPath);
-  } catch (error) {
-    await unlinkQuietly(temp);
-    if (errnoOf(error, "") === "EEXIST") {
-      return { status: "both-forms" };
-    }
-    return {
-      status: "failed",
-      error: errnoOf(error, "link-failed"),
-      detail: (error as Error).message,
-      ...sizes,
-    };
+  const uncommitted = await commitByLink(staged.staged, temp, zstPath, sizes);
+  if (uncommitted) {
+    return uncommitted;
   }
-  await unlinkQuietly(temp);
   await fsyncDir(dir);
   crashSeam(7);
 
@@ -875,6 +915,8 @@ export async function compressArchivedFile(params: {
 
 export type StagedPlain = {
   temp: string;
+  /** The staged file, held open until it is published or discarded. */
+  file: NewFile;
   logicalBytes: number;
   logicalSha256: string;
   mtimeMs: number;
@@ -891,7 +933,7 @@ export async function stageDecompressed(
   stagingDir: string,
 ): Promise<StagedPlain> {
   assertZstdAvailable();
-  const handle = await fs.open(zstPath, "r");
+  const handle = await openExisting(zstPath);
   let data: Buffer;
   let mtimeMs: number;
   let mode: number;
@@ -906,20 +948,15 @@ export async function stageDecompressed(
   const logical = decodeArchiveZst(data, zstPath);
   const logicalSha256 = sha256Hex(logical);
   const temp = stagingTempName(stagingDir, logicalName);
+  let file: NewFile;
   try {
-    await writeNewFileSynced(temp, logical);
-    const reread = await fs.readFile(temp);
-    if (reread.length !== logical.length || sha256Hex(reread) !== logicalSha256) {
-      throw new ArchivedFileCorrupt(temp, "hash", "staged plain re-read differs");
-    }
     // The `.zst` carries the original's mode (see `permissionBits`); give it back.
-    await fs.chmod(temp, mode);
-    await setMtime(temp, mtimeMs);
+    file = await writeOwnNewFile(temp, logical, { mode, mtimeNs: mtimeNsOf(mtimeMs) });
   } catch (error) {
     await unlinkQuietly(temp);
     throw error;
   }
-  return { temp, logicalBytes: logical.length, logicalSha256, mtimeMs };
+  return { temp, file, logicalBytes: logical.length, logicalSha256, mtimeMs };
 }
 
 /**
@@ -934,15 +971,21 @@ export async function commitStagedPlain(
   zstPath: string,
 ): Promise<void> {
   try {
-    await fs.link(staged.temp, dest);
+    await inOwnFolder(path.dirname(zstPath), async (atZst) => {
+      await inOwnFolder(path.dirname(dest), async (atDest) => {
+        await staged.file.publishAs(atDest(path.basename(dest)));
+      });
+      await unlinkQuietly(staged.temp);
+      await fsyncDir(path.dirname(dest));
+      await unlinkQuietly(atZst(path.basename(zstPath)));
+      await fsyncDir(path.dirname(zstPath));
+    });
   } finally {
-    await unlinkQuietly(staged.temp);
+    await discardStaged(staged);
   }
-  await fsyncDir(path.dirname(dest));
-  await unlinkQuietly(zstPath);
-  await fsyncDir(path.dirname(zstPath));
 }
 
 export async function discardStaged(staged: StagedPlain): Promise<void> {
   await unlinkQuietly(staged.temp);
+  await staged.file.close();
 }

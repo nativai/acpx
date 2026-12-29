@@ -6,6 +6,14 @@ import { assertBoxWideWriteAllowed } from "../../pod/foreign-write-guard.js";
 import { uniqueTempPath } from "../../temp-name.js";
 import type { PackReport } from "../packed/nightly-pack.js";
 import {
+  assertOwnFolders,
+  inOwnFolder,
+  NotOwnFileError,
+  openToRead,
+  readExisting,
+  readOwnFile,
+} from "../packed/own-files.js";
+import {
   acquireIdentityFileLock,
   releaseIdentityFileLock,
 } from "../persistence/identity-file-lock.js";
@@ -52,6 +60,7 @@ import {
 import { foldArchiveManifest, type ManifestFold } from "./manifest.js";
 import { ArchiveRefusal, statFileSet } from "./move.js";
 import {
+  archiveIndexDir,
   compressionDir,
   compressionInitializedMarkerPath,
   compressionLockPath,
@@ -98,6 +107,8 @@ export type CompressSelection = {
   bothForms: { file: string; safeId: string }[];
   small: number;
   previouslySkipped: string[];
+  /** A link, a hard link, a pipe, a folder in the place of a session file: why it is left out. */
+  leftOut: string[];
 };
 
 export type SweepOutcome =
@@ -298,13 +309,75 @@ function manifestAllows(fold: ManifestFold, file: string): boolean {
   return last == null || last.action === "archive";
 }
 
-type ArchiveScan = { fileSets: Map<string, string[]>; hotIds: Set<string>; fold: ManifestFold };
+type ArchiveScan = {
+  fileSets: Map<string, string[]>;
+  hotIds: Set<string>;
+  fold: ManifestFold;
+  leftOut: string[];
+};
+
+/** The folder and what acpx keeps in it, each itself and no link. */
+async function assertOwnArchive(archiveDir: string): Promise<void> {
+  await assertOwnFolders([
+    archiveDir,
+    archiveIndexDir(archiveDir),
+    compressionDir(archiveDir),
+    compressionStagingDir(archiveDir),
+    compressionQuarantineDir(archiveDir),
+    compressionRunsDir(archiveDir),
+  ]);
+}
+
+function leftOutWarning(error: unknown): string {
+  if (!(error instanceof NotOwnFileError)) {
+    throw error;
+  }
+  return `left out: ${error.message}`;
+}
 
 async function scanArchive(context: SweepContext): Promise<ArchiveScan> {
-  const fileSets = claimArchiveFileSets(await fs.readdir(context.archiveDir));
+  await assertOwnArchive(context.archiveDir);
+  // The kind of each entry comes with the listing: links and pipes are named without a look at each file.
+  const entries = await fs.readdir(context.archiveDir, { withFileTypes: true });
+  const leftOut = entries
+    .filter((entry) => !entry.isFile() && /\.(json|ndjson)(\.zst)?$/.test(entry.name))
+    .map((entry) =>
+      leftOutWarning(
+        new NotOwnFileError(
+          path.join(context.archiveDir, entry.name),
+          "is a link or no regular file",
+        ),
+      ),
+    );
+  const fileSets = claimArchiveFileSets(entries.map((entry) => entry.name));
   const hotIds = await idsPresentInHot(context.hotDir, new Set(fileSets.keys()));
   const fold = await foldArchiveManifest(context.archiveDir);
-  return { fileSets, hotIds, fold };
+  return { fileSets, hotIds, fold, leftOut };
+}
+
+/** Size and time of the file itself; undefined when it is gone or is not ours (then named in `leftOut`). */
+async function lookAtCandidate(
+  target: string,
+  leftOut: string[],
+): Promise<{ bytes: number; mtimeMs: number } | undefined> {
+  const info = await fs.lstat(target).catch(() => undefined);
+  if (!info) {
+    return undefined;
+  }
+  const found = { bytes: info.size, mtimeMs: info.mtimeMs };
+  if (info.isFile() && info.nlink === 1) {
+    return found;
+  }
+  if (!info.isFile()) {
+    return undefined; // named by the listing
+  }
+  try {
+    await (await openToRead(target))?.close(); // a second name: acpx's own, or a hard link
+  } catch (error) {
+    leftOut.push(leftOutWarning(error));
+    return undefined;
+  }
+  return found;
 }
 
 async function classifyFile(
@@ -323,7 +396,7 @@ async function classifyFile(
     selection.bothForms.push({ file, safeId });
     return;
   }
-  const [stat] = await statFileSet(context.archiveDir, [file]);
+  const stat = await lookAtCandidate(path.join(context.archiveDir, file), selection.leftOut);
   if (!stat) {
     return;
   }
@@ -345,13 +418,14 @@ async function classifyFile(
 }
 
 export async function selectCompressible(context: SweepContext): Promise<CompressSelection> {
-  const { fileSets, hotIds, fold } = await scanArchive(context);
+  const { fileSets, hotIds, fold, leftOut } = await scanArchive(context);
   const skips = previouslySkippedKeys(await readCompressionJournal(context.archiveDir));
   const selection: CompressSelection = {
     candidates: [],
     bothForms: [],
     small: 0,
     previouslySkipped: [],
+    leftOut,
   };
   for (const [safeId, files] of fileSets) {
     if (hotIds.has(safeId)) {
@@ -572,6 +646,7 @@ async function preflightBase(context: SweepContext, initialize: boolean): Promis
       "refused",
     );
   }
+  await assertOwnArchive(context.archiveDir);
   assertZstdAvailable();
   if (!initialize && !(await isCompressionInitialized(context.archiveDir))) {
     throw new SweepRefusal(
@@ -602,7 +677,7 @@ async function preflightSpace(archiveDir: string, largest: number): Promise<numb
 /** The arming signal — see `compressionInitializedMarkerPath`. */
 export async function isCompressionInitialized(archiveDir: string): Promise<boolean> {
   try {
-    return (await fs.stat(compressionInitializedMarkerPath(archiveDir))).isFile();
+    return (await fs.lstat(compressionInitializedMarkerPath(archiveDir))).isFile();
   } catch {
     return false;
   }
@@ -624,6 +699,7 @@ async function writeInitializedMarker(context: SweepContext): Promise<boolean> {
 }
 
 export async function initializeCompressionDirs(archiveDir: string): Promise<void> {
+  await assertOwnArchive(archiveDir); // before `mkdir`: it follows a linked folder
   await fs.mkdir(compressionStagingDir(archiveDir), { recursive: true });
   await fs.mkdir(compressionQuarantineDir(archiveDir), { recursive: true });
   await fs.mkdir(compressionRunsDir(archiveDir), { recursive: true });
@@ -658,27 +734,21 @@ export async function withCompressionLock<T>(archiveDir: string, fn: () => Promi
 }
 
 async function removeStaleStaging(archiveDir: string, nowMs: number): Promise<number> {
-  const dir = compressionStagingDir(archiveDir);
-  let names: string[];
-  try {
-    names = await fs.readdir(dir);
-  } catch {
-    return 0;
-  }
-  let removed = 0;
-  for (const name of names) {
-    const target = path.join(dir, name);
-    try {
-      const stat = await fs.stat(target);
-      if (stat.isFile() && nowMs - stat.mtimeMs > STAGING_TEMP_MAX_AGE_MS) {
-        await fs.unlink(target);
-        removed += 1;
+  return await inOwnFolder(compressionStagingDir(archiveDir), async (at) => {
+    let removed = 0;
+    for (const name of await fs.readdir(at("."))) {
+      try {
+        const stat = await fs.lstat(at(name));
+        if (stat.isFile() && nowMs - stat.mtimeMs > STAGING_TEMP_MAX_AGE_MS) {
+          await fs.unlink(at(name));
+          removed += 1;
+        }
+      } catch {
+        // raced with its owner — not ours to report
       }
-    } catch {
-      // raced with its owner — not ours to report
     }
-  }
-  return removed;
+    return removed;
+  });
 }
 
 // ────────────────────────────────────────────────────────────────────────────────
@@ -701,10 +771,8 @@ export async function compareBothForms(
   logicalName: string,
 ): Promise<BothFormsVerdict> {
   const zstPath = path.join(dir, zstNameFor(logicalName));
-  const [plain, zst] = await Promise.all([
-    fs.readFile(path.join(dir, logicalName)),
-    fs.readFile(zstPath),
-  ]);
+  const plain = await readExisting(path.join(dir, logicalName));
+  const zst = await readExisting(zstPath);
   try {
     const decoded = decodeArchiveZst(zst, zstPath);
     const logicalSha256 = sha256Hex(decoded);
@@ -730,9 +798,13 @@ export async function quarantineZst(archiveDir: string, logicalName: string): Pr
   const dir = compressionQuarantineDir(archiveDir);
   await fs.mkdir(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:.]/g, "");
-  const target = path.join(dir, `${zstNameFor(logicalName)}.${stamp}.${process.pid}`);
-  await fs.rename(path.join(archiveDir, zstNameFor(logicalName)), target);
-  return target;
+  const name = `${zstNameFor(logicalName)}.${stamp}.${process.pid}`;
+  await inOwnFolder(archiveDir, async (atArchive) => {
+    await inOwnFolder(dir, async (atQuarantine) => {
+      await fs.rename(atArchive(zstNameFor(logicalName)), atQuarantine(name));
+    });
+  });
+  return path.join(dir, name);
 }
 
 async function resolveBothForms(
@@ -748,11 +820,14 @@ async function resolveBothForms(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return false; // one form moved meanwhile (a restore) — nothing left to resolve
     }
-    throw error;
+    result.warnings.push(leftOutWarning(error));
+    return false;
   }
   if (verdict.verdict === "identical") {
     // Finishing an interrupted commit: the verified .zst already holds these bytes.
-    await fs.unlink(path.join(context.archiveDir, file)).catch(() => undefined);
+    await inOwnFolder(context.archiveDir, async (at) => {
+      await fs.unlink(at(file)).catch(() => undefined);
+    });
     await fsyncDir(context.archiveDir);
     // The four size/hash fields ride along: after a crash between commit and unlink this
     // row is the ONLY record of the file's compression (AC-9: every compressed file).
@@ -913,6 +988,30 @@ async function pace(
   }
 }
 
+/** Undefined: the file is not itself (a link put there since it was selected), and is left out. */
+async function compressOrLeaveOut(
+  context: SweepContext,
+  journal: CompressionJournalWriter,
+  candidate: CompressCandidate,
+  result: CompressRunResult,
+): Promise<CompressOutcome | undefined> {
+  try {
+    return await compressArchivedFile({
+      dir: context.archiveDir,
+      logicalName: candidate.file,
+      stagingDir: compressionStagingDir(context.archiveDir),
+      journal: {
+        begin: async (file, logicalBytes, logicalSha256) =>
+          await journal.append({ action: "begin", file, logicalBytes, logicalSha256 }),
+      },
+    });
+  } catch (error) {
+    result.warnings.push(leftOutWarning(error));
+    await journal.append({ action: "abort", file: candidate.file, detail: "not-own-file" });
+    return undefined;
+  }
+}
+
 async function compressSelected(
   context: SweepContext,
   journal: CompressionJournalWriter,
@@ -933,20 +1032,15 @@ async function compressSelected(
       result.aborted.push({ file: candidate.file, reason: "no-longer-eligible" });
       continue;
     }
-    const outcome = await compressArchivedFile({
-      dir: context.archiveDir,
-      logicalName: candidate.file,
-      stagingDir: compressionStagingDir(context.archiveDir),
-      journal: {
-        begin: async (file, logicalBytes, logicalSha256) =>
-          await journal.append({ action: "begin", file, logicalBytes, logicalSha256 }),
-      },
-    });
+    const outcome = await compressOrLeaveOut(context, journal, candidate, result);
+    if (!outcome) {
+      continue;
+    }
     if (outcome.status === "both-forms") {
       await resolveBothForms(context, journal, candidate.file, result);
     }
     await journalOutcome(journal, candidate, outcome, result);
-    if (outcome.status === "compressed" || outcome.status === "both-forms") {
+    if (["compressed", "both-forms"].includes(outcome.status)) {
       touchedIds.add(candidate.safeId);
     }
     if (outcome.status === "failed" && outcome.error === "ENOSPC") {
@@ -1006,6 +1100,7 @@ async function compressUnderLock(
   const { context } = options;
   result.stagingRemoved = await removeStaleStaging(context.archiveDir, Date.now());
   const selection = await selectCompressible(context);
+  result.warnings.push(...selection.leftOut);
   summarizeEligible(result, selection.candidates);
   const budgeted = applyBudget(selection.candidates, options.maxBytes, options.limit);
   result.selected = budgeted.selected.length;
@@ -1050,6 +1145,7 @@ async function applyReconcile(
   const plans = await planReconcile(
     context.archiveDir,
     await readCompressionJournal(context.archiveDir),
+    (error) => result.warnings.push(leftOutWarning(error)),
   );
   for (const plan of plans) {
     const action = await writeReconcileRow(context, journal, plan, result);
@@ -1115,6 +1211,7 @@ async function compressDryRun(
   }
   assertZstdAvailable();
   const selection = await selectCompressible(context);
+  result.warnings.push(...selection.leftOut);
   summarizeEligible(result, selection.candidates);
   const budgeted = applyBudget(selection.candidates, options.maxBytes, options.limit);
   result.selected = budgeted.selected.length;
@@ -1126,12 +1223,13 @@ async function compressDryRun(
   const plans = await planReconcile(
     context.archiveDir,
     await readCompressionJournal(context.archiveDir),
+    (error) => result.warnings.push(leftOutWarning(error)),
   );
   result.reconciled = plans.map(({ file, action, detail }) => ({ file, action, detail }));
   result.freeBytes = await freeBytesAt(context.archiveDir);
   result.estimate = await estimateCompression(selection.candidates, async (candidate) => {
     try {
-      return await fs.readFile(path.join(context.archiveDir, candidate.file));
+      return await readOwnFile(path.join(context.archiveDir, candidate.file));
     } catch {
       return undefined;
     }
@@ -1160,6 +1258,12 @@ export async function rewriteShardBytes(
   warnings: string[],
 ): Promise<string[]> {
   if (touchedSafeIds.size === 0) {
+    return [];
+  }
+  try {
+    await assertOwnFolders([context.archiveDir, archiveIndexDir(context.archiveDir)]);
+  } catch (error) {
+    warnings.push(leftOutWarning(error));
     return [];
   }
   const shardKeys = await listArchiveIndexShardKeys(context.archiveDir);
@@ -1230,13 +1334,13 @@ Written by acpx (\`${ARCHIVE_ZST_FORMAT}\`). Do not edit by hand.
 export async function rewriteArchiveReadme(archiveDir: string, warnings: string[]): Promise<void> {
   const target = path.join(archiveDir, "README.md");
   try {
-    const current = await fs.readFile(target, "utf8").catch(() => "");
-    if (current === ARCHIVE_README) {
+    const current = await readOwnFile(target).catch(() => undefined);
+    if (current?.toString("utf8") === ARCHIVE_README) {
       return;
     }
     const temp = uniqueTempPath(target);
     try {
-      await fs.writeFile(temp, ARCHIVE_README, "utf8");
+      await fs.writeFile(temp, ARCHIVE_README, { encoding: "utf8", flag: "wx" });
       await fs.rename(temp, target);
     } catch (error) {
       await fs.rm(temp, { force: true });
@@ -1264,7 +1368,9 @@ async function writeRunRecord(
     `${context.wave}.${randomBytes(4).toString("hex")}.json`,
   ]) {
     try {
-      await fs.writeFile(path.join(dir, name), payload, { encoding: "utf8", flag: "wx" });
+      await inOwnFolder(dir, async (at) => {
+        await fs.writeFile(at(name), payload, { encoding: "utf8", flag: "wx" });
+      });
       return;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
@@ -1323,32 +1429,55 @@ export type DecompressRunResult = {
 
 type ZstTarget = { logical: string; safeId: string; logicalBytes: number; hasPlain: boolean };
 
+async function zstTargetsOf(
+  archiveDir: string,
+  safeId: string,
+  files: readonly string[],
+  warnings: string[],
+): Promise<ZstTarget[]> {
+  const names = new Set(files);
+  const targets: ZstTarget[] = [];
+  for (const file of files) {
+    const logical = file.slice(0, -".zst".length);
+    if (!file.endsWith(".zst") || compressibleFamilyOf(safeId, logical) === undefined) {
+      continue;
+    }
+    const logicalBytes = await zstLogicalBytes(path.join(archiveDir, file), warnings);
+    if (logicalBytes !== undefined) {
+      targets.push({ logical, safeId, logicalBytes, hasPlain: names.has(logical) });
+    }
+  }
+  return targets;
+}
+
 async function listZstTargets(
   context: SweepContext,
   ids: readonly string[] | "all",
+  warnings: string[],
 ): Promise<ZstTarget[]> {
+  await assertOwnArchive(context.archiveDir);
   const fileSets = claimArchiveFileSets(await fs.readdir(context.archiveDir));
   const wanted = ids === "all" ? undefined : new Set(ids.map((id) => encodeSessionSafeId(id)));
   const targets: ZstTarget[] = [];
   for (const [safeId, files] of fileSets) {
-    if (wanted && !wanted.has(safeId)) {
-      continue;
-    }
-    const names = new Set(files);
-    for (const file of files) {
-      const logical = file.slice(0, -".zst".length);
-      if (!file.endsWith(".zst") || compressibleFamilyOf(safeId, logical) === undefined) {
-        continue;
-      }
-      const footerBytes = await zstLogicalBytes(path.join(context.archiveDir, file));
-      targets.push({ logical, safeId, logicalBytes: footerBytes, hasPlain: names.has(logical) });
+    if (!wanted || wanted.has(safeId)) {
+      targets.push(...(await zstTargetsOf(context.archiveDir, safeId, files, warnings)));
     }
   }
   return targets.toSorted((a, b) => a.logical.localeCompare(b.logical));
 }
 
-async function zstLogicalBytes(zstPath: string): Promise<number> {
-  const handle = await fs.open(zstPath, "r");
+async function zstLogicalBytes(zstPath: string, warnings: string[]): Promise<number | undefined> {
+  let handle: Awaited<ReturnType<typeof openToRead>>;
+  try {
+    handle = await openToRead(zstPath);
+  } catch (error) {
+    warnings.push(leftOutWarning(error));
+    return undefined;
+  }
+  if (!handle) {
+    return 0;
+  }
   try {
     const { size } = await handle.stat();
     const tail = Buffer.alloc(Math.min(size, 56));
@@ -1388,6 +1517,9 @@ function asSweepRefusal(error: unknown): SweepRefusal | undefined {
   }
   if (error instanceof ArchiveRefusal) {
     return new SweepRefusal(error.message, error.code, "refused");
+  }
+  if (error instanceof NotOwnFileError) {
+    return new SweepRefusal(error.message, "not-own-file", "refused");
   }
   if ((error as { code?: unknown } | undefined)?.code === "zstd-unavailable") {
     return new SweepRefusal((error as Error).message, "zstd-unavailable", "refused");
@@ -1429,7 +1561,7 @@ async function decompressSweepBody(
     );
   }
   assertZstdAvailable();
-  const targets = await listZstTargets(context, options.ids);
+  const targets = await listZstTargets(context, options.ids, result.warnings);
   const logicalBytes = targets.reduce((sum, target) => sum + target.logicalBytes, 0);
   result.selected = { files: targets.length, logicalBytes };
   const freeBytes = await freeBytesAt(context.archiveDir);
@@ -1479,6 +1611,7 @@ async function decompressUnderLock(
   result.resolved.push(...asCompress.resolved);
   result.quarantined.push(...asCompress.quarantined);
   result.conflicts.push(...asCompress.conflicts);
+  result.warnings.push(...asCompress.warnings);
   result.shardsRewritten = await rewriteShardBytes(context, touched, result.warnings);
   result.applied = true;
   result.outcome = "applied";
@@ -1508,6 +1641,10 @@ async function decompressOne(
         verified: false,
         detail: `decompress refused: corrupt (${error.check}); .zst left in place`,
       });
+      return false;
+    }
+    if (error instanceof NotOwnFileError) {
+      result.warnings.push(leftOutWarning(error));
       return false;
     }
     result.failures.push({

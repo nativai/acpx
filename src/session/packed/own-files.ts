@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { ConversationNotOpenedError } from "../../errors.js";
 import { sha256Hex } from "../archive/compressed.js";
+import { compressionStagingDir, sessionArchiveDirFor } from "../archive/paths.js";
 
 /**
  * THE ONE PLACE WHERE THIS FOLDER OPENS FILES (brick 234fb6c8).
@@ -22,7 +23,10 @@ import { sha256Hex } from "../archive/compressed.js";
  * content away; `link`, `rename` and `rm` belong into `inOwnFolder`. `test/packed-links.test.ts` reads the source and names a new one.
  */
 export class NotOwnFileError extends ConversationNotOpenedError {
-  constructor(file: string, what: string) {
+  constructor(
+    readonly file: string,
+    readonly what: string,
+  ) {
     super(
       "PACKED_CONVERSATION_NOT_UNPACKED",
       `${file} ${what}. acpx follows no link here: nothing was read and nothing was changed. Put the ` +
@@ -128,6 +132,10 @@ const stateDir = (): string => path.resolve(process.env.ACPX_STATE_HOME || os.ho
 const realOf = async (file: string): Promise<string | undefined> =>
   await fs.realpath(file).catch(() => undefined);
 
+/** `target` under its own name, in the real folder above it. */
+const inRealParent = async (target: string): Promise<string> =>
+  path.join((await realOf(path.dirname(target))) ?? "", path.basename(target));
+
 /**
  * Where this folder may really lie: in its account's real folder, under exactly the names it is asked by.
  *
@@ -139,11 +147,16 @@ const realOf = async (file: string): Promise<string | undefined> =>
 async function ownFolders(dir: string): Promise<string[]> {
   const given = path.resolve(dir);
   const parts = given.split(path.sep);
+  // The archive of sessions, and every folder in it: itself, in the real folder beside the hot one.
+  const archive = archiveOf(given);
+  if (archive !== undefined) {
+    return [path.join(await inRealParent(archive), path.relative(archive, given))];
+  }
   const top = Math.max(
     ...["projects", "sessions", "conversations-packed"].map((name) => parts.lastIndexOf(name)),
   );
   if (top === -1) {
-    return [path.join((await realOf(path.dirname(given))) ?? "", path.basename(given))];
+    return [await inRealParent(given)];
   }
   const below = parts.slice(top);
   const account = await accountFolder(parts.slice(0, top).join(path.sep) || path.sep);
@@ -153,6 +166,18 @@ async function ownFolders(dir: string): Promise<string[]> {
     folders.push(path.join(state, "codex", ...below));
   }
   return folders;
+}
+
+/** The archive folder `dir` is or lies in, by name; undefined for every other folder. */
+function archiveOf(dir: string): string | undefined {
+  const set = process.env.ACPX_SESSIONS_ARCHIVE_DIR?.trim();
+  const override = set ? path.resolve(set) : undefined;
+  if (override !== undefined && (dir === override || dir.startsWith(override + path.sep))) {
+    return override;
+  }
+  const parts = dir.split(path.sep);
+  const at = parts.lastIndexOf("sessions-archive");
+  return at === -1 ? undefined : parts.slice(0, at + 1).join(path.sep);
 }
 
 /**
@@ -177,19 +202,43 @@ async function accountFolder(account: string): Promise<string | undefined> {
  * its own, and a temporary one or an `.aside` beside it. Every other second name is somebody else's.
  */
 async function hasOnlyOwnNames(file: string, info: BigIntStats): Promise<boolean> {
-  const dir = path.dirname(file);
   const conversation = /^(.+?\.jsonl)/.exec(path.basename(file))?.[1];
-  if (conversation === undefined) {
-    return false;
-  }
+  const names =
+    conversation === undefined
+      ? await sessionNames(file)
+      : await namesStartingWith(path.dirname(file), conversation);
   let own = 0n;
-  for (const name of await fs.readdir(dir)) {
-    if (name.startsWith(conversation)) {
-      const other = await fs.lstat(path.join(dir, name), { bigint: true }).catch(() => undefined);
-      own += other?.ino === info.ino && other.dev === info.dev ? 1n : 0n;
-    }
+  for (const name of names) {
+    const other = await fs.lstat(name, { bigint: true }).catch(() => undefined);
+    own += other?.ino === info.ino && other.dev === info.dev ? 1n : 0n;
   }
   return own >= info.nlink;
+}
+
+async function namesStartingWith(dir: string, start: string): Promise<string[]> {
+  const names = await fs.readdir(dir).catch(() => []);
+  return names.filter((name) => name.startsWith(start)).map((name) => path.join(dir, name));
+}
+
+/**
+ * The names acpx itself gives a file of a session: the same name in the hot folder and in the archive (a
+ * put-back killed between `link` and `unlink`), and a staging file of the archive (a compression or
+ * decompression killed there). None for a file elsewhere.
+ */
+async function sessionNames(file: string): Promise<string[]> {
+  const dir = (await realOf(path.dirname(file))) ?? path.dirname(file);
+  const archive =
+    archiveOf(dir) ?? (path.basename(dir) === "sessions" ? sessionArchiveDirFor(dir) : "");
+  if (archive === "") {
+    return [];
+  }
+  const hot = archive === dir ? archive.replace(/-archive$/, "") : dir;
+  const name = path.basename(file);
+  const staged = `${name.replace(/\.zst$/, "")}.`;
+  return [
+    ...new Set([path.join(hot, name), path.join(archive, name)]),
+    ...(await namesStartingWith(compressionStagingDir(archive), staged)),
+  ];
 }
 
 /**
@@ -209,13 +258,47 @@ export async function inOwnFolder<T>(
       ? new NotOwnFileError(dir, "is a link or no folder")
       : error;
   }
+  const open = `${OPEN_FOLDERS}${folder.fd}`;
   try {
     await assertOwnFolder(folder, dir, dir);
-    const open = `${OPEN_FOLDERS}${folder.fd}`;
     const base = (await fs.lstat(open).catch(() => undefined)) ? open : dir; // no /proc off Linux
     return await action((name) => path.join(base, name));
+  } catch (error) {
+    // Named by the folder the caller knows, not by the open handle.
+    throw error instanceof NotOwnFileError && error.file.startsWith(open + path.sep)
+      ? new NotOwnFileError(path.join(dir, path.relative(open, error.file)), error.what)
+      : error;
   } finally {
     await folder.close();
+  }
+}
+
+/** Throws for the first folder that is there and is not itself. */
+export async function assertOwnFolders(dirs: readonly string[]): Promise<void> {
+  for (const dir of dirs) {
+    await inOwnFolder(dir, async () => {}).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") {
+        throw error;
+      }
+    });
+  }
+}
+
+/** `openToRead` for a file that must be there: ENOENT when it is gone. */
+export async function openExisting(file: string): Promise<fs.FileHandle> {
+  const handle = await openToRead(file);
+  if (!handle) {
+    throw Object.assign(new Error(`ENOENT: ${file} is gone`), { code: "ENOENT" });
+  }
+  return handle;
+}
+
+export async function readExisting(file: string): Promise<Buffer> {
+  const handle = await openExisting(file);
+  try {
+    return await handle.readFile();
+  } finally {
+    await handle.close();
   }
 }
 
