@@ -51,7 +51,7 @@ function isAmount(value: unknown): value is number {
 
 /** What a row says happened to one file. Every row is on disk before anything is removed. */
 export type PackAction =
-  /** Packed form proven and in place; the plain one goes. */
+  /** Packed form proven and in place; the plain one is set aside. */
   | "packed"
   /** The same, for a file an earlier night was killed over between its two last steps. */
   | "finished"
@@ -59,6 +59,14 @@ export type PackAction =
   | "old-packed-removed"
   /** Both forms, and neither contains the other (or the packed one is damaged): both stay. */
   | "both-kept"
+  /** The night after: the conversation holds every byte of the original set aside, so that one goes. */
+  | "original-removed"
+  /** Somebody wrote to the original after it was set aside: it is the plain file again. */
+  | "put-back"
+  /** Somebody wrote by path beside the packed form: both together are the plain file again. */
+  | "joined"
+  /** The original set aside holds lines nothing else has, and it cannot go back: it stays, a person looks. */
+  | "aside-kept"
   | "failed"
   /** A packed Codex file met for the first time: what it builds on, so no night reads it twice. */
   | "seen";

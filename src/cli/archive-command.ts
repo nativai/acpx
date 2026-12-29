@@ -970,6 +970,11 @@ async function runCompressVerb(
 ): Promise<number> {
   let result: CompressRunResult;
   try {
+    if (flags.ids !== undefined) {
+      // `--ids` is what lets a call from an agent pod through (command-classes.ts): with it, any agent could
+      // start the box's compression and the packing of conversations (brick 234fb6c8, identity's question).
+      throw new ArchiveRefusal("--compress takes no --ids: it is the whole box's", "bad-argument");
+    }
     const intent = sweepIntent(flags, command);
     result = await runCompressSweep({
       context,
@@ -1068,7 +1073,8 @@ function packingTextLines(packing: PackReport): string[] {
   return [
     `  conversations [${packing.outcome}${packing.ended ? `, ended: ${packing.ended}` : ""}]: ` +
       `idle Claude ${claude.files} / ${formatBytes(claude.bytes)}, Codex ${codex.files} / ${formatBytes(codex.bytes)}; ` +
-      `packed ${packing.packed.files} files, ${formatBytes(packing.packed.bytes)} -> ${formatBytes(packing.packed.packedBytes)}`,
+      `packed ${packing.packed.files} files, ${formatBytes(packing.packed.bytes)} -> ${formatBytes(packing.packed.packedBytes)}; ` +
+      `originals removed ${packing.removed.files} files, ${formatBytes(packing.removed.bytes)}`,
     `    left out: ${leftOut.join(" · ") || "none"}`,
     ...(packing.list ? [`    list: ${packing.list}`] : []),
     ...packing.failures.map(({ path: file, error }) => `    FAILED ${file}: ${error}`),

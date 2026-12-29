@@ -4,7 +4,13 @@ import { assertBoxWideWriteAllowed } from "../../pod/foreign-write-guard.js";
 import { freeBytesAt } from "../archive/compress-sweep.js";
 import { withIdentityFileLock } from "../persistence/identity-file-lock.js";
 import { removeStampsOlderThan } from "./conversation-lock.js";
-import { packConversation, PackProofError, settleBoth, type PackDeps } from "./pack-one.js";
+import {
+  packConversation,
+  PackProofError,
+  settleAside,
+  settleBoth,
+  type PackDeps,
+} from "./pack-one.js";
 import { IDLE_MS, selectConversations, type Candidate, type Selection } from "./pack-select.js";
 import {
   PackList,
@@ -33,6 +39,8 @@ export type PackReport = {
   ended?: "done" | "bytes" | "time" | "disk full" | "too many failures";
   eligible: Record<Candidate["harness"], { files: number; bytes: number }>;
   packed: { files: number; bytes: number; packedBytes: number };
+  /** Originals of earlier nights, compared once more and removed: this is the room gained tonight. */
+  removed: { files: number; bytes: number };
   leftOut: Record<string, number>;
   bothForms: number;
   failures: Array<{ path: string; error: string }>;
@@ -61,6 +69,7 @@ function emptyReport(outcome: PackReport["outcome"]): PackReport {
     outcome,
     eligible: { claude: { files: 0, bytes: 0 }, codex: { files: 0, bytes: 0 } },
     packed: { files: 0, bytes: 0, packedBytes: 0 },
+    removed: { files: 0, bytes: 0 },
     leftOut: {},
     bothForms: 0,
     failures: [],
@@ -122,6 +131,7 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
     records: await readRecordNames(options.folders, new Set(wanted)),
     claudeDirs: await claudeDirsAStartKnows(),
     now,
+    asked: new Map<string, number>(),
   };
   const list = new PackList(new Date(now()).toISOString());
   const deps: PackDeps = {
@@ -135,10 +145,34 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
     for (const leftover of selection.leftovers) {
       await fs.rm(leftover, { force: true });
     }
+    await settleAsides(selection, report, list);
     report.ended = await packAll(selection, options, report, deps);
     await removeStampsOlderThan(Math.max(...Object.values(IDLE_MS)), now());
   } finally {
     report.list = await list.close();
+  }
+}
+
+async function settleAsides(
+  selection: Selection,
+  report: PackReport,
+  list: PackList,
+): Promise<void> {
+  for (const entry of selection.asides) {
+    if (process.uptime() >= LATEST_START_UPTIME_S) {
+      return;
+    }
+    try {
+      const outcome = await settleAside(entry, list);
+      if (outcome.status === "left") {
+        leave(report, outcome.why);
+      } else {
+        report.removed.files += 1;
+        report.removed.bytes += outcome.size;
+      }
+    } catch (error) {
+      report.failures.push({ path: entry.plainPath, error: (error as Error).message });
+    }
   }
 }
 

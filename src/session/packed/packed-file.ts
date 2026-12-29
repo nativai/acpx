@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -220,6 +221,58 @@ export async function opensAsFile(file: string): Promise<boolean> {
 }
 
 /**
+ * Both forms are there. Normally the plain one is the whole conversation and counts. But a writer that knew
+ * nothing of the packing — a `claude` in a terminal, a process whose session was wrongly taken for closed —
+ * appends by PATH and creates a plain file that holds only its own new lines. Those continue the packed
+ * form; taken alone they would be an almost empty conversation. Told apart by content: the first time in
+ * the plain file is LATER than the last one in the packed (or it names no time at all).
+ *
+ * ⚠️ NOT "LATER OR EQUAL": a plain file that begins with the same first line is another state of the whole
+ * conversation, and joining it would show every turn, and count its cost, twice.
+ */
+export function joinForms(plain: Buffer, packed: Buffer): "plain" | "different" | Buffer {
+  if (plain.subarray(0, packed.length).equals(packed)) {
+    return "plain";
+  }
+  const from = firstTime(plain, 1);
+  const to = firstTime(packed, -1);
+  const continues = to !== undefined && (from === undefined || from > to);
+  return continues ? Buffer.concat([packed, plain]) : "different";
+}
+
+/** The first line with a `timestamp`, from the start (1) or from the end (-1), in ms. */
+function firstTime(bytes: Buffer, step: 1 | -1): number | undefined {
+  const lines = bytes.toString("utf8").split("\n");
+  for (let at = step === 1 ? 0 : lines.length - 1; at >= 0 && at < lines.length; at += step) {
+    const time = timeOf(lines[at]);
+    if (time !== undefined) {
+      return time;
+    }
+  }
+  return undefined;
+}
+
+function timeOf(line: string): number | undefined {
+  try {
+    const time = Date.parse(String((JSON.parse(line) as { timestamp?: unknown }).timestamp));
+    return Number.isNaN(time) ? undefined : time;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `joinForms` for a reader: a damaged packed form beside a plain one is told, and the plain one counts. */
+function joinedWith(plain: OpenedFile, packed: OpenedFile, packedPath: string): Buffer | undefined {
+  try {
+    const joined = joinForms(plain.bytes, decodePacked(packed.bytes, packedPath));
+    return typeof joined === "string" ? undefined : joined;
+  } catch (error) {
+    process.stderr.write(`[acpx] the plain form counts: ${(error as Error).message}\n`);
+    return undefined;
+  }
+}
+
+/**
  * The conversation's bytes, from whichever form is there, every byte of a packed one checked. Undefined
  * when neither is. Changes nothing and takes no lock: a swap in between always leaves one form, so a
  * second look finds it.
@@ -227,13 +280,14 @@ export async function opensAsFile(file: string): Promise<boolean> {
 export async function readConversationFile(
   plainPath: string,
 ): Promise<{ bytes: Buffer; form: "plain" | "packed" } | undefined> {
+  const packedPath = packedPathFor(plainPath);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const plain = await openAndRead(plainPath);
-    if (plain) {
-      return { bytes: plain.bytes, form: "plain" };
-    }
-    const packedPath = packedPathFor(plainPath);
     const packed = await openAndRead(packedPath);
+    if (plain) {
+      const joined = packed && joinedWith(plain, packed, packedPath);
+      return { bytes: joined ?? plain.bytes, form: "plain" };
+    }
     if (packed) {
       return { bytes: decodePacked(packed.bytes, packedPath), form: "packed" };
     }
@@ -241,20 +295,21 @@ export async function readConversationFile(
   return undefined;
 }
 
-export type UnpackOutcome = "plain" | "unpacked" | "absent";
+export type UnpackOutcome = "plain" | "unpacked" | "joined" | "absent";
 
 /**
  * Puts the plain file back in place of its packed form: decode and check, write beside it, read back and
  * compare, link (never overwrites), then remove the packed one. Call it holding the conversation's lock.
  */
 export async function unpackInPlace(plainPath: string, lock: HeldLock): Promise<UnpackOutcome> {
-  if (await opensAsFile(plainPath)) {
-    return "plain";
-  }
   const packedPath = packedPathFor(plainPath);
   const packed = await openAndRead(packedPath);
   if (!packed) {
-    return "absent";
+    return (await opensAsFile(plainPath)) ? "plain" : "absent";
+  }
+  const plain = await openAndRead(plainPath);
+  if (plain) {
+    return await joinInPlace(plainPath, plain, packed, lock);
   }
   const logical = decodePacked(packed.bytes, packedPath);
   try {
@@ -264,6 +319,59 @@ export async function unpackInPlace(plainPath: string, lock: HeldLock): Promise<
   } catch (error) {
     throw notUnpacked(packedPath, error);
   }
+}
+
+async function joinInPlace(
+  plainPath: string,
+  plain: OpenedFile,
+  packed: OpenedFile,
+  lock: HeldLock,
+): Promise<UnpackOutcome> {
+  const packedPath = packedPathFor(plainPath);
+  const joined = joinedWith(plain, packed, packedPath);
+  if (!joined) {
+    return "plain";
+  }
+  try {
+    await replaceByJoined(plainPath, plain, joined, lock);
+    return "joined"; // the packed form is an old one now, held in full by the plain: the packer removes it
+  } catch (error) {
+    throw notUnpacked(packedPath, error);
+  }
+}
+
+/** `<conversation>.jsonl.<ms>.<uuid>.aside`: an original on its way out, removed by a later night. */
+export function asidePathFor(plainPath: string): string {
+  return `${plainPath}.${Date.now()}.${randomUUID()}.aside`;
+}
+
+/**
+ * The plain file with only the new lines becomes the whole conversation. Its writer may still be at work:
+ * the old file stays reachable as an aside, and what it gained until the swap is appended.
+ */
+async function replaceByJoined(
+  plainPath: string,
+  fragment: OpenedFile,
+  joined: Buffer,
+  lock: HeldLock,
+): Promise<void> {
+  const temp = uniqueTempPath(plainPath);
+  const aside = asidePathFor(plainPath);
+  try {
+    await writeNewFileSynced(temp, joined);
+    await fs.chmod(temp, fragment.mode | 0o600);
+    await setMtime(temp, fragment.mtimeMs);
+    await lock.assertHeld();
+    await fs.link(plainPath, aside);
+    await fs.rename(temp, plainPath);
+  } finally {
+    await fs.rm(temp, { force: true });
+  }
+  const gained = (await fs.readFile(aside)).subarray(fragment.bytes.length);
+  if (gained.length > 0) {
+    await fs.appendFile(plainPath, gained);
+  }
+  await fsyncDir(path.dirname(plainPath));
 }
 
 async function publishPlain(

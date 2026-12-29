@@ -35,6 +35,8 @@ export type Selection = {
   both: Candidate[];
   /** Temporary files a killed run left behind. */
   leftovers: string[];
+  /** Originals an earlier night set aside, old enough to be compared once more and removed. */
+  asides: Array<{ aside: string; plainPath: string; id: string }>;
   leftOut: Record<string, number>;
   /** Packed Codex files no list knows yet. */
   newlySeen: Array<{ id: string; path: string; origin: CodexOrigin }>;
@@ -49,6 +51,9 @@ const CODEX_RE = new RegExp(`^rollout-[0-9T-]{19}-(?:(${UUID})_)?(${UUID})\\.jso
 /** Only the packer's and the unpacking's own names (`uniqueTempPath`). */
 const LEFTOVER_RE = new RegExp(`\\.jsonl(\\.zst)?\\.\\d+\\.${UUID}\\.tmp$`);
 const LEFTOVER_AGE_MS = DAY_MS;
+const ASIDE_RE = new RegExp(`^(.+\\.jsonl)\\.(\\d+)\\.${UUID}\\.aside$`);
+/** The next night, also when that one begins a little earlier. */
+export const ASIDE_AGE_MS = 20 * 60 * 60 * 1000;
 
 export async function selectConversations(
   now: number,
@@ -58,6 +63,7 @@ export async function selectConversations(
     candidates: [],
     both: [],
     leftovers: [],
+    asides: [],
     leftOut: {},
     newlySeen: [],
   };
@@ -80,6 +86,24 @@ function sort(candidate: Candidate, found: Found, now: number, selection: Select
   } else {
     selection.candidates.push(candidate);
   }
+}
+
+/** True for a file of the packer's own: a temporary one, or an original set aside. */
+async function noteOwn(file: string, now: number, selection: Selection): Promise<boolean> {
+  const aside = ASIDE_RE.exec(file);
+  if (aside) {
+    if (now - Number(aside[2]) >= ASIDE_AGE_MS) {
+      const name = path.basename(aside[1]);
+      const id = codexIds(name).id || name.slice(0, -".jsonl".length);
+      selection.asides.push({ aside: file, plainPath: aside[1], id });
+    }
+    return true;
+  }
+  if (!LEFTOVER_RE.test(file)) {
+    return false;
+  }
+  await noteLeftover(file, now, selection);
+  return true;
 }
 
 async function noteLeftover(file: string, now: number, selection: Selection): Promise<void> {
@@ -136,9 +160,10 @@ async function scanClaudeDir(
     const file = path.join(dir, name);
     const aside = CLAUDE_ASIDE_RE.exec(name);
     const match = CLAUDE_RE.exec(name);
-    if (LEFTOVER_RE.test(name)) {
-      await noteLeftover(file, now, selection);
-    } else if (aside) {
+    if (await noteOwn(file, now, selection)) {
+      continue;
+    }
+    if (aside) {
       placesOf(copies, aside[1]).set(file, { packed: false }); // an older branch of it: a copy too
     } else if (match) {
       await note(placesOf(copies, match[1]), file, match[2] !== undefined);
@@ -220,9 +245,7 @@ async function scanCodex(now: number, selection: Selection): Promise<Map<string,
   for (const root of new Set(roots)) {
     for (const name of await names(root, true)) {
       const file = path.join(root, name);
-      if (LEFTOVER_RE.test(name)) {
-        await noteLeftover(file, now, selection);
-      } else if (CODEX_RE.test(path.basename(name))) {
+      if (!(await noteOwn(file, now, selection)) && CODEX_RE.test(path.basename(name))) {
         await note(files, file, name.endsWith(ZST_SUFFIX));
       }
     }

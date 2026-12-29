@@ -16,10 +16,14 @@ import { removeOpenedStamp, withConversationLock } from "./conversation-lock.js"
 import type { Candidate } from "./pack-select.js";
 import type { PackAction, PackList } from "./pack-state.js";
 import {
+  asidePathFor,
   decodePacked,
+  joinForms,
   openAndRead,
   opensAsFile,
   packedPathFor,
+  readConversationFile,
+  unpackInPlace,
   type OpenedFile,
 } from "./packed-file.js";
 
@@ -64,8 +68,10 @@ export async function packConversation(candidate: Candidate, deps: PackDeps): Pr
       }
       await fs.link(temp, packedPath);
       await fsyncDir(path.dirname(packedPath));
-      await dropPlain(candidate, plain, packed.length, "packed", locks, deps);
-      return { status: "packed", size: plain.bytes.length, packedSize: packed.length };
+      const dropped = await dropPlain(candidate, plain, packed.length, "packed", locks, deps);
+      return dropped
+        ? { status: "packed", size: plain.bytes.length, packedSize: packed.length }
+        : { status: "left", why: "changed meanwhile" };
     });
   } finally {
     await fs.rm(temp, { force: true });
@@ -118,7 +124,13 @@ async function whyNotPack(
   return await deps.whyNot(candidate, now.mtimeMs);
 }
 
-/** ⚠️ The row is on disk before the original goes, and the locks are proven ours right before it. */
+/**
+ * ⚠️ THE ORIGINAL IS SET ASIDE HERE, NOT REMOVED. `closed` and the lease are files any agent can write, so
+ * a wrong one must never cost a line: somebody may still be writing, by path or through an open file,
+ * without lock or stamp. What reached the file before the move is seen by the comparison right after it;
+ * what comes later through an open file, by `settleAside` the next night; what comes later by path, by
+ * `joinForms`. Never "simplify" this into an `unlink`. The row is on disk before the move.
+ */
 async function dropPlain(
   candidate: Candidate,
   plain: OpenedFile,
@@ -126,7 +138,7 @@ async function dropPlain(
   action: PackAction,
   locks: HeldLock[],
   deps: PackDeps,
-): Promise<void> {
+): Promise<boolean> {
   await deps.list.add({
     action,
     id: candidate.id,
@@ -140,9 +152,92 @@ async function dropPlain(
   for (const lock of locks) {
     await lock.assertHeld();
   }
-  await fs.unlink(candidate.plainPath);
+  const aside = asidePathFor(candidate.plainPath);
+  await fs.rename(candidate.plainPath, aside);
   await fsyncDir(path.dirname(candidate.plainPath));
+  if (!(await fs.readFile(aside)).equals(plain.bytes)) {
+    await putBack(aside, candidate.plainPath);
+    return false;
+  }
   await removeOpenedStamp(candidate.id);
+  return true;
+}
+
+/** Link, never rename: if a writer made a new file at that path meanwhile, the aside stays for the next night. */
+async function putBack(aside: string, plainPath: string): Promise<boolean> {
+  try {
+    await fs.link(aside, plainPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      return false;
+    }
+    throw error;
+  }
+  await fs.unlink(aside);
+  // The plain file holds every byte of the packed form and more: that one is only an old copy now.
+  await fs.rm(packedPathFor(plainPath), { force: true });
+  await fsyncDir(path.dirname(plainPath));
+  return true;
+}
+
+export type AsideOutcome = { status: "removed"; size: number } | { status: "left"; why: string };
+
+/** An original set aside by an earlier night: it goes when the conversation holds every byte of it. */
+export async function settleAside(
+  { aside, plainPath, id }: { aside: string; plainPath: string; id: string },
+  list: PackList,
+): Promise<AsideOutcome> {
+  const settle = async (): Promise<AsideOutcome> => {
+    const original = await openAndRead(aside);
+    if (!original) {
+      return { status: "left", why: "settled meanwhile" };
+    }
+    const size = original.bytes.length;
+    const now = await readConversationFile(plainPath);
+    if (now && holdsEveryLine(now.bytes, original.bytes)) {
+      await list.add({ action: "original-removed", id, path: plainPath, size });
+      await fs.unlink(aside);
+      return { status: "removed", size };
+    }
+    const grew =
+      now?.form === "packed" && original.bytes.subarray(0, now.bytes.length).equals(now.bytes);
+    if (grew && (await putBack(aside, plainPath))) {
+      await list.add({ action: "put-back", id, path: plainPath, size, detail: "written to later" });
+      return { status: "left", why: "written to after it was packed: plain again" };
+    }
+    // ⚠️ Not appended by a machine: an old line at the end could make the harness go on from there.
+    const detail = `${aside} holds lines the conversation does not have`;
+    await list.add({ action: "aside-kept", id, path: plainPath, size, detail });
+    throw new Error(detail);
+  };
+  return await ifFree(id, settle);
+}
+
+/** In one piece as a rule; line by line when a joining moved a late line behind a later one. */
+function holdsEveryLine(conversation: Buffer, original: Buffer): boolean {
+  if (conversation.includes(original)) {
+    return true;
+  }
+  const held = new Set(conversation.toString("latin1").split("\n"));
+  return original
+    .toString("latin1")
+    .split("\n")
+    .every((line) => held.has(line));
+}
+
+/** Never waits: held means somebody is at work on this conversation right now. */
+async function ifFree<T>(
+  id: string,
+  action: (lock: HeldLock) => Promise<T>,
+): Promise<T | { status: "left"; why: string }> {
+  try {
+    return await withConversationLock(id, action, 0);
+  } catch (error) {
+    if ((error as { detailCode?: string }).detailCode === "CONVERSATION_LOCKED") {
+      return { status: "left", why: "in use right now" };
+    }
+    throw error;
+  }
 }
 
 /**
@@ -151,37 +246,55 @@ async function dropPlain(
  */
 export async function settleBoth(candidate: Candidate, deps: PackDeps): Promise<PackOutcome> {
   return await underLocks(candidate, async (locks) => {
-    const packedPath = packedPathFor(candidate.plainPath);
     const plain = await openAndRead(candidate.plainPath);
-    const packed = await openAndRead(packedPath);
+    const packed = await openAndRead(packedPathFor(candidate.plainPath));
     if (!plain || !packed) {
       return { status: "left", why: "settled meanwhile" };
     }
     const why = await deps.whyNot(candidate, plain.mtimeMs);
-    if (why !== undefined) {
-      return { status: "left", why };
-    }
-    const row = { id: candidate.id, path: candidate.plainPath, ...candidate.origin };
-    let old: Buffer;
-    try {
-      old = decodePacked(packed.bytes, packedPath);
-    } catch (error) {
-      await deps.list.add({ action: "both-kept", ...row, detail: (error as Error).message });
-      return { status: "left", why: "both forms, the packed one damaged" };
-    }
-    if (old.equals(plain.bytes)) {
-      await dropPlain(candidate, plain, packed.bytes.length, "finished", locks, deps);
-      return { status: "packed", size: plain.bytes.length, packedSize: packed.bytes.length };
-    }
-    if (!plain.bytes.subarray(0, old.length).equals(old)) {
-      const detail = "neither form contains the other";
-      await deps.list.add({ action: "both-kept", ...row, detail });
-      return { status: "left", why: "both forms, different" };
-    }
+    return why === undefined
+      ? await settleForms(candidate, plain, packed.bytes, locks, deps)
+      : { status: "left", why };
+  });
+}
+
+async function settleForms(
+  candidate: Candidate,
+  plain: OpenedFile,
+  packed: Buffer,
+  locks: HeldLock[],
+  deps: PackDeps,
+): Promise<PackOutcome> {
+  const packedPath = packedPathFor(candidate.plainPath);
+  const row = { id: candidate.id, path: candidate.plainPath, ...candidate.origin };
+  const keep = async (detail: string): Promise<PackOutcome> => {
+    await deps.list.add({ action: "both-kept", ...row, detail });
+    return { status: "left", why: "both forms, unclear" };
+  };
+  let old: Buffer;
+  try {
+    old = decodePacked(packed, packedPath);
+  } catch (error) {
+    return await keep((error as Error).message);
+  }
+  if (old.equals(plain.bytes)) {
+    const dropped = await dropPlain(candidate, plain, packed.length, "finished", locks, deps);
+    return dropped
+      ? { status: "packed", size: plain.bytes.length, packedSize: packed.length }
+      : { status: "left", why: "changed meanwhile" };
+  }
+  const joined = joinForms(plain.bytes, old);
+  if (joined === "different") {
+    return await keep("neither form contains the other");
+  }
+  if (joined === "plain") {
     await deps.list.add({ action: "old-packed-removed", ...row, size: old.length });
     await fs.unlink(packedPath);
     return { status: "left", why: "old packed form removed" };
-  });
+  }
+  await deps.list.add({ action: "joined", ...row, size: joined.length });
+  await unpackInPlace(candidate.plainPath, locks[0]);
+  return { status: "left", why: "written to after it was packed: plain again" };
 }
 
 /**
@@ -193,19 +306,9 @@ async function underLocks(
   action: (locks: HeldLock[]) => Promise<PackOutcome>,
 ): Promise<PackOutcome> {
   const main = candidate.chain.at(-1) ?? candidate.id;
-  try {
-    return await withConversationLock(
-      candidate.id,
-      async (own) =>
-        main === candidate.id
-          ? await action([own])
-          : await withConversationLock(main, async (its) => await action([own, its]), 0),
-      0,
-    );
-  } catch (error) {
-    if ((error as { detailCode?: string }).detailCode === "CONVERSATION_LOCKED") {
-      return { status: "left", why: "in use right now" };
-    }
-    throw error;
-  }
+  return await ifFree(candidate.id, async (own) =>
+    main === candidate.id
+      ? await action([own])
+      : await ifFree(main, async (its) => await action([own, its])),
+  );
 }

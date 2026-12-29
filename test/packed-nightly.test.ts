@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { queueLockFilePath } from "../src/cli/queue/paths.js";
 import { transcriptJsonlPath } from "../src/config/subscription-transcript.js";
+import { classifyArgv } from "../src/pod/command-classes.js";
 import { sha256Hex, zstdFrameLength } from "../src/session/archive/compressed.js";
 import {
   conversationOpenedAtMs,
@@ -20,6 +21,7 @@ import {
 import { packOldConversations, type PackReport } from "../src/session/packed/nightly-pack.js";
 import { openConversation } from "../src/session/packed/open-conversation.js";
 import { readConversationFile } from "../src/session/packed/packed-file.js";
+import { makePod, makeServiceAccountDir, makeTestHome, podEnv } from "./pod-kit/two-pods.js";
 
 // brick 234fb6c8, CONTRACT.md: the nightly packer never loses a word, never touches a conversation in
 // use, and a night killed at any moment is put right by the next. Made-up conversations, own HOME.
@@ -139,6 +141,19 @@ function closed(
 }
 
 const isPacked = (plain: string): boolean => !fs.existsSync(plain) && fs.existsSync(`${plain}.zst`);
+/** Everything set aside becomes a day old: what the packer does with it is the next night's work. */
+function aDayLater(box: Box): string[] {
+  const asides: string[] = [];
+  for (const name of fs.readdirSync(box.home, { recursive: true }) as string[]) {
+    const match = /^(.*\.jsonl)\.(\d+)\.([0-9a-f-]{36}\.aside)$/.exec(name);
+    if (match) {
+      const older = `${match[1]}.${Number(match[2]) - DAY}.${match[3]}`;
+      fs.renameSync(path.join(box.home, name), path.join(box.home, older));
+      asides.push(path.join(box.home, older));
+    }
+  }
+  return asides;
+}
 const isPlain = (plain: string): boolean => fs.existsSync(plain) && !fs.existsSync(`${plain}.zst`);
 const rows = (report: PackReport): Array<Record<string, unknown>> =>
   report.list === undefined
@@ -338,8 +353,11 @@ test("a sub-agent's file waits for its session: that session's lock held means i
       assert.equal(report.leftOut["in use right now"], 2);
     });
     assert.ok(isPlain(child));
+    const started = performance.now();
     await box.night();
     assert.ok(isPacked(child));
+    // Two questions about one session: the second must not be answered from the machine's memory.
+    assert.ok(performance.now() - started >= 1_500);
   });
 });
 
@@ -462,6 +480,172 @@ test("killed at any moment, again and again: every conversation is whole all the
       }
     }
     assert.equal(listed.size, count, "every packed file stands in a list");
+  });
+});
+
+// ─── a session wrongly taken for closed ────────────────────────────────────────────────────────────
+// Every agent can write a record's `closed` and remove a lease. The worst that may follow is a conversation
+// that is packed and unpacked again. In these rows the record says closed, there is no lease, and somebody
+// writes all the same, without lock or stamp.
+
+const LATE = Date.now();
+const late = (n: number): string =>
+  `${JSON.stringify({ type: "user", uuid: `late-${n}`, timestamp: new Date(LATE + n).toISOString(), message: { content: `late ${n}` } })}\n`;
+
+test("written to, by path or through an open file, between the last comparison and the move: it stays plain", async () => {
+  await withBox(async (box) => {
+    const plain = closed(box, 1);
+    const open = fs.openSync(plain, "a");
+    const real = fsp.rename;
+    mock.method(fsp, "rename", (async (from: string, to: string) => {
+      if (to.endsWith(".aside")) {
+        fs.writeSync(open, late(1));
+        fs.appendFileSync(plain, late(2));
+      }
+      await real(from, to);
+    }) as typeof fsp.rename);
+    const report = await box.night();
+    fs.closeSync(open);
+    assert.equal(report.leftOut["changed meanwhile"], 1);
+    assert.equal(fs.readFileSync(plain, "utf8"), `${body(1)}${late(1)}${late(2)}`);
+    assert.deepEqual(fs.readdirSync(path.dirname(plain)), [path.basename(plain)]);
+  });
+});
+
+test("written to through an open file after the move: the next night puts the original back, line included", async () => {
+  await withBox(async (box) => {
+    const plain = closed(box, 1);
+    const untouched = closed(box, 2);
+    const open = fs.openSync(plain, "a");
+    assert.equal((await box.night()).packed.files, 2);
+    fs.writeSync(open, late(1));
+    fs.closeSync(open);
+    assert.equal((await box.night()).removed.files, 0, "not before a day has passed");
+    aDayLater(box);
+    const report = await box.night();
+    assert.deepEqual([report.removed.files, report.failures], [1, []]);
+    assert.ok(isPlain(plain) && isPacked(untouched));
+    assert.equal(fs.readFileSync(plain, "utf8"), body(1) + late(1));
+    assert.deepEqual(aDayLater(box), []);
+  });
+});
+
+test("written to by path after the move: the next start, any reader and the next night join both parts", async () => {
+  await withBox(async (box) => {
+    const [started, nightly] = [closed(box, 1), closed(box, 2)];
+    await box.night();
+    for (const [index, plain] of [started, nightly].entries()) {
+      fs.appendFileSync(plain, late(1));
+      const read = await readConversationFile(plain);
+      assert.equal(read?.bytes.toString(), body(index + 1) + late(1));
+    }
+    await openConversation(uuid(1), () => [started]);
+    assert.equal(fs.readFileSync(started, "utf8"), body(1) + late(1));
+    fs.appendFileSync(started, late(2));
+
+    const old = new Date(Date.now() - 9 * DAY);
+    fs.utimesSync(nightly, old, old);
+    assert.ok(rows(await box.night()).some((row) => row.action === "joined"));
+    assert.equal(fs.readFileSync(nightly, "utf8"), body(2) + late(1));
+    aDayLater(box);
+    const report = await box.night();
+    assert.deepEqual(report.failures, []);
+    assert.deepEqual(aDayLater(box), [], "every original went, its bytes are in the conversation");
+    assert.equal(fs.readFileSync(started, "utf8"), body(1) + late(1) + late(2));
+  });
+});
+
+test("an original set aside whose lines nothing else has stays, and the night says so", async () => {
+  await withBox(async (box) => {
+    const plain = closed(box, 1);
+    const open = fs.openSync(plain, "a");
+    await box.night();
+    await openConversation(uuid(1), () => [plain]);
+    fs.writeSync(open, late(1)); // into the old file, while the unpacked one is in use
+    fs.closeSync(open);
+    const [aside] = aDayLater(box);
+    const report = await box.night();
+    assert.equal(report.failures.length, 1);
+    assert.match(report.failures[0].error, /holds lines the conversation does not have/);
+    assert.equal(fs.readFileSync(aside, "utf8"), body(1) + late(1));
+  });
+});
+
+test("a writer at work all through several nights loses no line", async () => {
+  await withBox(async (box) => {
+    const plain = closed(box, 1);
+    const old = `new Date(Date.now() - ${30 * DAY})`; // the writer hides its own traces: the file looks idle
+    const script = `const fs = require("fs"); let n = 0; const f = ${JSON.stringify(plain)};
+      const say = () => { const line = JSON.stringify({ type: "user", uuid: "w" + n, timestamp: new Date().toISOString(), message: { content: "line " + n++ } }) + "\\n";
+        fs.appendFileSync(f, line); try { fs.utimesSync(f, ${old}, ${old}); } catch {} };
+      const go = () => { say(); setTimeout(go, Math.random() * 120); }; go(); process.on("SIGTERM", () => { process.stdout.write(String(n)); process.exit(0); });`;
+    const writer = spawn(process.execPath, ["-e", script], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    let said = "";
+    writer.stdout.on("data", (chunk: Buffer) => {
+      said += chunk.toString();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    let touched = 0;
+    for (let round = 0; round < 300 && touched < 12; round += 1) {
+      const report = await box.night();
+      touched += report.packed.files + rows(report).filter((row) => row.action === "joined").length;
+      for (const { error } of report.failures) {
+        assert.match(error, /holds lines the conversation does not have/);
+      }
+      aDayLater(box);
+    }
+    const gone = new Promise((resolve) => writer.once("close", resolve));
+    writer.kill("SIGTERM");
+    await gone;
+    await openConversation(uuid(1), () => [plain]);
+    await box.night();
+    const all = (await readConversationFile(plain))?.bytes.toString() ?? "";
+    assert.ok(all.startsWith(body(1)));
+    assert.ok(touched >= 12, `packed or joined only ${touched} times under the writer`);
+    // A line that hit the old file in the very moment of a swap is in the original kept for a person.
+    const kept = aDayLater(box).map((file) => fs.readFileSync(file, "utf8"));
+    for (let n = 0; n < Number(said); n += 1) {
+      const times = all.split(`"line ${n}"`).length - 1;
+      const inKept = kept.some((text) => text.includes(`"line ${n}"`));
+      assert.ok(times === 1 || (times === 0 && inKept), `line ${n} of ${said}: ${times} times`);
+    }
+  });
+});
+
+test("who can start it: not an agent's call, not from an agent pod", async () => {
+  const classify = (args: string[]) => {
+    const found = classifyArgv(["sessions", "archive", ...args], { builtInAgents: [] });
+    assert.ok(found.kind === "classified");
+    return found.controlPodOnly;
+  };
+  assert.equal(
+    classify(["--compress", "--apply"]),
+    true,
+    "refused in an agent pod and by atrium's route",
+  );
+  await withBox(async (box) => {
+    const plain = closed(box, 1);
+    // `--ids` is the one form an agent's call may pass on: together with `--compress` it is refused.
+    const args = ["sessions", "archive", "--ids", "x", "--compress", "--apply", "--json"];
+    const got = spawnSync(process.execPath, [CLI, ...args], {
+      encoding: "utf8",
+      env: { ...process.env },
+    });
+    assert.notEqual(got.status, 0);
+    assert.match(got.stdout, /takes no --ids/);
+    const pod = makePod("packer");
+    const home = makeTestHome(box.home, "agent-pod", pod);
+    const kit = { testHome: home, stateHome: home, saDir: makeServiceAccountDir(box.home) };
+    const inPod = spawnSync(
+      process.execPath,
+      [CLI, "sessions", "archive", "--compress", "--apply", "--json"],
+      { encoding: "utf8", env: { ...podEnv(pod, { ...kit, hostname: pod.name }), HOME: home } },
+    );
+    assert.notEqual(inPod.status, 0);
+    assert.match(inPod.stdout + inPod.stderr, /control_pod_only/);
+    assert.ok(isPlain(plain));
   });
 });
 

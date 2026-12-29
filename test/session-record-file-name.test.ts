@@ -514,6 +514,7 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   "cli/queue/lease-removal.ts::sessionLookup": NOT(
     "every name in the hot and archive directories, to map a queue key to a session (residue-only sessions included); it reads no record and its `<id>.json` check only ranks hits",
   ),
+  "session/packed/session-state.ts::readRecordNames": { records: true }, // filtered by isSessionRecordFileName
   "cli/transcripts-dedup.ts::readDirents": { records: true }, // indexRecordFiles filters its entries through the predicate
   "session/persistence/repository.ts::unlinkHardDeletedFiles": NOT(
     "per-id stream-file lookup by id prefix",
@@ -578,6 +579,9 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
   "acp/claude-managed-policy.ts::claudeManagedSettingsFiles": NOT(
     "Claude Code's managed-settings drop-in directory",
   ),
+  "session/packed/conversation-lock.ts::removeStampsOlderThan": NOT("the opened stamps"),
+  "session/packed/pack-select.ts::names": NOT("the transcript folders of Claude and Codex"),
+  "session/packed/pack-state.ts::readKnownOrigins": NOT("the packer's own lists"),
   "session/packed/open-conversation.ts::findCodexConversation": NOT("Codex's own conversations"),
   "session/packed/open-conversation.ts::namesIn": NOT("one day's folder of Codex's conversations"),
   "cli/transcripts-packed.ts::readdirOrEmpty": NOT("the transcript folders of Claude and Codex"),

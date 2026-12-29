@@ -121,7 +121,10 @@ async function unpackOne(file: PackedFile, stamp: boolean): Promise<UnpackRow> {
       }
       return await unpackInPlace(file.plainPath, lock);
     });
-    return { path: file.plainPath, status: outcome === "unpacked" ? "unpacked" : "already-plain" };
+    return {
+      path: file.plainPath,
+      status: outcome === "plain" || outcome === "absent" ? "already-plain" : "unpacked",
+    };
   } catch (error) {
     return { path: file.plainPath, status: "failed", error: (error as Error).message };
   }

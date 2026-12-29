@@ -80,18 +80,17 @@ async function openOnFullDisk(
 export async function unpackAll(plainPaths: string[], lock: HeldLock): Promise<string[]> {
   const unpacked: string[] = [];
   // Asked side by side: a Claude conversation may lie under any of a dozen accounts, on a network disk.
-  const packedOnly = await Promise.all(plainPaths.map(isPackedOnly));
-  for (const plainPath of plainPaths.filter((_, index) => packedOnly[index])) {
-    if ((await unpackInPlace(plainPath, lock)) === "unpacked") {
-      process.stderr.write(`[acpx] unpacked conversation ${plainPath}\n`);
+  const packed = await Promise.all(
+    plainPaths.map(async (plainPath) => await opensAsFile(packedPathFor(plainPath))),
+  );
+  for (const plainPath of plainPaths.filter((_, index) => packed[index])) {
+    const outcome = await unpackInPlace(plainPath, lock);
+    if (outcome === "unpacked" || outcome === "joined") {
+      process.stderr.write(`[acpx] ${outcome} conversation ${plainPath}\n`);
       unpacked.push(plainPath);
     }
   }
   return unpacked;
-}
-
-async function isPackedOnly(plainPath: string): Promise<boolean> {
-  return !(await opensAsFile(plainPath)) && (await opensAsFile(packedPathFor(plainPath)));
 }
 
 /** Where Codex may keep its conversations: the start's own home, and the box's shared store. */
