@@ -2,13 +2,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { acpAdapterKind } from "../acp/agent-command.js";
 import { knownTranscriptConfigDirs } from "../config/subscription-transcript.js";
+import { freeBytesAt } from "../session/archive/compress-sweep.js";
 import { ZST_SUFFIX } from "../session/archive/compressed.js";
 import {
   stampConversationOpened,
   withConversationLock,
 } from "../session/packed/conversation-lock.js";
 import { codexSessionRoots } from "../session/packed/open-conversation.js";
-import { isCodexRolloutName, unpackInPlace } from "../session/packed/packed-file.js";
+import { isCodexRolloutName, packedGrowth, unpackInPlace } from "../session/packed/packed-file.js";
 import { resolveSessionRecord } from "../session/persistence.js";
 import { EXIT_CODES } from "../types.js";
 
@@ -24,20 +25,24 @@ function fail(code: number, message: string): number {
   return code;
 }
 
-type PackedFile = { conversationId: string; plainPath: string };
+type PackedFile = { conversationId: string; plainPath: string; packedPath: string };
 type UnpackRow = { path: string; status: "unpacked" | "already-plain" | "failed"; error?: string };
 
 export async function unpackConversations(params: {
   sessionId: string | undefined;
   all: boolean;
   json: boolean;
+  /** A SEAM, NOT API: the free bytes of the volume a path lies on. */
+  freeBytes?: (dir: string) => Promise<number>;
 }): Promise<number> {
   if (params.all === (params.sessionId !== undefined)) {
     return fail(EXIT_CODES.USAGE, "name one session id, or pass --all");
   }
   const packed = await listPacked();
   if (params.sessionId === undefined) {
-    return await unpackEach(packed, false, params.json);
+    return (
+      (await noRoomFor(packed, params.freeBytes)) ?? (await unpackEach(packed, false, params.json))
+    );
   }
   const ids = await conversationIdsOf(params.sessionId);
   const own = packed.filter((file) => ids.has(file.conversationId));
@@ -47,8 +52,39 @@ export async function unpackConversations(params: {
       `no packed conversation of ${params.sessionId} on this box (already plain, or unknown)`,
     );
   }
-  return await unpackEach(own, true, params.json);
+  return (await noRoomFor(own, params.freeBytes)) ?? (await unpackEach(own, true, params.json));
 }
+
+/** What must still be free afterwards; it also covers the moment when one file lies there in both forms. */
+const RESERVE_BYTES = 2 ** 30;
+
+/**
+ * Before the first file: do all of them fit? Judged by the sizes the packed files state themselves. A
+ * damaged one counts as nothing here; unpacking it fails by name.
+ */
+async function noRoomFor(
+  files: PackedFile[],
+  freeBytes: (dir: string) => Promise<number> = freeBytesAt,
+): Promise<number | undefined> {
+  if (files.length === 0) {
+    return undefined;
+  }
+  let growth = 0;
+  for (const file of files) {
+    growth += await packedGrowth(file.packedPath);
+  }
+  const missing = growth + RESERVE_BYTES - (await freeBytes(path.dirname(files[0].packedPath)));
+  if (missing <= 0) {
+    return undefined;
+  }
+  return fail(
+    EXIT_CODES.ERROR,
+    `not enough room: ${files.length} file(s) need ${gib(growth)} more, and ${gib(RESERVE_BYTES)} must stay ` +
+      `free; ${gib(missing)} are missing. Nothing was changed`,
+  );
+}
+
+const gib = (bytes: number): string => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 
 async function unpackEach(files: PackedFile[], stamp: boolean, json: boolean): Promise<number> {
   let failed = 0;
@@ -130,7 +166,7 @@ async function listPackedCodex(): Promise<PackedFile[]> {
 }
 
 function packedFile(conversationId: string, packedPath: string): PackedFile {
-  return { conversationId, plainPath: packedPath.slice(0, -ZST_SUFFIX.length) };
+  return { conversationId, packedPath, plainPath: packedPath.slice(0, -ZST_SUFFIX.length) };
 }
 
 async function readdirOrEmpty(dir: string, recursive = false): Promise<string[]> {

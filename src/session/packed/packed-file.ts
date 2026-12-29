@@ -7,8 +7,10 @@ import {
   ArchivedFileCorrupt,
   assertZstdAvailable,
   decodeArchiveZst,
+  FOOTER_BYTES,
   fsyncDir,
   isArchivedFileCorrupt,
+  parseFooter,
   permissionBits,
   setMtime,
   sha256Hex,
@@ -77,6 +79,7 @@ export function notUnpacked(packedPath: string, cause: unknown): PackedConversat
 /** Only for a Codex frame that does not state its size. */
 const MAX_UNSTATED_BYTES = 2 ** 30;
 const WINDOW_LOG_MAX = 27;
+const ZSTD_MAGIC = 0xfd2fb528;
 
 /**
  * Codex's form carries no footer. It is valid when it is nothing but complete zstd frames, to the last
@@ -137,6 +140,32 @@ function statedContentSize(data: Buffer): number | undefined {
     return data.readUInt16LE(offset) + 256;
   }
   return flag === 2 ? data.readUInt32LE(offset) : Number(data.readBigUInt64LE(offset));
+}
+
+/** How many bytes more the plain form takes, by what the packed file states; 0 when it states nothing. */
+export async function packedGrowth(packedPath: string): Promise<number> {
+  const handle = await fs.open(packedPath, "r");
+  try {
+    const { size } = await handle.stat();
+    const codex = isCodexRolloutName(path.basename(packedPath));
+    const bytes = Buffer.alloc(FOOTER_BYTES);
+    await handle.read(bytes, 0, FOOTER_BYTES, codex ? 0 : Math.max(0, size - FOOTER_BYTES));
+    return Math.max(0, (codex ? headerSize(bytes) : footerSize(bytes, packedPath)) - size);
+  } finally {
+    await handle.close();
+  }
+}
+
+function footerSize(footer: Buffer, packedPath: string): number {
+  try {
+    return parseFooter(footer, packedPath).logicalBytes;
+  } catch {
+    return 0;
+  }
+}
+
+function headerSize(header: Buffer): number {
+  return header.readUInt32LE(0) === ZSTD_MAGIC ? (statedContentSize(header) ?? 0) : 0;
 }
 
 function decodePacked(data: Buffer, packedPath: string): Buffer {

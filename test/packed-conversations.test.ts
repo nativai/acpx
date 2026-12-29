@@ -12,11 +12,13 @@ import zlib from "node:zlib";
 import { locateClaudeForkSourceTranscript } from "../src/acp/claude-fork-index.js";
 import { AcpClient } from "../src/acp/client.js";
 import { runTranscriptsDedup } from "../src/cli/transcripts-dedup.js";
+import { unpackConversations } from "../src/cli/transcripts-packed.js";
 import {
   ensureTranscriptAtConfigDir,
   transcriptJsonlPath,
 } from "../src/config/subscription-transcript.js";
 import { reapLeftBehindTranscripts } from "../src/config/transcript-reap.js";
+import { classifyArgv, classifyCall } from "../src/pod/command-classes.js";
 import {
   decodeArchiveZst,
   encodeArchiveZst,
@@ -550,6 +552,57 @@ test("acpx transcripts cat runs in the agent pod it is called in, in both spelli
     });
     assert.notEqual(unpack.status, 0);
     assert.ok(!fs.existsSync(plain));
+  });
+});
+
+test("a call that is passed on: `cat` never runs away from its caller, `unpack --all` only on the control pod", async () => {
+  // atrium's `/api/acpx/call` lets through `create`, `control-store` and calls about a session's owner, by
+  // the class this module gives it (acpx-ui `server/acpxCall/passThrough.ts`), and refuses `controlPodOnly`.
+  const cat = await classifyCall(["transcripts", "cat", "/etc/x.jsonl"]);
+  assert.equal(cat.kind === "classified" && cat.class, "local");
+  const one = classifyArgv(["transcripts", "unpack", ID], { builtInAgents: [] });
+  const all = classifyArgv(["transcripts", "unpack", "--all"], { builtInAgents: [] });
+  assert.ok(one.kind === "classified" && all.kind === "classified");
+  assert.deepEqual([one.class, one.controlPodOnly], ["control-store", false]);
+  assert.deepEqual([all.class, all.controlPodOnly], ["control-store", true]);
+});
+
+test("unpack refuses before the first file when not everything fits, and says how much is missing", async () => {
+  await withBox(async (box) => {
+    const big = TALK.repeat(5000);
+    putPacked(box.plain("subA"), big);
+    put(`${codexPath(box)}.zst`, codexFrame(big));
+    const growth = ["subA"].reduce(
+      (sum, sub) => sum + Buffer.byteLength(big) - fs.statSync(`${box.plain(sub)}.zst`).size,
+      Buffer.byteLength(big) - fs.statSync(`${codexPath(box)}.zst`).size,
+    );
+    const said: string[] = [];
+    const run = async (params: { sessionId?: string; free: number }) => {
+      mock.method(process.stderr, "write", (line: string) => said.push(line) > 0);
+      mock.method(process.stdout, "write", () => true);
+      const { sessionId, free } = params;
+      const all = sessionId === undefined;
+      const code = await unpackConversations({
+        sessionId,
+        all,
+        json: true,
+        freeBytes: async () => free,
+      });
+      mock.restoreAll();
+      return code;
+    };
+    const reserve = 2 ** 30;
+    assert.equal(await run({ free: reserve + growth - 1 }), 1);
+    assert.match(
+      said.join(""),
+      /not enough room: 2 file\(s\) need .* are missing\. Nothing was changed/,
+    );
+    assert.ok(!fs.existsSync(box.plain("subA")) && !fs.existsSync(codexPath(box)));
+    assert.equal(await run({ sessionId: ID, free: reserve }), 1);
+    assert.ok(!fs.existsSync(box.plain("subA")));
+    assert.equal(await run({ free: reserve + growth }), 0);
+    assert.equal(text(box.plain("subA")), big);
+    assert.equal(text(codexPath(box)), big);
   });
 });
 

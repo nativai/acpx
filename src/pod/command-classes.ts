@@ -75,9 +75,10 @@ export type CommandEntry = {
   /**
    * Control-pod maintenance — refuses in an agent pod (`control_pod_only`, A-7). `{ unless }`: only
    * the invocations WITHOUT that flag are maintenance (`sessions archive --ids` archives named
-   * sessions and is passed through — stream HoD ruling Q, 2026-11-21).
+   * sessions and is passed through — stream HoD ruling Q, 2026-11-21). `{ when }`: only the invocations WITH
+   * that flag (`transcripts unpack --all` unpacks a whole box; one session's is passed through).
    */
-  readonly controlPodOnly?: true | { readonly unless: string };
+  readonly controlPodOnly?: true | { readonly unless: string } | { readonly when: string };
   /**
    * The command only READS, or sets a value to what it already says, so running it AGAIN is harmless — the
    * advice after `CALL_HOME outcome=unknown` says so instead of "may apply twice" (brick 20d6bce2 F-13).
@@ -299,7 +300,9 @@ export const COMMAND_TABLE: Readonly<Record<string, CommandEntry>> = {
   },
   "transcripts unpack": {
     class: "control-store",
-    reason: "puts packed conversations back box-wide",
+    reason: "puts one session's packed conversation back",
+    // It can bring back tens of GiB: an operator's step in a shell of the control pod (brick 234fb6c8).
+    controlPodOnly: { when: "--all" },
   },
   "transcripts restore": {
     class: "control-store",
@@ -838,7 +841,10 @@ function scanHas(scan: Scan, flag: string): boolean {
 
 function isControlPodOnly(entry: CommandEntry, scan: Scan): boolean {
   const rule = entry.controlPodOnly;
-  return rule === true || (rule !== undefined && !scanHas(scan, rule.unless));
+  if (rule === undefined || rule === true) {
+    return rule === true;
+  }
+  return "when" in rule ? scanHas(scan, rule.when) : !scanHas(scan, rule.unless);
 }
 
 function finish(walk: Walk, output: OutputMode, argvLength: number): Classification {
