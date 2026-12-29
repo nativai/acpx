@@ -39,6 +39,7 @@ import {
 import { isDetachedArchiveDir } from "../session/archive/paths.js";
 import { resolveBoundaries, type ArchivePlan } from "../session/archive/retention.js";
 import { catArchivedFile, thawArchivedSession, thawErrorJson } from "../session/archive/thaw.js";
+import { packOldConversations, type PackReport } from "../session/packed/nightly-pack.js";
 import { sessionBaseDir } from "../session/persistence/repository.js";
 import { seatArchiveReportLines } from "../session/persistence/seat-archive.js";
 import type { ResolvedAcpxConfig } from "./config.js";
@@ -993,8 +994,24 @@ async function runCompressVerb(
     }
     throw error;
   }
+  if (flags.limit === undefined && flags.initialize !== true) {
+    // brick 234fb6c8: the night's last step, whatever the archive's own outcome — they share nothing but
+    // the process. An operator's `--limit` or `--initialize` pass is about the archive alone.
+    result.packing = await packOldConversations({ folders: context, apply: flags.apply === true });
+  }
   writeSweepResult(result, flags);
-  return sweepExitCode(result);
+  return compressExitCode(result);
+}
+
+function compressExitCode(result: CompressRunResult): number {
+  const code = sweepExitCode(result);
+  return code === ARCHIVE_EXIT_OK && result.packing && packingNeedsALook(result.packing)
+    ? ARCHIVE_EXIT_PROBLEMS
+    : code;
+}
+
+function packingNeedsALook(packing: PackReport): boolean {
+  return packing.outcome === "failed" || packing.failures.length > 0;
 }
 
 async function runDecompressVerb(
@@ -1045,6 +1062,20 @@ function writeSweepResult(
   process.stdout.write(`${sweepTextLines(result).join("\n")}\n`);
 }
 
+function packingTextLines(packing: PackReport): string[] {
+  const { claude, codex } = packing.eligible;
+  const leftOut = Object.entries(packing.leftOut).map(([why, count]) => `${why} ${count}`);
+  return [
+    `  conversations [${packing.outcome}${packing.ended ? `, ended: ${packing.ended}` : ""}]: ` +
+      `idle Claude ${claude.files} / ${formatBytes(claude.bytes)}, Codex ${codex.files} / ${formatBytes(codex.bytes)}; ` +
+      `packed ${packing.packed.files} files, ${formatBytes(packing.packed.bytes)} -> ${formatBytes(packing.packed.packedBytes)}`,
+    `    left out: ${leftOut.join(" · ") || "none"}`,
+    ...(packing.list ? [`    list: ${packing.list}`] : []),
+    ...packing.failures.map(({ path: file, error }) => `    FAILED ${file}: ${error}`),
+    ...(packing.error ? [`    FAILED: ${packing.error}`] : []),
+  ];
+}
+
 function sweepTextLines(result: CompressRunResult | DecompressRunResult): string[] {
   const lines = [
     `[${result.outcome.toUpperCase()}] ${result.action} wave ${result.wave}`,
@@ -1059,6 +1090,9 @@ function sweepTextLines(result: CompressRunResult | DecompressRunResult): string
       lines.push(
         `  estimate: ratio ${result.estimate.ratio.toFixed(3)} -> ~${formatBytes(result.estimate.projectedZstBytes)} on disk`,
       );
+    }
+    if (result.packing) {
+      lines.push(...packingTextLines(result.packing));
     }
     lines.push(
       `  skipped ${result.skipped.length} · aborted ${result.aborted.length} · resolved ${result.resolved.length}`,

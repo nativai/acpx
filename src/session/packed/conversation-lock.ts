@@ -103,3 +103,38 @@ export async function conversationOpenedAtMs(conversationId: string): Promise<nu
     throw error;
   }
 }
+
+/** The packer's: the conversation is packed, its last opening no longer matters. Holding the lock. */
+export async function removeOpenedStamp(conversationId: string): Promise<void> {
+  await fs.rm(openedStampPath(conversationId), { force: true });
+}
+
+/**
+ * A stamp older than the longest idle time says nothing any more. ⚠️ Each goes under its conversation's
+ * lock and only if it is still old there: a start may renew it at this very moment.
+ */
+export async function removeStampsOlderThan(ageMs: number, nowMs: number): Promise<void> {
+  const dir = openedStampDir();
+  for (const name of await fs.readdir(dir).catch((): string[] => [])) {
+    const file = path.join(dir, name);
+    const info = await fs.stat(file).catch(() => undefined);
+    if (!info || nowMs - info.mtimeMs <= ageMs) {
+      continue;
+    }
+    const conversationId = (await fs.readFile(file, "utf8")).trim();
+    try {
+      await withConversationLock(
+        conversationId,
+        async () => {
+          const openedAt = await conversationOpenedAtMs(conversationId);
+          if (openedAt !== undefined && nowMs - openedAt > ageMs) {
+            await removeOpenedStamp(conversationId);
+          }
+        },
+        0,
+      );
+    } catch {
+      // in use right now: the next night looks again
+    }
+  }
+}

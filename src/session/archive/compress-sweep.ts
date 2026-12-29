@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { assertBoxWideWriteAllowed } from "../../pod/foreign-write-guard.js";
 import { uniqueTempPath } from "../../temp-name.js";
+import type { PackReport } from "../packed/nightly-pack.js";
 import {
   acquireIdentityFileLock,
   releaseIdentityFileLock,
@@ -154,6 +155,8 @@ export type CompressRunResult = {
   freeBytes: number | null;
   warnings: string[];
   error?: { code: string; message: string };
+  /** brick 234fb6c8: what the same night did with old conversations of Claude and Codex. */
+  packing?: PackReport;
 };
 
 export type ReaderProbe = () => Promise<{ ok: true } | { ok: false; detail: string }>;

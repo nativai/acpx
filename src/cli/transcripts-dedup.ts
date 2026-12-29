@@ -1058,7 +1058,7 @@ type PrefixSource =
   | { kind: "file"; path: string }
   | { kind: "rebuilt"; bytes: Buffer; from: string };
 
-type SessionFileIndex = { copies: string[]; tailFiles: string[] };
+type SessionFileIndex = { copies: string[]; tailFiles: string[]; packed: string[] };
 
 export async function restoreExitTail(
   tailFile: string,
@@ -1078,9 +1078,12 @@ export async function restoreExitTail(
   const index = await indexSessionFiles(header, tailFile, resolveHomes(options));
   const source = await findPrefixSource(header, index, new Set([path.resolve(tailFile)]));
   if (!source) {
+    const packed = index.packed.length > 0;
     throw new TranscriptRestoreError(
       "witness-not-found",
-      `no copy of ${header.session_id} holds the ${header.prefix_bytes}-byte prefix (witness-not-found)`,
+      packed
+        ? `${index.packed[0]} is packed: run \`acpx transcripts unpack ${header.session_id}\` first (witness-not-found)`
+        : `no copy of ${header.session_id} holds the ${header.prefix_bytes}-byte prefix (witness-not-found)`,
     );
   }
   await writeRestored(target, source, header, tail);
@@ -1098,13 +1101,15 @@ async function indexSessionFiles(
   tailFile: string,
   homes: Homes,
 ): Promise<SessionFileIndex> {
-  const scan = await scanTranscriptRoots(await transcriptRoots(homes));
-  const files = scan.sessions.get(header.session_id);
+  const files = filesFor(
+    await scanTranscriptRoots(await transcriptRoots(homes)),
+    header.session_id,
+  );
   const copies = new Set<string>([header.witness_path]);
-  for (const copy of files?.copies ?? []) {
+  for (const copy of files.copies) {
     copies.add(copy.path);
   }
-  const tailFiles = new Set<string>(files?.tailFiles ?? []);
+  const tailFiles = new Set<string>(files.tailFiles);
   // The tail file's own dir, even outside the scanned roots.
   for (const dirent of await readDirents(path.dirname(tailFile))) {
     collectSiblingFile(
@@ -1115,7 +1120,11 @@ async function indexSessionFiles(
       tailFiles,
     );
   }
-  return { copies: [...copies], tailFiles: [...tailFiles].map((file) => path.resolve(file)) };
+  return {
+    copies: [...copies],
+    tailFiles: [...tailFiles].map((file) => path.resolve(file)),
+    packed: files.packed,
+  };
 }
 
 function collectSiblingFile(

@@ -22,6 +22,7 @@ import { classifyArgv, classifyCall } from "../src/pod/command-classes.js";
 import {
   decodeArchiveZst,
   encodeArchiveZst,
+  sha256Hex,
   zstdFrameLength,
 } from "../src/session/archive/compressed.js";
 import { readLastServedModel } from "../src/session/model-floor.js";
@@ -497,6 +498,36 @@ test("readers that do not read a packed file say that they met one", async () =>
     await refuseUnresumableConversation(resume);
     fs.rmSync(`${box.plain("subA")}.zst`);
     await assert.rejects(refuseUnresumableConversation(resume), /no such conversation/);
+  });
+});
+
+test("transcripts restore names a packed witness instead of calling it missing", async () => {
+  await withBox(async (box) => {
+    const plain = box.plain("subA");
+    putPacked(plain);
+    const tail = plain.replace(".jsonl", ".exit-tail-2026-11-01T00-00-00.000Z.acpx");
+    const sum = "0".repeat(64);
+    const header = {
+      acpx_exit_tail: 1,
+      session_id: ID,
+      original_path: box.plain("subB"),
+      original_sha256: sum,
+      original_size: TALK.length + 1,
+      original_mtime_ms: OLD.getTime(),
+      prefix_bytes: TALK.length,
+      prefix_sha256: sum,
+      tail_bytes: 1,
+      tail_sha256: sha256Hex(Buffer.from("x")),
+      witness_path: plain,
+      witness_size: TALK.length,
+      reduced_at: OLD.toISOString(),
+      reduced_by: "owner-exit",
+      acpx_version: "0",
+    };
+    put(tail, `${JSON.stringify(header)}\nx`);
+    const got = cli(["transcripts", "restore", tail]);
+    assert.equal(got.status, 1);
+    assert.match(got.stderr, /is packed: run `acpx transcripts unpack/);
   });
 });
 

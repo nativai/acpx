@@ -168,7 +168,7 @@ function headerSize(header: Buffer): number {
   return header.readUInt32LE(0) === ZSTD_MAGIC ? (statedContentSize(header) ?? 0) : 0;
 }
 
-function decodePacked(data: Buffer, packedPath: string): Buffer {
+export function decodePacked(data: Buffer, packedPath: string): Buffer {
   assertZstdAvailable();
   try {
     return isCodexRolloutName(path.basename(packedPath))
@@ -179,13 +179,13 @@ function decodePacked(data: Buffer, packedPath: string): Buffer {
   }
 }
 
-type OpenedFile = { bytes: Buffer; mtimeMs: number; mode: number };
+export type OpenedFile = { bytes: Buffer; mtimeMs: number; mode: number };
 
 /**
  * Undefined only when the file is not there. ⚠️ OPENED, NEVER `stat`ED FIRST: on the shared NFS volume a
  * stat may answer from this client's cache for a second after another pod replaced the file.
  */
-async function openAndRead(file: string): Promise<OpenedFile | undefined> {
+export async function openAndRead(file: string): Promise<OpenedFile | undefined> {
   let handle: fs.FileHandle;
   try {
     handle = await fs.open(file, "r");
