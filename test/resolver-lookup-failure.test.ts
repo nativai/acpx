@@ -3,7 +3,8 @@
 // committed negative: an existing record made unreadable by a non-ENOENT error raises `SessionLookupError`, never
 // `SessionNotFoundError`. Two faults, both of which hold whether or not the suite runs as root (chmod would not bite
 // for root):
-//   EISDIR  a DIRECTORY at the file's path — for paths the resolver reads by NAME (the direct path, the logs, the archive);
+//   EISDIR  a DIRECTORY at the file's path — for paths the resolver reads by NAME (the direct path and the logs; the
+//           archive opens only regular files, so there the same fault is refused as "is a link or no regular file");
 //   EIO     an injected `fs.readFile` failure on that one path — for the index leg. ⚠️ DO NOT "simplify" the index rows to
 //           the directory fault: the index enumerates regular files only (`listSessionRecordFiles`), so a directory at a
 //           record's path reads as a DELETED record, its entry is dropped, and the row goes red with or without the fix.
@@ -242,7 +243,11 @@ for (const form of ["plain", "zst"] as const) {
         await fs.writeFile(log, "");
       }
       await makeUnreadable(log);
-      assertLookupFailure(await failureOf(() => resolveSessionRecord(id)), log);
+      assertLookupFailure(
+        await failureOf(() => resolveSessionRecord(id)),
+        log,
+        /is a link or no regular file/,
+      );
     });
   });
 }

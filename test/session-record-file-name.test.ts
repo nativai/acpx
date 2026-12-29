@@ -588,8 +588,8 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
     "nothing: it opens a folder so that NFS asks again",
   ),
   "session/packed/open-conversation.ts::findCodexConversation": NOT("Codex's own conversations"),
-  "session/packed/own-files.ts::hasOnlyOwnNames": NOT(
-    "one transcript folder, for a file's second name",
+  "session/packed/own-files.ts::namesStartingWith": NOT(
+    "a transcript folder or the archive's staging folder, for a file's second names",
   ),
   "session/packed/open-conversation.ts::namesIn": NOT("one day's folder of Codex's conversations"),
   "cli/transcripts-packed.ts::readdirOrEmpty": NOT("the transcript folders of Claude and Codex"),
