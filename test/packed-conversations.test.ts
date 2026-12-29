@@ -579,7 +579,6 @@ test("unpack refuses before the first file when not everything fits, and says ho
     const said: string[] = [];
     const run = async (params: { sessionId?: string; free: number }) => {
       mock.method(process.stderr, "write", (line: string) => said.push(line) > 0);
-      mock.method(process.stdout, "write", () => true);
       const { sessionId, free } = params;
       const all = sessionId === undefined;
       const code = await unpackConversations({
@@ -587,6 +586,7 @@ test("unpack refuses before the first file when not everything fits, and says ho
         all,
         json: true,
         freeBytes: async () => free,
+        print: () => {},
       });
       mock.restoreAll();
       return code;

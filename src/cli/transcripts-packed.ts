@@ -34,14 +34,19 @@ export async function unpackConversations(params: {
   json: boolean;
   /** A SEAM, NOT API: the free bytes of the volume a path lies on. */
   freeBytes?: (dir: string) => Promise<number>;
+  /** A SEAM, NOT API: where the rows go. */
+  print?: (text: string) => void;
 }): Promise<number> {
+  const print = params.print ?? ((text: string) => void process.stdout.write(text));
+  const printRow = (row: UnpackRow) =>
+    print(params.json ? `${JSON.stringify(row)}\n` : rowText(row));
   if (params.all === (params.sessionId !== undefined)) {
     return fail(EXIT_CODES.USAGE, "name one session id, or pass --all");
   }
   const packed = await listPacked();
   if (params.sessionId === undefined) {
     return (
-      (await noRoomFor(packed, params.freeBytes)) ?? (await unpackEach(packed, false, params.json))
+      (await noRoomFor(packed, params.freeBytes)) ?? (await unpackEach(packed, false, printRow))
     );
   }
   const ids = await conversationIdsOf(params.sessionId);
@@ -52,7 +57,7 @@ export async function unpackConversations(params: {
       `no packed conversation of ${params.sessionId} on this box (already plain, or unknown)`,
     );
   }
-  return (await noRoomFor(own, params.freeBytes)) ?? (await unpackEach(own, true, params.json));
+  return (await noRoomFor(own, params.freeBytes)) ?? (await unpackEach(own, true, printRow));
 }
 
 /** What must still be free afterwards; it also covers the moment when one file lies there in both forms. */
@@ -86,12 +91,16 @@ async function noRoomFor(
 
 const gib = (bytes: number): string => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 
-async function unpackEach(files: PackedFile[], stamp: boolean, json: boolean): Promise<number> {
+async function unpackEach(
+  files: PackedFile[],
+  stamp: boolean,
+  printRow: (row: UnpackRow) => void,
+): Promise<number> {
   let failed = 0;
   for (const file of files) {
     const row = await unpackOne(file, stamp);
     failed += row.status === "failed" ? 1 : 0;
-    process.stdout.write(json ? `${JSON.stringify(row)}\n` : rowText(row));
+    printRow(row);
   }
   process.stderr.write(
     `acpx transcripts unpack: ${files.length - failed} done, ${failed} failed\n`,
