@@ -79,17 +79,35 @@ const MAX_UNSTATED_BYTES = 2 ** 30;
 const WINDOW_LOG_MAX = 27;
 
 /**
- * Codex's form carries no footer: it is valid when the file is EXACTLY one zstd frame, it decodes to the
- * size the frame states, and — a frame may come without a checksum — every line is JSON.
+ * Codex's form carries no footer. It is valid when it is nothing but complete zstd frames, to the last
+ * byte, and each unpacks to the size it states; a frame's own checksum, where it has one, is checked by
+ * the decoder.
+ *
+ * ⚠️ TWO "STRICTER" RULES THAT REFUSE INTACT CONVERSATIONS (6 of 2,236 on devbox, 2026-12-29): "exactly
+ * one frame" — Node appends an empty second one when its output ends on a 16 KiB boundary — and "every
+ * line is JSON" — some lines were never valid. ⚠️ And decode frame by frame: Node's decoder stops after
+ * the first one without an error.
  */
 export function decodeCodexZst(data: Buffer, file: string): Buffer {
-  if (zstdFrameLength(data) !== data.length) {
-    throw new ArchivedFileCorrupt(file, "frame", "not exactly one complete zstd frame");
-  }
-  const stated = statedContentSize(data);
+  const parts: Buffer[] = [];
+  let rest = data;
+  do {
+    const length = zstdFrameLength(rest);
+    if (length === undefined) {
+      const at = data.length - rest.length;
+      throw new ArchivedFileCorrupt(file, "frame", `no complete zstd frame at byte ${at}`);
+    }
+    parts.push(decodeFrame(rest.subarray(0, length), file));
+    rest = rest.subarray(length);
+  } while (rest.length > 0);
+  return parts.length === 1 ? parts[0] : Buffer.concat(parts);
+}
+
+function decodeFrame(frame: Buffer, file: string): Buffer {
+  const stated = statedContentSize(frame);
   let decoded: Buffer;
   try {
-    decoded = zlib.zstdDecompressSync(data, {
+    decoded = zlib.zstdDecompressSync(frame, {
       params: { [zlib.constants.ZSTD_d_windowLogMax]: WINDOW_LOG_MAX },
       maxOutputLength: Math.max(1, stated ?? MAX_UNSTATED_BYTES),
     });
@@ -102,9 +120,6 @@ export function decodeCodexZst(data: Buffer, file: string): Buffer {
       "size",
       `decoded ${decoded.length}, frame states ${stated}`,
     );
-  }
-  if (((data[4] >> 2) & 1) === 0) {
-    assertEveryLineIsJson(decoded, file);
   }
   return decoded;
 }
@@ -122,22 +137,6 @@ function statedContentSize(data: Buffer): number | undefined {
     return data.readUInt16LE(offset) + 256;
   }
   return flag === 2 ? data.readUInt32LE(offset) : Number(data.readBigUInt64LE(offset));
-}
-
-function assertEveryLineIsJson(decoded: Buffer, file: string): void {
-  let start = 0;
-  while (start < decoded.length) {
-    const newline = decoded.indexOf(0x0a, start);
-    const end = newline === -1 ? decoded.length : newline;
-    if (end > start) {
-      try {
-        JSON.parse(decoded.toString("utf8", start, end));
-      } catch {
-        throw new ArchivedFileCorrupt(file, "hash", `the line at byte ${start} is not JSON`);
-      }
-    }
-    start = end + 1;
-  }
 }
 
 function decodePacked(data: Buffer, packedPath: string): Buffer {

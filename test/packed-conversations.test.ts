@@ -1,6 +1,7 @@
 import "./install-owner-reaper.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -16,7 +17,11 @@ import {
   transcriptJsonlPath,
 } from "../src/config/subscription-transcript.js";
 import { reapLeftBehindTranscripts } from "../src/config/transcript-reap.js";
-import { encodeArchiveZst } from "../src/session/archive/compressed.js";
+import {
+  decodeArchiveZst,
+  encodeArchiveZst,
+  zstdFrameLength,
+} from "../src/session/archive/compressed.js";
 import { readLastServedModel } from "../src/session/model-floor.js";
 import {
   conversationLockPath,
@@ -24,7 +29,7 @@ import {
   withConversationLock,
 } from "../src/session/packed/conversation-lock.js";
 import { openConversation } from "../src/session/packed/open-conversation.js";
-import { readConversationFile } from "../src/session/packed/packed-file.js";
+import { decodeCodexZst, readConversationFile } from "../src/session/packed/packed-file.js";
 import { sweepOwnPodLocks } from "../src/session/persistence/identity-file-lock.js";
 import { refuseUnresumableConversation } from "../src/session/resume-precheck.js";
 import type { SessionRecord } from "../src/types.js";
@@ -150,15 +155,31 @@ test("a damaged packed file is a clear refusal with the way out, and nothing on 
   await withBox(async (box) => {
     const claude = encodeArchiveZst(Buffer.from(TALK));
     const codex = codexFrame(TALK);
+    const codexChecked = zlib.zstdCompressSync(Buffer.from(TALK), {
+      params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 },
+    });
     const cases: Array<[string, string, Buffer]> = [
       ["claude, cut short", box.plain("subA"), claude.subarray(0, -20)],
       ["claude, a changed byte", box.plain("subA"), flip(claude, 30)],
       ["claude, no footer", box.plain("subA"), codex],
       ["claude, empty", box.plain("subA"), Buffer.alloc(0)],
       ["codex, cut short", codexPath(box), codex.subarray(0, -5)],
-      ["codex, two frames", codexPath(box), Buffer.concat([codex, codex])],
+      [
+        "codex, something after the frame",
+        codexPath(box),
+        Buffer.concat([codex, Buffer.from("x")]),
+      ],
+      [
+        "codex, a second frame cut short",
+        codexPath(box),
+        Buffer.concat([codex, codex.subarray(0, -5)]),
+      ],
+      [
+        "codex with a checksum, a changed byte",
+        codexPath(box),
+        flip(codexChecked, codexChecked.length - 2),
+      ],
       ["codex, empty", codexPath(box), Buffer.alloc(0)],
-      ["codex, not a conversation", codexPath(box), codexFrame('{"a":1}\n{"b":')],
     ];
     for (const [name, plain, bytes] of cases) {
       const packed = put(`${plain}.zst`, bytes);
@@ -175,6 +196,23 @@ test("a damaged packed file is a clear refusal with the way out, and nothing on 
       fs.rmSync(packed);
     }
   });
+});
+
+test("codex: an empty second frame, further frames, and lines that never were JSON are read in full", async () => {
+  // Node's own output on a 16 KiB boundary: random bytes stay as long as they are, so one length hits it.
+  const boundary = Array.from({ length: 64 }, (_, less) => randomBytes(16_384 * 5 - less))
+    .map((bytes) => ({ bytes, packed: zlib.zstdCompressSync(bytes) }))
+    .find(({ packed }) => (zstdFrameLength(packed) ?? 0) < packed.length);
+  assert.ok(boundary, "no text whose frame ends on the boundary: this row tests nothing");
+  assert.equal(zstdFrameLength(boundary.packed), 16_384 * 5);
+  assert.ok(decodeCodexZst(boundary.packed, "x").equals(boundary.bytes));
+
+  const odd = `${TALK}{"cut":\nno json at all\n`;
+  assert.equal(decodeCodexZst(codexFrame(odd), "x").toString(), odd);
+  const two = Buffer.concat([codexFrame(odd), codexFrame(TALK)]);
+  assert.equal(decodeCodexZst(two, "x").toString(), odd + TALK);
+  // Claude's form cannot come out with a second frame: test/archive-compressed.test.ts "one frame at k × 16 KiB".
+  assert.ok(decodeArchiveZst(encodeArchiveZst(boundary.bytes), "x").equals(boundary.bytes));
 });
 
 // ─── account change and fork ───────────────────────────────────────────────────────────────────────
