@@ -767,3 +767,29 @@ test("acpx transcripts unpack: one conversation, or all; a damaged one is named 
     assert.equal(Math.round(fs.statSync(codexPath(box)).mtimeMs), OLD.getTime());
   });
 });
+
+// Independent test, brick 234fb6c8 (VERIFICATION-1.md, section 5): `--all` is the way back for a whole box,
+// so one entry that cannot be looked at must not stop it. Red on f3401d55: a raw ENOENT, nothing unpacked.
+test("unpack --all: a packed file that is gone before the check for room stops nobody else", async () => {
+  await withBox(async (box) => {
+    const { unpackConversations } = await import("../src/cli/transcripts-packed.js");
+    const good = [ID, "0a1b2c3d-1111-4222-8333-444455557777"].map((id) => box.plain("subA", id));
+    good.forEach((plain) => putPacked(plain));
+    // Listed by name, not there when opened: what a file looks like that a start has just put back.
+    fs.symlinkSync(
+      path.join(box.home, "gone"),
+      `${box.plain("subA", "0a1b2c3d-1111-4222-8333-000000000000")}.zst`,
+    );
+    const code = await unpackConversations({
+      sessionId: undefined,
+      all: true,
+      json: true,
+      freeBytes: async () => 2 ** 40,
+      print: () => {},
+    });
+    assert.ok(code === 0 || code === 1, `exit ${code}`);
+    for (const plain of good) {
+      assert.equal(text(plain), TALK);
+    }
+  });
+});
