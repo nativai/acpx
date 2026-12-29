@@ -5,6 +5,7 @@ import { locatePiSessionTranscript } from "../acp/harness-config-dir.js";
 import {
   knownTranscriptConfigDirs,
   resolveExistingTranscriptPath,
+  resolvePackedTranscriptPath,
 } from "../config/subscription-transcript.js";
 import { AcpxOperationalError } from "../errors.js";
 import { sessionBaseDir, sessionRecordFileName } from "./persistence.js";
@@ -65,7 +66,10 @@ function resumeNotFoundError(resumeSessionId: string, cwd: string): AcpxOperatio
 
 async function claudeTranscriptExists(cwd: string, acpSessionId: string): Promise<boolean> {
   for (const configDir of knownTranscriptConfigDirs()) {
-    if (await resolveExistingTranscriptPath(configDir, cwd, acpSessionId)) {
+    if (
+      (await resolveExistingTranscriptPath(configDir, cwd, acpSessionId)) ||
+      (await resolvePackedTranscriptPath(configDir, cwd, acpSessionId)) // unpacked by the start itself
+    ) {
       return true;
     }
   }

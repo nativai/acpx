@@ -293,6 +293,14 @@ export const COMMAND_TABLE: Readonly<Record<string, CommandEntry>> = {
     class: "control-store",
     reason: "rewrites transcript copies across subscriptions",
   },
+  "transcripts cat": {
+    class: "local",
+    reason: "reads one conversation file where it is called, in an agent pod too",
+  },
+  "transcripts unpack": {
+    class: "control-store",
+    reason: "puts packed conversations back box-wide",
+  },
   "transcripts restore": {
     class: "control-store",
     reason: "rewrites a transcript copy",

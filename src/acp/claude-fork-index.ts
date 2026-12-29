@@ -3,10 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  claudeTranscriptPaths,
   selectFreshestTranscript,
   transcriptJsonlPath,
 } from "../config/subscription-transcript.js";
 import { chooseSubscriptionConfigDir, loadSubscriptionRegistry } from "../config/subscriptions.js";
+import { openConversation } from "../session/packed/open-conversation.js";
 import { splitCommandLine } from "./client-process.js";
 
 export type ClaudeJsonlRecord = {
@@ -180,6 +182,11 @@ export async function locateClaudeForkSourceTranscript(
   cwd: string,
   acpSessionId: string,
 ): Promise<string | undefined> {
+  // brick 234fb6c8: a packed source is put back first, so the choice among several accounts' copies, and
+  // everything that reads the returned path afterwards, meets plain files only.
+  await openConversation(acpSessionId, () =>
+    claudeTranscriptPaths({ cwd, acpSessionId }, configDir),
+  );
   const { best } = await selectFreshestTranscript({ cwd, acpSessionId }, configDir);
   return best?.jsonlPath;
 }

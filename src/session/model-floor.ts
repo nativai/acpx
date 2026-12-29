@@ -3,6 +3,7 @@ import { isClaudeAcpAgentCommand } from "../acp/agent-command.js";
 import {
   activeTranscriptConfigDir,
   resolveExistingTranscriptPath,
+  resolvePackedTranscriptPath,
 } from "../config/subscription-transcript.js";
 import { SYNTHETIC_ASSISTANT_MODEL } from "../models/claude-advertised-label.js";
 import { harnessNativeModels } from "../models/harness-models.js";
@@ -290,6 +291,16 @@ export async function readLastServedModel(record: SessionRecord): Promise<string
   }
   const resolved = await resolveExistingTranscriptPath(configDir, record.cwd, record.acpSessionId);
   if (!resolved) {
+    const packed = await resolvePackedTranscriptPath(
+      configDir,
+      record.cwd,
+      record.acpSessionId,
+    ).catch(() => undefined);
+    if (packed) {
+      process.stderr.write(
+        `[acpx] served model not read: the conversation is packed (${packed})\n`,
+      );
+    }
     return undefined;
   }
   return await readLastAssistantModelFromJsonl(resolved.path);

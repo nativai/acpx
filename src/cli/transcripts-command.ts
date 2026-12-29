@@ -92,7 +92,8 @@ export function registerTranscriptsCommand(parent: Command, config: ResolvedAcpx
     .command("transcripts")
     .description(
       "Claude transcript copies across subscriptions: remove proven duplicates (dedup), " +
-        "rebuild a copy reduced to an exit-tail file (restore).",
+        "rebuild a copy reduced to an exit-tail file (restore). Packed conversations of Claude and " +
+        "Codex: read one (cat), put them back (unpack).",
     );
 
   transcripts
@@ -112,6 +113,42 @@ export function registerTranscriptsCommand(parent: Command, config: ResolvedAcpx
     .option("--format <fmt>", "Output format: text, json, quiet", parseOutputFormat)
     .action(async function (this: Command, flags: DedupFlags) {
       await handleDedup(flags, this, config);
+    });
+
+  transcripts
+    .command("cat")
+    .description(
+      "Write one conversation file's bytes to stdout, plain (.jsonl) or packed (.jsonl.zst): given " +
+        "either name, the form that is there is read, the plain one first. Changes nothing. Exit 0 only " +
+        "when every byte was checked; 1 unreadable or damaged, 2 usage, 4 neither form is there.",
+    )
+    .argument("<absolute-path>", "A <conversation>.jsonl or <conversation>.jsonl.zst file")
+    .action(async (file: string) => {
+      const verbs = await import("./transcripts-cat.js");
+      process.exitCode = await verbs.catConversation([file]);
+    });
+
+  transcripts
+    .command("unpack")
+    .description(
+      "Put packed conversations (.jsonl.zst) of Claude and Codex back as plain files, checked and with " +
+        "their original time; the packed file is removed afterwards. One session, or --all.",
+    )
+    .argument("[session-id]", "An acpx session id or URL, or a harness conversation id")
+    .option("--all", "Unpack every packed conversation of this box")
+    .option("--format <fmt>", "Output format: text, json, quiet", parseOutputFormat)
+    .action(async function (
+      this: Command,
+      sessionId: string | undefined,
+      flags: { all?: boolean },
+    ) {
+      const { format } = resolveGlobalFlags(this, config);
+      const verbs = await import("./transcripts-packed.js");
+      process.exitCode = await verbs.unpackConversations({
+        sessionId,
+        all: flags.all === true,
+        json: format === "json",
+      });
     });
 
   transcripts

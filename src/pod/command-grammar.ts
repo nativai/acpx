@@ -196,6 +196,8 @@ export const COMMAND_GRAMMAR: Readonly<Record<string, GrammarNode>> = {
   "agent-folders migrate": { valueFlags: ["--format", "--pool", "--sessions-dir"] },
   transcripts: { valueFlags: [], helpCommand: true },
   "transcripts dedup": { valueFlags: ["--format", "--manifest", "--session"] },
+  "transcripts cat": { valueFlags: [] },
+  "transcripts unpack": { valueFlags: ["--format"] },
   "transcripts restore": { valueFlags: ["--format", "--to"] },
   subscriptions: { valueFlags: [] },
   "subscriptions list": { valueFlags: ["--format"] },

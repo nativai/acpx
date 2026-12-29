@@ -4,6 +4,7 @@ import { namesAgentSession } from "../session/sleeping.js";
 import type { SessionRecord } from "../types.js";
 import {
   activeTranscriptConfigDir,
+  resolvePackedTranscriptPath,
   selectFreshestTranscript,
   transcriptJsonlPath,
   type TranscriptCandidate,
@@ -81,6 +82,10 @@ export async function reapLeftBehindTranscripts(params: {
   const selection = await selectFreshestTranscript(record, activeDir, lookup);
   const leftBehind = selection.candidates.filter((candidate) => !candidate.isDest);
   if (!selection.best?.isDest) {
+    if (await resolvePackedTranscriptPath(activeDir, record.cwd, record.acpSessionId)) {
+      summary.skipped.push("packed"); // brick 234fb6c8: the active copy is packed; nothing is compared
+      return summary;
+    }
     // A pending switch, a resolver disagreement, or an active copy that is not the
     // freshest (DIVERGENCE §4): the state is inconsistent, so nothing is removed.
     if (leftBehind.length > 0) {

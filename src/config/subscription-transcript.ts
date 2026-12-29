@@ -2,6 +2,9 @@ import { randomBytes } from "node:crypto";
 import { access, copyFile, mkdir, open, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { withOpenedConversation } from "../session/packed/open-conversation.js";
+import { opensAsFile, packedPathFor } from "../session/packed/packed-file.js";
+import { namesAgentSession } from "../session/sleeping.js";
 import type { SessionRecord } from "../types.js";
 import {
   chooseSubscriptionConfigDir,
@@ -167,6 +170,23 @@ export async function resolveExistingTranscriptPath(
   return undefined;
 }
 
+/** The packed form of this conversation in one config dir, when only that form is there. */
+export async function resolvePackedTranscriptPath(
+  configDir: string,
+  cwd: string,
+  acpSessionId: string,
+): Promise<string | undefined> {
+  for (const plain of new Set([
+    transcriptJsonlPath(configDir, cwd, acpSessionId),
+    legacyTranscriptJsonlPath(configDir, cwd, acpSessionId),
+  ])) {
+    if (!(await fileExists(plain)) && (await opensAsFile(packedPathFor(plain)))) {
+      return packedPathFor(plain);
+    }
+  }
+  return undefined;
+}
+
 export type TranscriptRecoveryResult =
   | {
       status: "already-present";
@@ -323,12 +343,48 @@ export async function ensureTranscriptAtActiveConfigDir(
 export async function ensureTranscriptAtConfigDir(
   record: TranscriptBearingRecord,
   dstConfigDir: string,
+  options?: EnsureTranscriptOptions,
+): Promise<TranscriptRecoveryResult> {
+  if (!namesAgentSession(record.acpSessionId)) {
+    return await placeFreshestAtConfigDir(record, dstConfigDir, options);
+  }
+  // brick 234fb6c8: the whole choice and copy run under the conversation's lock, so the nightly packer
+  // never swaps a file between "this copy is the newest" and the copying of it. Packed copies are put
+  // back FIRST: the choice below then compares every account's copy by content, as it always did.
+  return await withOpenedConversation(
+    record.acpSessionId,
+    () => claudeTranscriptPaths(record, dstConfigDir, options),
+    async () => await placeFreshestAtConfigDir(record, dstConfigDir, options),
+  );
+}
+
+type EnsureTranscriptOptions = SubscriptionLookupOptions & {
+  registry?: SubscriptionRegistry;
+  sourceConfigDirs?: string[];
+  /** Test seam into the dedup primitives (writer scan root, order trace). */
+  dedupHooks?: DedupHooks;
+};
+
+/** Every canonical path `selectFreshestTranscript` probes for this conversation, in its order. */
+export function claudeTranscriptPaths(
+  record: Pick<TranscriptBearingRecord, "cwd" | "acpSessionId">,
+  dstConfigDir: string,
   options?: SubscriptionLookupOptions & {
     registry?: SubscriptionRegistry;
     sourceConfigDirs?: string[];
-    /** Test seam into the dedup primitives (writer scan root, order trace). */
-    dedupHooks?: DedupHooks;
   },
+): string[] {
+  const paths = candidateConfigDirs(dstConfigDir, options).flatMap((dir) => [
+    transcriptJsonlPath(dir, record.cwd, record.acpSessionId),
+    legacyTranscriptJsonlPath(dir, record.cwd, record.acpSessionId),
+  ]);
+  return [...new Set(paths)];
+}
+
+async function placeFreshestAtConfigDir(
+  record: TranscriptBearingRecord,
+  dstConfigDir: string,
+  options?: EnsureTranscriptOptions,
 ): Promise<TranscriptRecoveryResult> {
   const { cwd, acpSessionId } = record;
   const activePath = transcriptJsonlPath(dstConfigDir, cwd, acpSessionId);

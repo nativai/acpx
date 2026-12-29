@@ -141,6 +141,16 @@ if (isCliEntrypoint(process.argv)) {
     void import("./cli/scratch-reap.js").then(({ runScratchReap }) =>
       runScratchReap(process.argv.slice(3)),
     );
+  } else if (
+    process.argv[2] === "transcripts" &&
+    process.argv[3] === "cat" &&
+    !process.argv.slice(4).some((arg) => arg.startsWith("-"))
+  ) {
+    // brick 234fb6c8: scripts call it once per packed conversation, up to thousands of times in a run, so
+    // it answers before acpx loads the world. Every other spelling takes the ordinary way to the same code.
+    void import("./cli/transcripts-cat.js").then(async ({ catConversation }) => {
+      process.exitCode = await catConversation(process.argv.slice(4));
+    });
   } else if (process.argv[2] === "__pod-lock-sweep") {
     // One pass of the pod lock sweep over this state home (+ named dirs), for the idle loop (C3.2).
     // A DYNAMIC import: this entry's static graph stays light (see the ⚠️ above).

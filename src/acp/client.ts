@@ -41,7 +41,7 @@ import {
 import { resolveBuiltInAgentLaunch } from "../agent-registry.js";
 import { TimeoutError, withTimeout } from "../async-control.js";
 import type { ProvisioningWarningBreadcrumb } from "../config/os-harness-provisioning.js";
-import { transcriptJsonlPath } from "../config/subscription-transcript.js";
+import { claudeTranscriptPaths, transcriptJsonlPath } from "../config/subscription-transcript.js";
 import {
   AgentDisconnectedError,
   AgentSpawnError,
@@ -68,6 +68,11 @@ import { assertBridgeMayStartHere } from "../pod/placement.js";
 import { captureRecordPidIdentity, type RecordPidIdentity } from "../process-identity.js";
 import { getUnsupportedPromptContentMessage, textPrompt } from "../prompt-content.js";
 import { ACTIVITY_NEUTRAL_EVENT_METHOD } from "../session/events.js";
+import {
+  codexSessionRoots,
+  findCodexConversation,
+  openConversation,
+} from "../session/packed/open-conversation.js";
 import { extractRuntimeSessionId } from "../session/runtime-session-id.js";
 import { assertSessionCwdExists } from "../session/session-cwd.js";
 import { buildSpawnCommandOptions } from "../spawn-command-options.js";
@@ -82,6 +87,7 @@ import type {
 } from "../types.js";
 import { enforcePermissionMode } from "../types.js";
 import {
+  acpAdapterKind,
   buildAgentStartupTimeoutMessage,
   buildClaudeAcpSessionCreateTimeoutMessage,
   buildClaudeCodeOptionsMeta,
@@ -2684,6 +2690,24 @@ export class AcpClient {
     };
   }
 
+  /**
+   * brick 234fb6c8 — the one place every start on an existing conversation passes, lease or not: note it
+   * as opened and put a packed file back, under the conversation's lock. A damaged packed file throws
+   * here, so the harness never answers with an empty conversation.
+   */
+  private async openStoredConversation(conversationId: string, cwd: string): Promise<void> {
+    const kind = acpAdapterKind(this.options.agentCommand);
+    if (kind === "claude") {
+      const configDir = resolveClaudeConfigDir(this.claudeCopySubscriptionSelection());
+      await openConversation(conversationId, () =>
+        claudeTranscriptPaths({ cwd, acpSessionId: conversationId }, configDir),
+      );
+    } else if (kind === "codex") {
+      const roots = codexSessionRoots(this.agentSpawnEnv ?? process.env);
+      await openConversation(conversationId, () => findCodexConversation(conversationId, roots));
+    }
+  }
+
   async loadSession(sessionId: string, cwd = this.options.cwd): Promise<SessionLoadResult> {
     this.getConnection();
     return await this.loadSessionWithOptions(sessionId, cwd, {});
@@ -2696,6 +2720,7 @@ export class AcpClient {
   ): Promise<SessionLoadResult> {
     const connection = this.getConnection();
     const sessionCwd = await resolveAgentSessionCwd(cwd, this.options.agentCommand);
+    await this.openStoredConversation(sessionId, sessionCwd);
     const previousSuppression = this.applySessionUpdateSuppression(
       Boolean(options.suppressReplayUpdates),
     );
@@ -2744,6 +2769,7 @@ export class AcpClient {
   ): Promise<SessionResumeResult> {
     const connection = this.getConnection();
     const sessionCwd = await resolveAgentSessionCwd(cwd, this.options.agentCommand);
+    await this.openStoredConversation(sessionId, sessionCwd);
     // Re-supply the creation options and the primer on cold resume (CONCEPTION
     // §4.5.2, brick a81e16a1): both are dropped on rebuild unless re-sent.
     // Idempotent; codex gets neither (restored from thread).
@@ -2780,6 +2806,7 @@ export class AcpClient {
       options.sourceCwd ?? cwd,
       this.options.agentCommand,
     );
+    await this.openStoredConversation(sourceAcpSessionId, sourceCwd);
     const forkContext = await this.buildForkRequestContext(
       sourceAcpSessionId,
       sourceCwd,
@@ -2876,6 +2903,7 @@ export class AcpClient {
   ): Promise<string | undefined> {
     const sessionCwd = await resolveAgentSessionCwd(cwd, this.options.agentCommand);
     const sourceCwd = await resolveAgentSessionCwd(options.sourceCwd, this.options.agentCommand);
+    await this.openStoredConversation(sourceAcpSessionId, sourceCwd);
     const forkContext: ForkRequestContext = {
       claudeFork: true,
       sourceCwd,

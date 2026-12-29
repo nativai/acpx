@@ -1,0 +1,261 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import zlib from "node:zlib";
+import { AcpxOperationalError } from "../../errors.js";
+import { uniqueTempPath } from "../../temp-name.js";
+import {
+  ArchivedFileCorrupt,
+  assertZstdAvailable,
+  decodeArchiveZst,
+  fsyncDir,
+  isArchivedFileCorrupt,
+  permissionBits,
+  setMtime,
+  sha256Hex,
+  writeNewFileSynced,
+  ZST_SUFFIX,
+  zstdFrameLength,
+} from "../archive/compressed.js";
+import type { HeldLock } from "../persistence/identity-file-lock.js";
+
+/**
+ * A packed conversation file (brick 234fb6c8, CONTRACT.md 1, 2, 5): `<file>.jsonl.zst` beside where
+ * `<file>.jsonl` stood, with the same modification time. Claude's is `acpx-archive-zst/v1`; Codex's is
+ * the plain zstd frame Codex itself reads. Both forms there: the plain one counts.
+ *
+ * ⚠️ NEVER REPORT A PACKED FILE THAT DOES NOT CHECK OUT AS "ABSENT". The harness would then start an
+ * empty conversation; it is always `PackedConversationError`, and nothing on disk is changed.
+ */
+
+export function packedPathFor(plainPath: string): string {
+  return `${plainPath}${ZST_SUFFIX}`;
+}
+
+/** Codex's own files, by its file name; every other packed transcript is Claude's. */
+export function isCodexRolloutName(name: string): boolean {
+  return name.startsWith("rollout-");
+}
+
+export class PackedConversationError extends AcpxOperationalError {
+  constructor(
+    readonly packedPath: string,
+    detailCode: "PACKED_CONVERSATION_DAMAGED" | "PACKED_CONVERSATION_NOT_UNPACKED",
+    message: string,
+    cause: unknown,
+  ) {
+    super(message, {
+      cause: cause instanceof Error ? cause : undefined,
+      outputCode: "RUNTIME",
+      detailCode,
+      origin: "runtime",
+    });
+  }
+}
+
+function damaged(packedPath: string, cause: ArchivedFileCorrupt): PackedConversationError {
+  return new PackedConversationError(
+    packedPath,
+    "PACKED_CONVERSATION_DAMAGED",
+    `The packed conversation ${packedPath} is damaged (${cause.message}). Nothing was started and ` +
+      `nothing was changed. To open it again, put a good copy of this file back from a backup of the ` +
+      `box's home disk, packed or plain, then check it with: acpx transcripts cat ${packedPath}`,
+    cause,
+  );
+}
+
+export function notUnpacked(packedPath: string, cause: unknown): PackedConversationError {
+  const why = cause instanceof Error ? cause.message : String(cause);
+  return new PackedConversationError(
+    packedPath,
+    "PACKED_CONVERSATION_NOT_UNPACKED",
+    `The packed conversation ${packedPath} could not be unpacked (${why}). Nothing was started; the ` +
+      `packed file is untouched. Remove the cause (disk space, access rights) and try again`,
+    cause,
+  );
+}
+
+/** Only for a Codex frame that does not state its size. */
+const MAX_UNSTATED_BYTES = 2 ** 30;
+const WINDOW_LOG_MAX = 27;
+
+/**
+ * Codex's form carries no footer: it is valid when the file is EXACTLY one zstd frame, it decodes to the
+ * size the frame states, and — a frame may come without a checksum — every line is JSON.
+ */
+export function decodeCodexZst(data: Buffer, file: string): Buffer {
+  if (zstdFrameLength(data) !== data.length) {
+    throw new ArchivedFileCorrupt(file, "frame", "not exactly one complete zstd frame");
+  }
+  const stated = statedContentSize(data);
+  let decoded: Buffer;
+  try {
+    decoded = zlib.zstdDecompressSync(data, {
+      params: { [zlib.constants.ZSTD_d_windowLogMax]: WINDOW_LOG_MAX },
+      maxOutputLength: Math.max(1, stated ?? MAX_UNSTATED_BYTES),
+    });
+  } catch (error) {
+    throw new ArchivedFileCorrupt(file, "frame", (error as Error).message);
+  }
+  if (stated !== undefined && decoded.length !== stated) {
+    throw new ArchivedFileCorrupt(
+      file,
+      "size",
+      `decoded ${decoded.length}, frame states ${stated}`,
+    );
+  }
+  if (((data[4] >> 2) & 1) === 0) {
+    assertEveryLineIsJson(decoded, file);
+  }
+  return decoded;
+}
+
+/** The frame header's content size (RFC 8878 §3.1.1.1.4); undefined when the frame does not state it. */
+function statedContentSize(data: Buffer): number | undefined {
+  const descriptor = data[4];
+  const flag = descriptor >> 6;
+  const single = (descriptor >> 5) & 1;
+  const offset = 5 + (1 - single) + [0, 1, 2, 4][descriptor & 3];
+  if (flag === 0) {
+    return single ? data[offset] : undefined;
+  }
+  if (flag === 1) {
+    return data.readUInt16LE(offset) + 256;
+  }
+  return flag === 2 ? data.readUInt32LE(offset) : Number(data.readBigUInt64LE(offset));
+}
+
+function assertEveryLineIsJson(decoded: Buffer, file: string): void {
+  let start = 0;
+  while (start < decoded.length) {
+    const newline = decoded.indexOf(0x0a, start);
+    const end = newline === -1 ? decoded.length : newline;
+    if (end > start) {
+      try {
+        JSON.parse(decoded.toString("utf8", start, end));
+      } catch {
+        throw new ArchivedFileCorrupt(file, "hash", `the line at byte ${start} is not JSON`);
+      }
+    }
+    start = end + 1;
+  }
+}
+
+function decodePacked(data: Buffer, packedPath: string): Buffer {
+  assertZstdAvailable();
+  try {
+    return isCodexRolloutName(path.basename(packedPath))
+      ? decodeCodexZst(data, packedPath)
+      : decodeArchiveZst(data, packedPath);
+  } catch (error) {
+    throw isArchivedFileCorrupt(error) ? damaged(packedPath, error) : error;
+  }
+}
+
+type OpenedFile = { bytes: Buffer; mtimeMs: number; mode: number };
+
+/**
+ * Undefined only when the file is not there. ⚠️ OPENED, NEVER `stat`ED FIRST: on the shared NFS volume a
+ * stat may answer from this client's cache for a second after another pod replaced the file.
+ */
+async function openAndRead(file: string): Promise<OpenedFile | undefined> {
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(file, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return undefined;
+    }
+    throw error;
+  }
+  try {
+    const stat = await handle.stat();
+    return {
+      bytes: await handle.readFile(),
+      mtimeMs: stat.mtimeMs,
+      mode: permissionBits(stat.mode),
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function opensAsFile(file: string): Promise<boolean> {
+  try {
+    await (await fs.open(file, "r")).close();
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * The conversation's bytes, from whichever form is there, every byte of a packed one checked. Undefined
+ * when neither is. Changes nothing and takes no lock: a swap in between always leaves one form, so a
+ * second look finds it.
+ */
+export async function readConversationFile(
+  plainPath: string,
+): Promise<{ bytes: Buffer; form: "plain" | "packed" } | undefined> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const plain = await openAndRead(plainPath);
+    if (plain) {
+      return { bytes: plain.bytes, form: "plain" };
+    }
+    const packedPath = packedPathFor(plainPath);
+    const packed = await openAndRead(packedPath);
+    if (packed) {
+      return { bytes: decodePacked(packed.bytes, packedPath), form: "packed" };
+    }
+  }
+  return undefined;
+}
+
+export type UnpackOutcome = "plain" | "unpacked" | "absent";
+
+/**
+ * Puts the plain file back in place of its packed form: decode and check, write beside it, read back and
+ * compare, link (never overwrites), then remove the packed one. Call it holding the conversation's lock.
+ */
+export async function unpackInPlace(plainPath: string, lock: HeldLock): Promise<UnpackOutcome> {
+  if (await opensAsFile(plainPath)) {
+    return "plain";
+  }
+  const packedPath = packedPathFor(plainPath);
+  const packed = await openAndRead(packedPath);
+  if (!packed) {
+    return "absent";
+  }
+  const logical = decodePacked(packed.bytes, packedPath);
+  try {
+    await publishPlain(plainPath, logical, packed, lock);
+    await fs.rm(packedPath, { force: true });
+    return "unpacked";
+  } catch (error) {
+    throw notUnpacked(packedPath, error);
+  }
+}
+
+async function publishPlain(
+  plainPath: string,
+  logical: Buffer,
+  packed: OpenedFile,
+  lock: HeldLock,
+): Promise<void> {
+  const temp = uniqueTempPath(plainPath);
+  try {
+    await writeNewFileSynced(temp, logical);
+    if (sha256Hex(await fs.readFile(temp)) !== sha256Hex(logical)) {
+      throw new Error("the unpacked file reads back differently");
+    }
+    await fs.chmod(temp, packed.mode | 0o600);
+    await setMtime(temp, packed.mtimeMs);
+    await lock.assertHeld();
+    await fs.link(temp, plainPath);
+  } finally {
+    await fs.rm(temp, { force: true });
+  }
+  await fsyncDir(path.dirname(plainPath));
+}

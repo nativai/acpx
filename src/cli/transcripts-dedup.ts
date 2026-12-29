@@ -47,6 +47,7 @@ import { isOwnerPossiblyAlive } from "./session/session-control.js";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const CANONICAL_RE = new RegExp(`^(${UUID})\\.jsonl$`);
+const PACKED_RE = new RegExp(`^(${UUID})\\.jsonl\\.zst$`);
 const SIDECAR_RE = new RegExp(`^(${UUID})\\.superseded-.+\\.jsonl$`);
 const PORT_TEMP_RE = new RegExp(`^(${UUID})\\.jsonl\\.acpx-port-\\d+-[0-9a-f]+\\.tmp$`);
 const ACP_SESSION_ID_RE = /"acp_session_id"\s*:\s*"([^"]+)"/;
@@ -72,6 +73,8 @@ type SessionFiles = {
   copies: TranscriptCopy[];
   temps: TranscriptCopy[];
   tailFiles: string[];
+  /** Packed copies (`<id>.jsonl.zst`, brick 234fb6c8): not compared, so their session is left alone. */
+  packed: string[];
 };
 
 type ScanResult = {
@@ -85,6 +88,8 @@ export type SkipReason =
   | "live-pid"
   | "recent"
   | "ambiguous"
+  /** A copy of the session is packed: unpack it first (`acpx transcripts unpack`). */
+  | "packed"
   /** Block A11: the session's writer may live in a pod this process's `/proc` cannot see. */
   | "not-local-proof";
 
@@ -288,7 +293,10 @@ async function scanTranscriptRoots(roots: string[]): Promise<ScanResult> {
 async function scanSlugDir(dir: string, result: ScanResult): Promise<void> {
   // Depth 1 only: `<id>/subagents/` is never touched.
   for (const dirent of await readDirents(dir)) {
-    if (dirent.isFile()) {
+    const packed = PACKED_RE.exec(dirent.name);
+    if (packed) {
+      filesFor(result, packed[1]).packed.push(path.join(dir, dirent.name));
+    } else if (dirent.isFile()) {
       await recordScannedFile(path.join(dir, dirent.name), dirent.name, result);
     }
   }
@@ -342,7 +350,7 @@ function classifyTranscriptName(
 function filesFor(result: ScanResult, sessionId: string): SessionFiles {
   let files = result.sessions.get(sessionId);
   if (!files) {
-    files = { sessionId, copies: [], temps: [], tailFiles: [] };
+    files = { sessionId, copies: [], temps: [], tailFiles: [], packed: [] };
     result.sessions.set(sessionId, files);
   }
   return files;
@@ -367,7 +375,8 @@ function selectGroups(
 
 function groupWorthPlanning(files: SessionFiles, now: number): SessionFiles | undefined {
   const temps = files.temps.filter((temp) => now - temp.mtimeMs >= ORPHAN_TEMP_MIN_AGE_MS);
-  const worth = files.copies.length > 1 || (temps.length > 0 && files.copies.length > 0);
+  const worth =
+    files.copies.length + files.packed.length > 1 || (temps.length > 0 && files.copies.length > 0);
   return worth ? { ...files, temps } : undefined;
 }
 
@@ -530,6 +539,17 @@ async function guardReason(
   }
   if (await anyCopyRecent(group, context.now())) {
     return "recent";
+  }
+  return unclearReason(group, found, context);
+}
+
+function unclearReason(
+  group: SessionFiles,
+  found: SessionRecords,
+  context: DedupContext,
+): SkipReason | undefined {
+  if (group.packed.length > 0) {
+    return "packed";
   }
   const ambiguous = found.unparsable || activePathsFor(found.records, context).size > 1;
   return ambiguous ? "ambiguous" : undefined;
@@ -897,6 +917,7 @@ export function dedupTotals(report: DedupReport): DedupTotals {
     "live-pid": 0,
     recent: 0,
     ambiguous: 0,
+    packed: 0,
     "not-local-proof": 0,
   };
   for (const entry of report.skippedIds) {
@@ -933,6 +954,7 @@ export function formatDedupFinalLine(report: DedupReport): string {
     `live-owner=${t.skipped["live-owner"]} live-pid=${t.skipped["live-pid"]} ` +
     `recent=${t.skipped.recent} ambiguous=${t.skipped.ambiguous}` +
     // Only when it happened: a box with pod mode off prints the line it always printed.
+    (t.skipped.packed > 0 ? ` packed=${t.skipped.packed}` : "") +
     (t.skipped["not-local-proof"] > 0 ? ` not-local-proof=${t.skipped["not-local-proof"]}` : "") +
     ` | recheck-failed=${t.recheckFailed}`
   );

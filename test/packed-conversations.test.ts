@@ -1,0 +1,514 @@
+import "./install-owner-reaper.js";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test, { mock } from "node:test";
+import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
+import { locateClaudeForkSourceTranscript } from "../src/acp/claude-fork-index.js";
+import { AcpClient } from "../src/acp/client.js";
+import { runTranscriptsDedup } from "../src/cli/transcripts-dedup.js";
+import {
+  ensureTranscriptAtConfigDir,
+  transcriptJsonlPath,
+} from "../src/config/subscription-transcript.js";
+import { reapLeftBehindTranscripts } from "../src/config/transcript-reap.js";
+import { encodeArchiveZst } from "../src/session/archive/compressed.js";
+import { readLastServedModel } from "../src/session/model-floor.js";
+import {
+  conversationLockPath,
+  conversationOpenedAtMs,
+  withConversationLock,
+} from "../src/session/packed/conversation-lock.js";
+import { openConversation } from "../src/session/packed/open-conversation.js";
+import { readConversationFile } from "../src/session/packed/packed-file.js";
+import { sweepOwnPodLocks } from "../src/session/persistence/identity-file-lock.js";
+import { refuseUnresumableConversation } from "../src/session/resume-precheck.js";
+import type { SessionRecord } from "../src/types.js";
+
+// brick 234fb6c8, CONTRACT.md: a packed conversation of Claude or Codex is never lost, never empty and
+// never silent. Every row works on a made-up conversation in its own HOME.
+
+const CLI = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+const ID = "0a1b2c3d-1111-4222-8333-444455556666";
+const CODEX_ID = "019f4c00-5a00-7abc-8def-0123456789ab"; // a UUIDv7
+const CWD = "/workspace";
+const CLAUDE = "node /opt/claude-agent-acp/dist/index.js";
+const CODEX = "node /opt/codex-acp/dist/index.js";
+const OLD = new Date("2026-11-01T10:00:00.123Z");
+
+type Box = {
+  home: string;
+  dir: (sub: string) => string;
+  plain: (sub: string, id?: string) => string;
+};
+
+async function withBox(run: (box: Box) => Promise<void>): Promise<void> {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "acpx-packed-"));
+  const saved = { HOME: process.env.HOME, ACPX_STATE_HOME: process.env.ACPX_STATE_HOME };
+  process.env.HOME = home;
+  delete process.env.ACPX_STATE_HOME;
+  const dir = (sub: string) => path.join(home, ".acpx", "subscriptions", sub);
+  for (const sub of ["subA", "subB", "subC"]) {
+    fs.mkdirSync(dir(sub), { recursive: true });
+  }
+  fs.writeFileSync(
+    path.join(home, ".acpx", "subscriptions", "registry.json"),
+    JSON.stringify({
+      version: 3,
+      default: "subA",
+      profiles: ["subA", "subB", "subC"].map((id) => ({
+        id,
+        label: id,
+        authMode: "subscription",
+        adapter: "claude",
+        account: `acct-${id}`,
+        credentialSource: dir(id),
+      })),
+    }),
+  );
+  try {
+    await run({ home, dir, plain: (sub, id = ID) => transcriptJsonlPath(dir(sub), CWD, id) });
+  } finally {
+    mock.restoreAll();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
+const talk = (text: string, at: string): string =>
+  `${JSON.stringify({ type: "user", uuid: "u-1", timestamp: at, message: { content: text } })}\n` +
+  `${JSON.stringify({ type: "assistant", uuid: "a-1", timestamp: at, message: { model: "m", content: "ok" } })}\n`;
+const TALK = talk("remember PELICAN-42", "2026-11-01T10:00:00.000Z");
+
+function put(file: string, bytes: string | Uint8Array, at = OLD): string {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, bytes, { mode: 0o600 });
+  fs.utimesSync(file, at, at);
+  return file;
+}
+const putPacked = (plain: string, text = TALK): string =>
+  put(`${plain}.zst`, encodeArchiveZst(Buffer.from(text)));
+const codexFrame = (text: string): Buffer => zlib.zstdCompressSync(Buffer.from(text));
+const codexPath = (box: Box, id = CODEX_ID): string => {
+  const day = new Date(Number.parseInt(id.replaceAll("-", "").slice(0, 12), 16)).toISOString();
+  const folder = path.join(box.home, ".acpx/codex/sessions", ...day.slice(0, 10).split("-"));
+  return path.join(folder, `rollout-${day.slice(0, 19).replaceAll(":", "-")}-${id}.jsonl`);
+};
+const record = (agentCommand = CLAUDE): SessionRecord =>
+  ({
+    acpxRecordId: ID,
+    acpSessionId: ID,
+    agentCommand,
+    cwd: CWD,
+    messages: [],
+    acpx: { session_options: { profile: "subA" } },
+  }) as unknown as SessionRecord;
+const text = (file: string): string => fs.readFileSync(file, "utf8");
+const cli = (args: string[]) =>
+  spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { ...process.env } });
+
+test("opening puts the plain file back: same bytes, same time, packed one gone, nothing left beside it", async () => {
+  await withBox(async (box) => {
+    const plain = box.plain("subA");
+    const before = fs.statSync(putPacked(plain)).mtimeMs;
+    await openConversation(ID, () => [plain]);
+    assert.equal(text(plain), TALK);
+    assert.equal(fs.statSync(plain).mtimeMs, before);
+    assert.deepEqual(fs.readdirSync(path.dirname(plain)), [path.basename(plain)]);
+  });
+});
+
+test("both forms there: the plain one counts and neither is touched", async () => {
+  await withBox(async (box) => {
+    const plain = put(box.plain("subA"), `${TALK}later\n`);
+    const packed = putPacked(plain);
+    await openConversation(ID, () => [plain]);
+    assert.equal(text(plain), `${TALK}later\n`);
+    assert.ok(fs.existsSync(packed));
+    assert.equal((await readConversationFile(plain))?.form, "plain");
+  });
+});
+
+const flip = (bytes: Buffer, at: number): Buffer => {
+  const copy = Buffer.from(bytes);
+  copy[at] ^= 0xff;
+  return copy;
+};
+
+test("a damaged packed file is a clear refusal with the way out, and nothing on disk changes", async () => {
+  await withBox(async (box) => {
+    const claude = encodeArchiveZst(Buffer.from(TALK));
+    const codex = codexFrame(TALK);
+    const cases: Array<[string, string, Buffer]> = [
+      ["claude, cut short", box.plain("subA"), claude.subarray(0, -20)],
+      ["claude, a changed byte", box.plain("subA"), flip(claude, 30)],
+      ["claude, no footer", box.plain("subA"), codex],
+      ["claude, empty", box.plain("subA"), Buffer.alloc(0)],
+      ["codex, cut short", codexPath(box), codex.subarray(0, -5)],
+      ["codex, two frames", codexPath(box), Buffer.concat([codex, codex])],
+      ["codex, empty", codexPath(box), Buffer.alloc(0)],
+      ["codex, not a conversation", codexPath(box), codexFrame('{"a":1}\n{"b":')],
+    ];
+    for (const [name, plain, bytes] of cases) {
+      const packed = put(`${plain}.zst`, bytes);
+      await assert.rejects(
+        openConversation(ID, () => [plain]),
+        (error: Error & { detailCode?: string }) =>
+          error.detailCode === "PACKED_CONVERSATION_DAMAGED" &&
+          error.message.includes(packed) &&
+          error.message.includes("put a good copy of this file back"),
+        name,
+      );
+      assert.deepEqual(fs.readdirSync(path.dirname(plain)), [path.basename(packed)], name);
+      assert.ok(fs.readFileSync(packed).equals(bytes), name);
+      fs.rmSync(packed);
+    }
+  });
+});
+
+// ─── account change and fork ───────────────────────────────────────────────────────────────────────
+
+test("account change: the newest copy wins when it is the packed one, and when it is not", async () => {
+  await withBox(async (box) => {
+    const older = talk("old", "2026-10-01T00:00:00.000Z");
+    putPacked(box.plain("subA"), TALK);
+    put(box.plain("subB"), older);
+    const moved = await ensureTranscriptAtConfigDir(record(), box.dir("subC"));
+    assert.equal(moved.status, "ported");
+    assert.equal(text(box.plain("subC")), TALK);
+    assert.equal(text(box.plain("subA")), TALK);
+
+    fs.rmSync(box.plain("subC"));
+    fs.rmSync(box.plain("subA"));
+    putPacked(box.plain("subA"), older);
+    put(box.plain("subB"), TALK);
+    await ensureTranscriptAtConfigDir(record(), box.dir("subC"));
+    assert.equal(text(box.plain("subC")), TALK);
+  });
+});
+
+test("account change: the target's own copy is packed and the newest — it is there, plain", async () => {
+  await withBox(async (box) => {
+    putPacked(box.plain("subC"));
+    const found = await ensureTranscriptAtConfigDir(record(), box.dir("subC"));
+    assert.equal(found.status, "already-present");
+    assert.equal(text(box.plain("subC")), TALK);
+  });
+});
+
+test("account change: a damaged packed copy is refused, never 'missing'", async () => {
+  await withBox(async (box) => {
+    put(`${box.plain("subA")}.zst`, "broken");
+    await assert.rejects(ensureTranscriptAtConfigDir(record(), box.dir("subC")), {
+      detailCode: "PACKED_CONVERSATION_DAMAGED",
+    });
+  });
+});
+
+test("fork: a packed source under another account is found, readable", async () => {
+  await withBox(async (box) => {
+    putPacked(box.plain("subB"));
+    const found = await locateClaudeForkSourceTranscript(box.dir("subA"), CWD, ID);
+    assert.equal(found, box.plain("subB"));
+    assert.equal(text(box.plain("subB")), TALK);
+  });
+});
+
+// ─── every start ───────────────────────────────────────────────────────────────────────────────────
+
+type Seen = { method: string; plainThere: boolean; opened: boolean };
+
+/** A real AcpClient whose adapter only notes what is on disk at the moment it is asked. */
+function clientFor(agentCommand: string, plain: string, id: string, seen: Seen[]): AcpClient {
+  const client = new AcpClient({ agentCommand, cwd: CWD, permissionMode: "approve-all" });
+  const note = (method: string) => async () => {
+    const opened = (await conversationOpenedAtMs(id)) !== undefined;
+    seen.push({ method, plainThere: fs.existsSync(plain), opened });
+    throw new Error("asked");
+  };
+  const connection = {
+    loadSession: note("load"),
+    resumeSession: note("resume"),
+    unstable_forkSession: note("fork"),
+  };
+  Object.assign(client, {
+    getConnection: () => connection,
+    runConnectionRequest: async (ask: () => Promise<unknown>) => await ask(),
+    buildReconnectSessionMeta: async () => undefined,
+    buildForkRequestMeta: async () => undefined,
+  });
+  return client;
+}
+
+test("every start — load, resume, fork; Claude and Codex — meets a plain, stamped conversation", async () => {
+  await withBox(async (box) => {
+    const kinds = [
+      {
+        agent: CLAUDE,
+        id: ID,
+        plain: box.plain("subA"),
+        bytes: encodeArchiveZst(Buffer.from(TALK)),
+      },
+      { agent: CODEX, id: CODEX_ID, plain: codexPath(box), bytes: codexFrame(TALK) },
+    ];
+    for (const { agent, id, plain, bytes } of kinds) {
+      for (const method of ["load", "resume", "fork"] as const) {
+        fs.rmSync(plain, { force: true });
+        fs.rmSync(path.join(box.home, ".acpx/conversations-opened"), {
+          recursive: true,
+          force: true,
+        });
+        put(`${plain}.zst`, bytes);
+        const seen: Seen[] = [];
+        const client = clientFor(agent, plain, id, seen);
+        const start = {
+          load: () => client.loadSession(id, CWD),
+          resume: () => client.resumeSession(id, CWD),
+          fork: () => client.forkSession(id, CWD, {}),
+        }[method];
+        await assert.rejects(start(), /asked/, `${agent} ${method}`);
+        assert.deepEqual(seen, [{ method, plainThere: true, opened: true }], `${agent} ${method}`);
+        assert.equal(text(plain), TALK);
+      }
+    }
+  });
+});
+
+test("every start: a damaged conversation never reaches the adapter", async () => {
+  await withBox(async (box) => {
+    for (const [agent, id, plain] of [
+      [CLAUDE, ID, box.plain("subA")],
+      [CODEX, CODEX_ID, codexPath(box)],
+    ]) {
+      put(`${plain}.zst`, "broken");
+      const seen: Seen[] = [];
+      const client = clientFor(agent, plain, id, seen);
+      for (const start of [
+        () => client.loadSession(id, CWD),
+        () => client.resumeSession(id, CWD),
+        () => client.forkSession(id, CWD, {}),
+      ]) {
+        await assert.rejects(start(), { detailCode: "PACKED_CONVERSATION_DAMAGED" });
+      }
+      assert.deepEqual(seen, []);
+    }
+  });
+});
+
+test("the adapter is asked for an existing conversation only in client.ts, where it is opened first", () => {
+  const src = fileURLToPath(new URL("../../src/", import.meta.url));
+  const asks = /connection\s*\.\s*(loadSession|resumeSession|unstable_forkSession)\s*\(/g;
+  const where: string[] = [];
+  for (const name of fs.readdirSync(src, { recursive: true }) as string[]) {
+    if (name.endsWith(".ts")) {
+      const found = [...fs.readFileSync(path.join(src, name), "utf8").matchAll(asks)];
+      where.push(...found.map((match) => `${name}:${match[1]}`));
+    }
+  }
+  // A fourth one needs `openStoredConversation` before it, and a row in "every start" above.
+  assert.deepEqual(where.toSorted(), [
+    "acp/client.ts:loadSession",
+    "acp/client.ts:resumeSession",
+    "acp/client.ts:unstable_forkSession",
+  ]);
+});
+
+test("a Codex conversation filed under an unexpected day is found all the same", async () => {
+  await withBox(async (box) => {
+    const plain = path.join(
+      box.home,
+      ".acpx/codex/sessions/2025/01/02",
+      `rollout-2025-01-02T00-00-00-${CODEX_ID}.jsonl`,
+    );
+    put(`${plain}.zst`, codexFrame(TALK));
+    const seen: Seen[] = [];
+    await assert.rejects(
+      clientFor(CODEX, plain, CODEX_ID, seen).resumeSession(CODEX_ID, CWD),
+      /asked/,
+    );
+    assert.equal(seen[0]?.plainThere, true);
+  });
+});
+
+// ─── the lock ──────────────────────────────────────────────────────────────────────────────────────
+
+test("a start waits for the packer and meets the finished file; past its budget it refuses clearly", async () => {
+  await withBox(async (box) => {
+    const plain = put(box.plain("subA"), TALK);
+    let opening: Promise<void> | undefined;
+    await withConversationLock(ID, async () => {
+      opening = openConversation(ID, () => [plain]);
+      putPacked(plain);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.equal(
+        await conversationOpenedAtMs(ID),
+        undefined,
+        "the start got in while it was packed",
+      );
+      fs.rmSync(plain);
+      await assert.rejects(
+        withConversationLock(ID, async () => {}, 50),
+        { detailCode: "CONVERSATION_LOCKED", retryable: true },
+      );
+    });
+    await opening;
+    assert.equal(text(plain), TALK);
+  });
+});
+
+test("a holder killed with the lock: the janitor's sweep of queues/ clears it; a living one keeps it", async () => {
+  await withBox(async (box) => {
+    const module = new URL("../src/session/packed/conversation-lock.js", import.meta.url).href;
+    const holder = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const l = await import(${JSON.stringify(module)});
+         await l.withConversationLock(${JSON.stringify(ID)}, async () => { console.log("held"); await new Promise((r) => setTimeout(r, 60000)); });`,
+      ],
+      { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env } },
+    );
+    await new Promise((resolve) => holder.stdout.once("data", resolve));
+    const queues = path.join(box.home, ".acpx", "queues");
+    assert.equal(path.dirname(conversationLockPath(ID)), queues);
+    assert.deepEqual((await sweepOwnPodLocks({ dirs: [queues] })).removed, []);
+    const gone = new Promise((resolve) => holder.once("exit", resolve));
+    holder.kill("SIGKILL");
+    await gone;
+    assert.deepEqual((await sweepOwnPodLocks({ dirs: [queues] })).removed, [
+      conversationLockPath(ID),
+    ]);
+  });
+});
+
+test("full disk: a plain conversation starts all the same, touched; a packed one is refused", async () => {
+  await withBox(async (box) => {
+    const full = () =>
+      Promise.reject(Object.assign(new Error("no space left"), { code: "ENOSPC" }));
+    const plain = put(box.plain("subA"), TALK);
+    mock.method(fsp, "writeFile", full);
+    await openConversation(ID, () => [plain]);
+    assert.equal(text(plain), TALK);
+    assert.ok(
+      Date.now() - fs.statSync(plain).mtimeMs < 60_000,
+      "the packer would take it for idle",
+    );
+    fs.rmSync(plain);
+    const packed = putPacked(plain);
+    await assert.rejects(
+      openConversation(ID, () => [plain]),
+      { detailCode: "PACKED_CONVERSATION_NOT_UNPACKED" },
+    );
+    assert.ok(fs.existsSync(packed));
+  });
+});
+
+test("no room to write the unpacked file: refused, the packed one stays, no leftover", async () => {
+  await withBox(async (box) => {
+    const plain = box.plain("subA");
+    const packed = putPacked(plain);
+    const real = fsp.open;
+    mock.method(fsp, "open", (async (file: string, flags: string, mode?: number) => {
+      if (flags === "wx") {
+        throw Object.assign(new Error("no space left"), { code: "ENOSPC" });
+      }
+      return await real(file, flags, mode);
+    }) as typeof fsp.open);
+    await assert.rejects(
+      openConversation(ID, () => [plain]),
+      { detailCode: "PACKED_CONVERSATION_NOT_UNPACKED" },
+    );
+    assert.deepEqual(fs.readdirSync(path.dirname(plain)), [path.basename(packed)]);
+  });
+});
+
+// ─── the readers ───────────────────────────────────────────────────────────────────────────────────
+
+test("readers that do not read a packed file say that they met one", async () => {
+  await withBox(async (box) => {
+    putPacked(box.plain("subA"));
+    const said: string[] = [];
+    mock.method(process.stderr, "write", (line: string) => said.push(line) > 0);
+    assert.equal(await readLastServedModel(record()), undefined);
+    mock.restoreAll();
+    assert.match(said.join(""), /the conversation is packed/);
+
+    assert.deepEqual((await reapLeftBehindTranscripts({ record: record() })).skipped, ["packed"]);
+
+    put(box.plain("subB"), talk("old", "2026-10-01T00:00:00.000Z"));
+    const report = await runTranscriptsDedup({ apply: false, sessions: [] });
+    assert.deepEqual(report.skippedIds, [{ sessionId: ID, reason: "packed" }]);
+
+    const resume = { resumeSessionId: ID, recordId: "none", cwd: CWD, agentCommand: CLAUDE };
+    await refuseUnresumableConversation(resume);
+    fs.rmSync(box.plain("subB"));
+    await refuseUnresumableConversation(resume);
+    fs.rmSync(`${box.plain("subA")}.zst`);
+    await assert.rejects(refuseUnresumableConversation(resume), /no such conversation/);
+  });
+});
+
+test("acpx transcripts cat: either name, either form, exact bytes; exit 0, 1, 2, 4; nothing changes", async () => {
+  await withBox(async (box) => {
+    const big = TALK.repeat(4000);
+    const plain = box.plain("subA");
+    const packed = putPacked(plain, big);
+    const codex = codexPath(box);
+    put(`${codex}.zst`, codexFrame(big));
+    for (const name of [plain, packed, codex, `${codex}.zst`]) {
+      const got = cli(["transcripts", "cat", name]);
+      assert.equal(got.status, 0, got.stderr);
+      assert.equal(got.stdout, big);
+    }
+    assert.deepEqual(fs.readdirSync(path.dirname(plain)), [path.basename(packed)]);
+    put(plain, TALK);
+    assert.equal(cli(["transcripts", "cat", packed]).stdout, TALK);
+    fs.rmSync(plain);
+
+    put(packed, fs.readFileSync(packed).subarray(0, 200));
+    const broken = cli(["transcripts", "cat", plain]);
+    assert.equal(broken.status, 1);
+    assert.equal(broken.stdout, "");
+    assert.match(broken.stderr, /is damaged/);
+    assert.equal(cli(["transcripts", "cat", "relative.jsonl"]).status, 2);
+    assert.equal(cli(["transcripts", "cat"]).status, 2);
+    const absent = cli(["transcripts", "cat", box.plain("subB")]);
+    assert.equal(absent.status, 4);
+    assert.match(absent.stderr, /neither .* is there/);
+  });
+});
+
+test("acpx transcripts unpack: one conversation, or all; a damaged one is named and stops nothing", async () => {
+  await withBox(async (box) => {
+    const other = "0a1b2c3d-1111-4222-8333-777777777777";
+    putPacked(box.plain("subA"));
+    putPacked(box.plain("subB", other));
+    put(`${codexPath(box)}.zst`, codexFrame(TALK));
+    const one = cli(["transcripts", "unpack", ID]);
+    assert.equal(one.status, 0, one.stderr);
+    assert.equal(text(box.plain("subA")), TALK);
+    assert.ok(fs.existsSync(`${box.plain("subB", other)}.zst`));
+    assert.equal(cli(["transcripts", "unpack", ID]).status, 4);
+    assert.equal(cli(["transcripts", "unpack"]).status, 2);
+
+    const broken = put(`${box.plain("subC")}.zst`, "broken");
+    const all = cli(["transcripts", "unpack", "--all"]);
+    assert.equal(all.status, 1);
+    assert.match(all.stdout, /^failed .*is damaged/m);
+    assert.ok(fs.existsSync(broken));
+    assert.equal(text(box.plain("subB", other)), TALK);
+    assert.equal(text(codexPath(box)), TALK);
+    assert.equal(Math.round(fs.statSync(codexPath(box)).mtimeMs), OLD.getTime());
+  });
+});
