@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { inOwnFolder, openToAppend, readOwnFile, undefinedForForeign } from "./own-files.js";
 
 /**
  * `~/.acpx/conversations-packed/` (brick 234fb6c8): the nightly packer's limit and its lists.
@@ -27,16 +28,11 @@ export function packLockPath(): string {
 /** ⚠️ A limit that cannot be understood throws — the night then packs nothing — and never falls back. */
 export async function readPackLimit(): Promise<PackLimit | "off"> {
   const file = path.join(packStateDir(), "limit.json");
-  let raw: string;
-  try {
-    raw = await fs.readFile(file, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return FIRST_NIGHT;
-    }
-    throw error;
+  const raw = await readOwnFile(file); // a link: the night fails, and says so
+  if (raw === undefined) {
+    return FIRST_NIGHT;
   }
-  const parsed: unknown = JSON.parse(raw);
+  const parsed: unknown = JSON.parse(raw.toString("utf8"));
   const limit = isObject(parsed) ? parseLimit(parsed) : undefined;
   if (!limit) {
     throw new Error(
@@ -115,7 +111,8 @@ export class PackList {
   async add(row: PackRow): Promise<void> {
     if (!this.handle) {
       await fs.mkdir(listsDir(), { recursive: true, mode: 0o700 });
-      this.handle = await fs.open(this.file, "a", 0o600);
+      const name = path.basename(this.file);
+      this.handle = await inOwnFolder(listsDir(), async (at) => await openToAppend(at(name)));
     }
     await this.handle.appendFile(`${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`);
     await this.handle.sync();
@@ -133,10 +130,9 @@ export type CodexOrigin = { base?: string; parent?: string };
 export async function findPackedRow(plainPath: string): Promise<PackRow | undefined> {
   const names = await fs.readdir(listsDir()).catch((): string[] => []);
   for (const name of names.toSorted().toReversed()) {
-    const lines = (await fs.readFile(path.join(listsDir(), name), "utf8")).split("\n");
-    const row = lines
-      .map(parseRow)
-      .findLast((entry) => entry?.path === plainPath && entry.sha256 !== undefined);
+    const row = (await readList(name)).findLast(
+      (entry) => entry.path === plainPath && entry.sha256 !== undefined,
+    );
     if (row) {
       return row;
     }
@@ -158,9 +154,8 @@ export async function readKnownOrigins(): Promise<Map<string, CodexOrigin>> {
   const known = new Map<string, CodexOrigin>();
   const names = await fs.readdir(listsDir()).catch((): string[] => []);
   for (const name of names.toSorted()) {
-    for (const line of (await fs.readFile(path.join(listsDir(), name), "utf8")).split("\n")) {
-      const row = parseRow(line);
-      if (row && path.basename(row.path).startsWith("rollout-")) {
+    for (const row of await readList(name)) {
+      if (path.basename(row.path).startsWith("rollout-")) {
         learnOrigin(row, known);
       }
     }
@@ -177,10 +172,27 @@ function learnOrigin(row: PackRow, known: Map<string, CodexOrigin>): void {
   }
 }
 
-function parseRow(line: string): PackRow | undefined {
+/**
+ * ⚠️ Every agent can write here: a list that is a link is not read, and a row that is none (no `path`, a
+ * base that is no text) is skipped. Neither may end the night.
+ */
+async function readList(name: string): Promise<PackRow[]> {
+  const text = await readOwnFile(path.join(listsDir(), name)).catch(undefinedForForeign);
+  return (text?.toString("utf8") ?? "").split("\n").flatMap(parseRow);
+}
+
+function parseRow(line: string): PackRow[] {
   try {
-    return JSON.parse(line) as PackRow;
+    const row: unknown = JSON.parse(line);
+    if (!isObject(row) || typeof row.path !== "string") {
+      return [];
+    }
+    const text = (value: unknown): string | undefined =>
+      typeof value === "string" ? value : undefined;
+    const [base, parent, sha256] = [text(row.base), text(row.parent), text(row.sha256)];
+    const size = typeof row.size === "number" ? row.size : undefined;
+    return [{ ...(row as PackRow), base, parent, sha256, size }];
   } catch {
-    return undefined;
+    return [];
   }
 }

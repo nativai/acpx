@@ -8,22 +8,26 @@ import {
   MAX_COMPRESS_INPUT_BYTES,
   MAX_COMPRESSED_RATIO,
   sha256Hex,
-  writeNewFileSynced,
 } from "../archive/compressed.js";
 import type { HeldLock } from "../persistence/identity-file-lock.js";
 import { asidePathFor, compareWithList, putBack } from "./aside.js";
 import { removeOpenedStamp, withConversationLock } from "./conversation-lock.js";
 import { askServerAgain } from "./fresh-dir.js";
+import {
+  inOwnFolder,
+  isThere,
+  readOwnFile,
+  undefinedForForeign,
+  writeOwnNewFile,
+} from "./own-files.js";
 import type { Candidate } from "./pack-select.js";
 import type { CodexOrigin, PackAction, PackList } from "./pack-state.js";
 import {
   decodePacked,
   joinForms,
   openAndRead,
-  opensAsFile,
   packedPathFor,
   readConversationFile,
-  setTimeNotLater,
   unpackInPlace,
   type OpenedFile,
 } from "./packed-file.js";
@@ -61,24 +65,37 @@ export async function packConversation(candidate: Candidate, deps: PackDeps): Pr
     return { status: "left", why: "hardly smaller" };
   }
   const packedPath = packedPathFor(candidate.plainPath);
-  const temp = uniqueTempPath(packedPath);
+  assertGivesBack(packed, plain.bytes, packedPath);
+  const packedName = path.basename(packedPath);
+  const tempName = path.basename(uniqueTempPath(packedPath));
+  return await inOwnFolder(path.dirname(packedPath), async (at) => {
+    try {
+      // The slow part comes before the lock: nobody waits for the packing itself.
+      await writeOwnNewFile(at(tempName), packed, plain);
+      return await underLocks(candidate, async (locks) => {
+        const why = await whyNotPack(candidate, plain, deps);
+        if (why !== undefined) {
+          return { status: "left", why };
+        }
+        await fs.link(at(tempName), at(packedName));
+        await fsyncDir(at("."));
+        return await dropPlain(candidate, plain, packed.length, "packed", locks, deps);
+      });
+    } finally {
+      await fs.rm(at(tempName), { force: true });
+    }
+  });
+}
+
+function assertGivesBack(packed: Buffer, original: Buffer, packedPath: string): void {
+  let back: Buffer | undefined;
   try {
-    // The slow part comes before the lock: nobody waits for the packing itself.
-    await writeProven(temp, packed, plain, packedPath);
-    return await underLocks(candidate, async (locks) => {
-      const why = await whyNotPack(candidate, plain, deps);
-      if (why !== undefined) {
-        return { status: "left", why };
-      }
-      await fs.link(temp, packedPath);
-      await fsyncDir(path.dirname(packedPath));
-      const dropped = await dropPlain(candidate, plain, packed.length, "packed", locks, deps);
-      return dropped
-        ? { status: "packed", size: plain.bytes.length, packedSize: packed.length }
-        : { status: "left", why: "changed meanwhile" };
-    });
-  } finally {
-    await fs.rm(temp, { force: true });
+    back = decodePacked(packed, packedPath);
+  } catch {
+    // told below: whatever went wrong, these bytes prove nothing
+  }
+  if (!back?.equals(original)) {
+    throw new PackProofError(`${packedPath}: the packed bytes do not unpack to the original`);
   }
 }
 
@@ -98,20 +115,6 @@ function encode(candidate: Candidate, bytes: Buffer): Buffer {
   });
 }
 
-async function writeProven(
-  temp: string,
-  packed: Buffer,
-  plain: OpenedFile,
-  packedPath: string,
-): Promise<void> {
-  await writeNewFileSynced(temp, packed);
-  if (!decodePacked(await fs.readFile(temp), packedPath).equals(plain.bytes)) {
-    throw new PackProofError(`${packedPath}: the packed bytes do not unpack to the original`);
-  }
-  await fs.chmod(temp, plain.mode);
-  await setTimeNotLater(temp, plain.mtimeNs);
-}
-
 /** The second comparison, in the lock: the file is still the one that was packed, byte for byte. */
 async function whyNotPack(
   candidate: Candidate,
@@ -122,7 +125,7 @@ async function whyNotPack(
   if (!now || now.mtimeNs !== packedFrom.mtimeNs || !now.bytes.equals(packedFrom.bytes)) {
     return "changed meanwhile";
   }
-  if (await opensAsFile(packedPathFor(candidate.plainPath))) {
+  if (await isThere(packedPathFor(candidate.plainPath))) {
     return "both forms"; // settled by the next night
   }
   return await deps.whyNot(candidate, msOf(now));
@@ -142,7 +145,7 @@ async function dropPlain(
   action: PackAction,
   locks: HeldLock[],
   deps: PackDeps,
-): Promise<boolean> {
+): Promise<PackOutcome> {
   await deps.list.add({
     action,
     id: candidate.id,
@@ -157,14 +160,20 @@ async function dropPlain(
     await lock.assertHeld();
   }
   const aside = asidePathFor(candidate.plainPath);
-  await fs.rename(candidate.plainPath, aside);
-  await fsyncDir(path.dirname(candidate.plainPath));
-  if (!(await fs.readFile(aside)).equals(plain.bytes)) {
+  const same = await inOwnFolder(path.dirname(aside), async (at) => {
+    const asideAt = at(path.basename(aside));
+    await fs.rename(at(path.basename(candidate.plainPath)), asideAt);
+    await fsyncDir(at("."));
+    // Exchanged for a link in this very moment: not the same either.
+    const moved = await readOwnFile(asideAt).catch(undefinedForForeign);
+    return moved?.equals(plain.bytes) ?? false;
+  });
+  if (!same) {
     await putBack(aside, candidate.plainPath);
-    return false;
+    return { status: "left", why: "changed meanwhile" };
   }
   await removeOpenedStamp(candidate.id);
-  return true;
+  return { status: "packed", size: plain.bytes.length, packedSize };
 }
 
 export type AsideOutcome = { status: "removed"; size: number } | { status: "left"; why: string };
@@ -176,6 +185,32 @@ export type OwnFile = {
   id: string;
   origin: CodexOrigin;
 };
+
+async function removeOwn(file: string): Promise<void> {
+  const name = path.basename(file);
+  await inOwnFolder(path.dirname(file), async (at) => await fs.rm(at(name), { force: true }));
+}
+
+/**
+ * `transcripts unpack`: the original itself becomes the plain file again when it still begins with exactly
+ * what was packed. Whoever holds it open goes on writing into the conversation, and it needs no room.
+ * Call it holding the conversation's lock.
+ */
+export async function putOriginalBack(plainPath: string, asides: OwnFile[]): Promise<boolean> {
+  const packedPath = packedPathFor(plainPath);
+  const packed = asides.length > 0 ? await openAndRead(packedPath) : undefined;
+  if (!packed || (await isThere(plainPath))) {
+    return false;
+  }
+  const logical = decodePacked(packed.bytes, packedPath);
+  for (const { file } of asides) {
+    const original = await readOwnFile(file).catch(undefinedForForeign);
+    if (original?.subarray(0, logical.length).equals(logical)) {
+      return await putBack(file, plainPath);
+    }
+  }
+  return false;
+}
 
 export type SettleDeps = {
   places: () => Promise<string[]>;
@@ -206,7 +241,7 @@ export async function settleAside(
     }
     if (found.holder !== undefined) {
       await list.add({ action: "original-removed", ...row, detail: `held by ${found.holder}` });
-      await fs.unlink(own.file);
+      await removeOwn(own.file);
       return { status: "removed", size };
     }
     return plainOnly && found.seen.some(({ form }) => form === "packed")
@@ -324,8 +359,8 @@ export async function removeLeftover(
   return await ifFree(own.id, async () => {
     for (const place of await places()) {
       await askServerAgain(path.dirname(place));
-      if ((await opensAsFile(place)) || (await opensAsFile(packedPathFor(place)))) {
-        await fs.rm(own.file, { force: true });
+      if ((await isThere(place)) || (await isThere(packedPathFor(place)))) {
+        await removeOwn(own.file);
         return { status: "removed" };
       }
     }
@@ -402,10 +437,7 @@ async function settleForms(
     return await keep((error as Error).message);
   }
   if (old.equals(plain.bytes)) {
-    const dropped = await dropPlain(candidate, plain, packed.length, "finished", locks, deps);
-    return dropped
-      ? { status: "packed", size: plain.bytes.length, packedSize: packed.length }
-      : { status: "left", why: "changed meanwhile" };
+    return await dropPlain(candidate, plain, packed.length, "finished", locks, deps);
   }
   const joined = joinForms(plain.bytes, old);
   if (joined === "different") {
@@ -413,7 +445,7 @@ async function settleForms(
   }
   if (joined === "plain") {
     await deps.list.add({ action: "old-packed-removed", ...row, size: old.length });
-    await fs.unlink(packedPath);
+    await removeOwn(packedPath);
     return { status: "left", why: "old packed form removed" };
   }
   await deps.list.add({ action: "joined", ...row, size: joined.length });

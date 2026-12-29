@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { closeSync, constants, openSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -102,6 +102,25 @@ export type IdentityLockPolicy = {
    */
   mapAcquireError?: (error: unknown) => Error | undefined;
 };
+
+/**
+ * ⚠️ NO LINK IS FOLLOWED (brick 234fb6c8). Every agent can write where locks lie, the control pod takes
+ * them too, and the holder it read stands in warnings and time-outs: a link in the place of a lock would
+ * print a file only the control pod sees. A link reads as an unidentified holder; a pipe does not block.
+ */
+const READ_LOCK = {
+  encoding: "utf8",
+  flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+} as const;
+
+function readLockSync(lockPath: string): string {
+  const fd = openSync(lockPath, READ_LOCK.flag);
+  try {
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
 
 type ReadHolder = { raw: string; ageMs: number; body: Record<string, unknown> | undefined };
 
@@ -309,7 +328,7 @@ export function identityLockBody(legacyBody: Record<string, unknown>): Record<st
 
 async function lockAgeMs(lockPath: string): Promise<number> {
   try {
-    return Date.now() - (await fs.stat(lockPath)).mtimeMs;
+    return Date.now() - (await fs.lstat(lockPath)).mtimeMs;
   } catch {
     return 0;
   }
@@ -336,7 +355,7 @@ function isGoneError(error: unknown): boolean {
 async function readHolder(lockPath: string): Promise<ReadHolder | null> {
   let raw: string;
   try {
-    raw = await fs.readFile(lockPath, "utf8");
+    raw = await fs.readFile(lockPath, READ_LOCK);
   } catch (error) {
     if (isGoneError(error)) {
       return null;
@@ -809,7 +828,7 @@ function heldBy(raw: string | undefined, content: string): boolean {
  * LockLostError unless it still carries this holder's token. Call it IMMEDIATELY before the rename.
  */
 export async function assertLockHeld(lockPath: string, content: string): Promise<void> {
-  const raw = await fs.readFile(lockPath, "utf8").catch(() => undefined);
+  const raw = await fs.readFile(lockPath, READ_LOCK).catch(() => undefined);
   if (!heldBy(raw, content)) {
     throw new LockLostError(lockPath, raw ?? "");
   }
@@ -819,7 +838,7 @@ export async function assertLockHeld(lockPath: string, content: string): Promise
 export function assertLockHeldSync(lockPath: string, content: string): void {
   let raw: string | undefined;
   try {
-    raw = readFileSync(lockPath, "utf8");
+    raw = readLockSync(lockPath);
   } catch {
     raw = undefined;
   }

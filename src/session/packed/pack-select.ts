@@ -1,4 +1,4 @@
-import { createReadStream, type Stats } from "node:fs";
+import type { Stats } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +8,7 @@ import { knownTranscriptConfigDirs } from "../../config/subscription-transcript.
 import { MIN_COMPRESS_BYTES, ZST_SUFFIX } from "../archive/compressed.js";
 import { parseAside } from "./aside.js";
 import { codexSessionRoots } from "./open-conversation.js";
+import { openToRead } from "./own-files.js";
 import type { OwnFile } from "./pack-one.js";
 import type { CodexOrigin } from "./pack-state.js";
 
@@ -50,6 +51,9 @@ export type Selection = {
   newlySeen: Array<{ id: string; path: string; origin: CodexOrigin }>;
 };
 
+/** Links, hard links and what lies in a linked folder: never followed (`own-files.ts`). */
+export const LINK = "a link, not followed";
+
 type Found = { plain?: Stats; packed: boolean };
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -88,7 +92,9 @@ function leaveOut(selection: Selection, why: string): void {
 }
 
 function sort(candidate: Candidate, found: Found, now: number, selection: Selection): void {
-  if (found.packed) {
+  if (!found.plain?.isFile()) {
+    leaveOut(selection, LINK);
+  } else if (found.packed) {
     selection.both.push(candidate);
   } else if (candidate.size < MIN_COMPRESS_BYTES) {
     leaveOut(selection, "small");
@@ -111,7 +117,7 @@ async function noteOwn(file: string, now: number, selection: Selection): Promise
   }
   if (leftover) {
     // ⚠️ `ctime`: these files carry the conversation's own old modification time.
-    const info = await fs.stat(file).catch(() => undefined);
+    const info = await fs.lstat(file).catch(() => undefined);
     if (info && now - info.ctimeMs > LEFTOVER_AGE_MS) {
       const plainPath = leftover[1];
       selection.leftovers.push({ file, plainPath, id: conversationOf(plainPath), origin: {} });
@@ -140,10 +146,7 @@ async function claudeConfigDirs(): Promise<string[]> {
 async function selectClaude(now: number, selection: Selection): Promise<void> {
   const copies = new Map<string, Map<string, Found>>();
   for (const configDir of await claudeConfigDirs()) {
-    const projects = path.join(configDir, "projects");
-    for (const slug of await names(projects)) {
-      await scanClaudeDir(path.join(projects, slug), copies, now, selection);
-    }
+    await scanAccount(path.join(configDir, "projects"), copies, now, selection);
   }
   for (const [id, places] of copies) {
     if (places.size > 1) {
@@ -158,6 +161,26 @@ async function selectClaude(now: number, selection: Selection): Promise<void> {
       }
     }
   }
+}
+
+async function scanAccount(
+  projects: string,
+  copies: Map<string, Map<string, Found>>,
+  now: number,
+  selection: Selection,
+): Promise<void> {
+  for (const slug of (await isLink(projects)) ? [] : await names(projects)) {
+    const dir = path.join(projects, slug);
+    if (await isLink(dir)) {
+      leaveOut(selection, LINK);
+    } else {
+      await scanClaudeDir(dir, copies, now, selection);
+    }
+  }
+}
+
+async function isLink(dir: string): Promise<boolean> {
+  return (await fs.lstat(dir).catch(() => undefined))?.isSymbolicLink() ?? false;
 }
 
 async function scanClaudeDir(
@@ -197,7 +220,7 @@ async function note(places: Map<string, Found>, file: string, packed: boolean): 
   if (packed) {
     found.packed = true;
   } else {
-    found.plain = await fs.stat(file).catch(() => undefined);
+    found.plain = await fs.lstat(file).catch(() => undefined);
   }
 }
 
@@ -325,7 +348,10 @@ async function firstLine(file: string, packed: boolean): Promise<string> {
       }
     }
   };
-  const input = createReadStream(file);
+  const input = (await openToRead(file))?.createReadStream();
+  if (!input) {
+    throw new Error(`${file} is gone`);
+  }
   try {
     await (packed ? pipeline(input, zlib.createZstdDecompress(), take) : pipeline(input, take));
   } catch (error) {

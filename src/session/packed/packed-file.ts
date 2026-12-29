@@ -12,14 +12,21 @@ import {
   isArchivedFileCorrupt,
   parseFooter,
   permissionBits,
-  sha256Hex,
-  writeNewFileSynced,
   ZST_SUFFIX,
   zstdFrameLength,
 } from "../archive/compressed.js";
 import type { HeldLock } from "../persistence/identity-file-lock.js";
 import { asidePathFor, restoreOriginal } from "./aside.js";
 import { askServerAgain } from "./fresh-dir.js";
+import {
+  appendToOwnFile,
+  inOwnFolder,
+  isThere,
+  openToRead,
+  readOwnFile,
+  undefinedForForeign,
+  writeOwnNewFile,
+} from "./own-files.js";
 
 /**
  * A packed conversation file (brick 234fb6c8, CONTRACT.md 1, 2, 5): `<file>.jsonl.zst` beside where
@@ -127,7 +134,10 @@ function statedContentSize(data: Buffer): number | undefined {
 
 /** The file's own size, and the plain form's by what the file states; 0 when it states nothing. */
 export async function packedSizes(packedPath: string): Promise<{ packed: number; plain: number }> {
-  const handle = await fs.open(packedPath, "r");
+  const handle = await openToRead(packedPath);
+  if (!handle) {
+    return { packed: 0, plain: 0 };
+  }
   try {
     const { size } = await handle.stat();
     const codex = isCodexRolloutName(path.basename(packedPath));
@@ -169,14 +179,9 @@ export type OpenedFile = { bytes: Buffer; mtimeNs: bigint; mode: number };
  * content of a file that exists. ⚠️ "Not there" can still be a second old: see `askServerAgain`.
  */
 export async function openAndRead(file: string): Promise<OpenedFile | undefined> {
-  let handle: fs.FileHandle;
-  try {
-    handle = await fs.open(file, "r");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return undefined;
-    }
-    throw error;
+  const handle = await openToRead(file);
+  if (!handle) {
+    return undefined;
   }
   try {
     const stat = await handle.stat({ bigint: true });
@@ -187,18 +192,6 @@ export async function openAndRead(file: string): Promise<OpenedFile | undefined>
     };
   } finally {
     await handle.close();
-  }
-}
-
-export async function opensAsFile(file: string): Promise<boolean> {
-  try {
-    await (await fs.open(file, "r")).close();
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return false;
-    }
-    throw error;
   }
 }
 
@@ -219,28 +212,66 @@ export function joinForms(plain: Buffer, packed: Buffer): "plain" | "different" 
   if (plain.subarray(0, packed.length).equals(packed)) {
     return "plain";
   }
-  // latin1: every byte survives the way there and back.
-  const old = packed.toString("latin1").split("\n");
-  const added = plain.toString("latin1").split("\n");
-  // Without any such line (no harness writes that) its very first one has to do.
-  const first = old.map(markOf).find((mark) => mark !== undefined) ?? old[0];
-  if (added.some((line) => (markOf(line) ?? line) === first)) {
+  // Line by line over the bytes: as whole texts, one conversation of 128 MiB took 983 MB.
+  const added = [...linesOf(plain)].map((bytes) => ({
+    bytes,
+    text: textOf(bytes),
+    mark: markOf(bytes),
+  }));
+  const { first, repeated } = lookThrough(
+    packed,
+    new Set(added.filter(({ mark }) => mark !== undefined).map(({ text }) => text)),
+  );
+  if (added.some(({ text, mark }) => (mark ?? text) === first)) {
     return "different";
   }
-  const held = new Set(old.filter((line) => markOf(line) !== undefined));
-  const news = added.filter((line) => !held.has(line)).join("\n");
-  const newline = packed.at(-1) === 0x0a ? "" : "\n";
-  return Buffer.concat([packed, Buffer.from(newline + news, "latin1")]);
+  const newline = Buffer.from("\n");
+  const news = added
+    .filter(({ text }) => !repeated.has(text))
+    .flatMap(({ bytes }, at) => (at === 0 ? [bytes] : [newline, bytes]));
+  return Buffer.concat([packed, ...(packed.at(-1) === 0x0a ? [] : [newline]), ...news]);
+}
+
+/** The packed form's first mark (without any, no harness writes that, its first line), and what of `asked` it holds. */
+function lookThrough(
+  packed: Buffer,
+  asked: ReadonlySet<string>,
+): { first: string; repeated: ReadonlySet<string> } {
+  const repeated = new Set<string>();
+  let first: string | undefined;
+  let firstLine: string | undefined;
+  for (const line of linesOf(packed)) {
+    const text = textOf(line);
+    firstLine ??= text;
+    first ??= markOf(line);
+    if (asked.has(text)) {
+      repeated.add(text);
+    }
+  }
+  return { first: first ?? firstLine ?? "", repeated };
+}
+
+/** latin1: one character per byte, so different bytes never compare equal. */
+const textOf = (line: Buffer): string => line.toString("latin1");
+
+/** Every line without its newline; after a last newline one empty line, as `split` gives it. */
+function* linesOf(bytes: Buffer): Generator<Buffer> {
+  let start = 0;
+  for (let end = bytes.indexOf(0x0a); end !== -1; end = bytes.indexOf(0x0a, start)) {
+    yield bytes.subarray(start, end);
+    start = end + 1;
+  }
+  yield bytes.subarray(start);
 }
 
 /** What tells a line from every other one of its conversation; undefined for metadata without a time. */
-function markOf(line: string): string | undefined {
+function markOf(line: Buffer): string | undefined {
   try {
-    const { uuid, timestamp } = JSON.parse(line) as { uuid?: unknown; timestamp?: unknown };
+    const { uuid, timestamp } = JSON.parse(textOf(line)) as { uuid?: unknown; timestamp?: unknown };
     if (typeof uuid === "string") {
       return uuid;
     }
-    return timestamp === undefined ? undefined : line;
+    return timestamp === undefined ? undefined : textOf(line);
   } catch {
     return undefined;
   }
@@ -297,11 +328,10 @@ export async function unpackInPlace(plainPath: string, lock: HeldLock): Promise<
   const packedPath = packedPathFor(plainPath);
   const packed = await openAndRead(packedPath);
   if (!packed) {
-    return (await opensAsFile(plainPath)) ? "plain" : "absent";
+    return (await isThere(plainPath)) ? "plain" : "absent";
   }
-  const plain = await openAndRead(plainPath);
-  if (plain) {
-    return await joinInPlace(plainPath, plain, packed, lock);
+  if (await isThere(plainPath)) {
+    return await joinInPlace(plainPath, packed, lock);
   }
   let logical: Buffer;
   try {
@@ -314,29 +344,29 @@ export async function unpackInPlace(plainPath: string, lock: HeldLock): Promise<
   }
   try {
     await publishPlain(plainPath, logical, packed, lock);
-    await fs.rm(packedPath, { force: true });
     return "unpacked";
   } catch (error) {
-    throw notUnpacked(packedPath, error);
+    throw error instanceof ConversationNotOpenedError ? error : notUnpacked(packedPath, error);
   }
 }
 
 async function joinInPlace(
   plainPath: string,
-  plain: OpenedFile,
   packed: OpenedFile,
   lock: HeldLock,
 ): Promise<UnpackOutcome> {
   const packedPath = packedPathFor(plainPath);
-  const joined = joinedWith(plain, packed, packedPath);
-  if (!joined) {
+  // A plain form that is a link counts as plain: it is the harness's to open, never acpx's to follow.
+  const plain = await openAndRead(plainPath).catch(undefinedForForeign);
+  const joined = plain && joinedWith(plain, packed, packedPath);
+  if (!plain || !joined) {
     return "plain";
   }
   try {
     await replaceByJoined(plainPath, plain, joined, lock);
     return "joined"; // the packed form is an old one now, held in full by the plain: the packer removes it
   } catch (error) {
-    throw notUnpacked(packedPath, error);
+    throw error instanceof ConversationNotOpenedError ? error : notUnpacked(packedPath, error);
   }
 }
 
@@ -350,39 +380,25 @@ async function replaceByJoined(
   joined: Buffer,
   lock: HeldLock,
 ): Promise<void> {
-  const temp = uniqueTempPath(plainPath);
-  const aside = asidePathFor(plainPath);
-  try {
-    await writeNewFileSynced(temp, joined);
-    await fs.chmod(temp, fragment.mode | 0o600);
-    await setTimeNotLater(temp, fragment.mtimeNs);
-    await lock.assertHeld();
-    await fs.link(plainPath, aside);
-    await fs.rename(temp, plainPath);
-  } finally {
-    await fs.rm(temp, { force: true });
-  }
-  const gained = (await fs.readFile(aside)).subarray(fragment.bytes.length);
-  if (gained.length > 0) {
-    await fs.appendFile(plainPath, gained);
-  }
-  await fsyncDir(path.dirname(plainPath));
-}
-
-/**
- * The original's modification time, or up to 2 µs EARLIER, never later: node sets a time only to about a
- * microsecond, and atrium's cost recording opens every file again whose time moved forward.
- */
-export async function setTimeNotLater(file: string, mtimeNs: bigint): Promise<void> {
-  for (let earlier = 0n; earlier < 4n; earlier += 1n) {
-    // Half a µs up: a double this large is off by up to 0.24 µs, and node cuts off what is below 1 µs.
-    const seconds = (Number(mtimeNs / 1000n - earlier) + 0.5) / 1e6;
-    await fs.utimes(file, seconds, seconds);
-    if ((await fs.stat(file, { bigint: true })).mtimeNs <= mtimeNs) {
-      return;
+  const name = path.basename(plainPath);
+  const tempName = path.basename(uniqueTempPath(plainPath));
+  const asideName = path.basename(asidePathFor(plainPath));
+  await inOwnFolder(path.dirname(plainPath), async (at) => {
+    try {
+      const like = { mode: fragment.mode | 0o600, mtimeNs: fragment.mtimeNs };
+      await writeOwnNewFile(at(tempName), joined, like);
+      await lock.assertHeld();
+      await fs.link(at(name), at(asideName));
+      await fs.rename(at(tempName), at(name));
+    } finally {
+      await fs.rm(at(tempName), { force: true });
     }
-  }
-  throw new Error(`the modification time of ${file} cannot be set`);
+    const gained = (await readOwnFile(at(asideName)))?.subarray(fragment.bytes.length);
+    if (gained && gained.length > 0) {
+      await appendToOwnFile(at(name), gained);
+    }
+    await fsyncDir(at("."));
+  });
 }
 
 async function publishPlain(
@@ -391,18 +407,18 @@ async function publishPlain(
   packed: OpenedFile,
   lock: HeldLock,
 ): Promise<void> {
-  const temp = uniqueTempPath(plainPath);
-  try {
-    await writeNewFileSynced(temp, logical);
-    if (sha256Hex(await fs.readFile(temp)) !== sha256Hex(logical)) {
-      throw new Error("the unpacked file reads back differently");
+  const name = path.basename(plainPath);
+  const tempName = path.basename(uniqueTempPath(plainPath));
+  await inOwnFolder(path.dirname(plainPath), async (at) => {
+    try {
+      const like = { mode: packed.mode | 0o600, mtimeNs: packed.mtimeNs };
+      await writeOwnNewFile(at(tempName), logical, like);
+      await lock.assertHeld();
+      await fs.link(at(tempName), at(name));
+    } finally {
+      await fs.rm(at(tempName), { force: true });
     }
-    await fs.chmod(temp, packed.mode | 0o600);
-    await setTimeNotLater(temp, packed.mtimeNs);
-    await lock.assertHeld();
-    await fs.link(temp, plainPath);
-  } finally {
-    await fs.rm(temp, { force: true });
-  }
-  await fsyncDir(path.dirname(plainPath));
+    await fsyncDir(at("."));
+    await fs.rm(at(packedPathFor(name)), { force: true });
+  });
 }

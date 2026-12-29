@@ -4,6 +4,7 @@ import { assertBoxWideWriteAllowed } from "../../pod/foreign-write-guard.js";
 import { freeBytesAt } from "../archive/compress-sweep.js";
 import { withIdentityFileLock } from "../persistence/identity-file-lock.js";
 import { removeStampsOlderThan } from "./conversation-lock.js";
+import { inOwnFolder, NotOwnFileError } from "./own-files.js";
 import {
   packConversation,
   PackProofError,
@@ -13,7 +14,13 @@ import {
   type OwnFile,
   type PackDeps,
 } from "./pack-one.js";
-import { IDLE_MS, selectConversations, type Candidate, type Selection } from "./pack-select.js";
+import {
+  IDLE_MS,
+  LINK,
+  selectConversations,
+  type Candidate,
+  type Selection,
+} from "./pack-select.js";
 import {
   PackList,
   packLockPath,
@@ -101,6 +108,7 @@ export async function packOldConversations(options: NightlyPackOptions): Promise
     }
     assertBoxWideWriteAllowed("index", packLockPath());
     await fs.mkdir(packStateDir(), { recursive: true, mode: 0o700 });
+    await inOwnFolder(packStateDir(), async () => {}); // a link: refused before anything is written there
     await withIdentityFileLock(
       packLockPath(),
       PACKER_LOCK,
@@ -212,7 +220,11 @@ async function settle(
       leave(report, outcome.why);
     }
   } catch (error) {
-    report.failures.push({ path: plainPath, error: (error as Error).message });
+    if (error instanceof NotOwnFileError) {
+      leave(report, LINK);
+    } else {
+      report.failures.push({ path: plainPath, error: (error as Error).message });
+    }
   }
 }
 
@@ -319,22 +331,35 @@ async function packNext(
     }
     return undefined;
   } catch (error) {
-    const { message, code } = error as NodeJS.ErrnoException;
-    report.failures.push({ path: candidate.plainPath, error: message });
-    if (code === "ENOSPC" || code === "EDQUOT") {
-      return "disk full";
+    if (error instanceof NotOwnFileError) {
+      leave(report, LINK);
+      return undefined;
     }
-    await deps.list.add({
-      action: "failed",
-      id: candidate.id,
-      path: candidate.plainPath,
-      ...candidate.origin,
-      detail: message,
-    });
-    if (error instanceof PackProofError) {
-      throw error;
-    }
-    deps.failed += 1;
-    return deps.failed >= MAX_FAILURES ? "too many failures" : undefined;
+    return await noteFailure(candidate, error, report, deps);
   }
+}
+
+async function noteFailure(
+  candidate: Candidate,
+  error: unknown,
+  report: PackReport,
+  deps: NightDeps,
+): Promise<PackReport["ended"]> {
+  const { message, code } = error as NodeJS.ErrnoException;
+  report.failures.push({ path: candidate.plainPath, error: message });
+  if (code === "ENOSPC" || code === "EDQUOT") {
+    return "disk full";
+  }
+  await deps.list.add({
+    action: "failed",
+    id: candidate.id,
+    path: candidate.plainPath,
+    ...candidate.origin,
+    detail: message,
+  });
+  if (error instanceof PackProofError) {
+    throw error;
+  }
+  deps.failed += 1;
+  return deps.failed >= MAX_FAILURES ? "too many failures" : undefined;
 }

@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { access, copyFile, mkdir, open, rename, rm, stat } from "node:fs/promises";
+import { access, copyFile, mkdir, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { withOpenedConversation } from "../session/packed/open-conversation.js";
-import { opensAsFile, packedPathFor } from "../session/packed/packed-file.js";
+import { copyOwnFile, isThere, openToRead } from "../session/packed/own-files.js";
+import { packedPathFor } from "../session/packed/packed-file.js";
 import { namesAgentSession } from "../session/sleeping.js";
 import type { SessionRecord } from "../types.js";
 import {
@@ -180,7 +181,7 @@ export async function resolvePackedTranscriptPath(
     transcriptJsonlPath(configDir, cwd, acpSessionId),
     legacyTranscriptJsonlPath(configDir, cwd, acpSessionId),
   ])) {
-    if (!(await fileExists(plain)) && (await opensAsFile(packedPathFor(plain)))) {
+    if (!(await fileExists(plain)) && (await isThere(packedPathFor(plain)))) {
       return packedPathFor(plain);
     }
   }
@@ -514,7 +515,7 @@ async function placeFreshestCopy(
   await mkdir(path.dirname(activePath), { recursive: true });
   const temp = `${activePath}.acpx-port-${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
   try {
-    await copyFile(sourcePath, temp);
+    await copyOwnFile(sourcePath, temp);
     const sidecar = destinationExists
       ? await renameDestinationAside(activePath, path.basename(activePath, ".jsonl"))
       : undefined;
@@ -773,7 +774,11 @@ async function contentTimestampFromTail(filePath: string): Promise<{
   found?: { ms: number; iso: string };
   exhausted: boolean;
 }> {
-  const handle = await open(filePath, "r");
+  // No link is followed: `set profile` of an agent runs on the control pod, which sees more than the agent.
+  const handle = await openToRead(filePath);
+  if (!handle) {
+    return { exhausted: true };
+  }
   try {
     const { size } = await handle.stat();
     let end = size;

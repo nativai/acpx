@@ -10,8 +10,9 @@ import { deliveryBlockIn } from "../archive/delivery-file.js";
 import { isSessionRecordFileName } from "../persistence/session-dir-files.js";
 import { conversationOpenedAtMs } from "./conversation-lock.js";
 import { askServerAgain } from "./fresh-dir.js";
+import { isThere, openToRead, readOwnFile, undefinedForForeign } from "./own-files.js";
 import { IDLE_MS, type Candidate } from "./pack-select.js";
-import { isCodexRolloutName, opensAsFile } from "./packed-file.js";
+import { isCodexRolloutName } from "./packed-file.js";
 
 /** May a conversation be packed now (brick 234fb6c8, CONTRACT.md 6)? */
 
@@ -47,18 +48,22 @@ export async function readRecordNames(
 
 async function conversationIdOf(file: string): Promise<string | undefined> {
   try {
-    const handle = await fs.open(file, "r");
+    const handle = await openToRead(file);
     try {
-      const head = Buffer.alloc(RECORD_HEAD_BYTES);
-      const { bytesRead } = await handle.read(head, 0, RECORD_HEAD_BYTES, 0);
-      const inHead = ACP_SESSION_ID_RE.exec(head.toString("utf8", 0, bytesRead))?.[1];
-      return inHead ?? ACP_SESSION_ID_RE.exec(await handle.readFile("utf8"))?.[1];
+      return handle && (await firstIdIn(handle));
     } finally {
-      await handle.close();
+      await handle?.close();
     }
   } catch {
-    return undefined; // moved meanwhile: this conversation then counts as one without a session
+    return undefined; // moved meanwhile, or a link: this conversation counts as one without a session
   }
+}
+
+async function firstIdIn(handle: fs.FileHandle): Promise<string | undefined> {
+  const head = Buffer.alloc(RECORD_HEAD_BYTES);
+  const { bytesRead } = await handle.read(head, 0, RECORD_HEAD_BYTES, 0);
+  const inHead = ACP_SESSION_ID_RE.exec(head.toString("utf8", 0, bytesRead))?.[1];
+  return inHead ?? ACP_SESSION_ID_RE.exec(await handle.readFile("utf8"))?.[1];
 }
 
 export type StateDeps = {
@@ -133,7 +138,7 @@ async function whyInUse(
   if (hot && hot.closed !== true) {
     return "session open";
   }
-  if (await opensAsFile(queueLockFilePath(decodeURIComponent(safeId)))) {
+  if (await isThere(queueLockFilePath(decodeURIComponent(safeId)))) {
     return "lease";
   }
   return hot && (await deliveryBlockIn(folders.hotDir, safeId)) !== undefined
@@ -168,17 +173,18 @@ export async function placesOfConversation(
 
 /** Undefined only when the file is not there; one that cannot be understood reads as an open session. */
 async function readRecord(file: string): Promise<RecordNow | undefined> {
-  let raw: string;
+  let raw: Buffer | undefined;
   try {
-    raw = await fs.readFile(file, "utf8");
+    raw = await readOwnFile(file);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return undefined;
-    }
-    throw error;
+    undefinedForForeign(error); // anything else is thrown again
+    return { closed: false };
+  }
+  if (raw === undefined) {
+    return undefined;
   }
   try {
-    return JSON.parse(raw) as RecordNow;
+    return JSON.parse(raw.toString("utf8")) as RecordNow;
   } catch {
     return { closed: false };
   }

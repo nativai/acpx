@@ -484,8 +484,8 @@ test("no room to write the unpacked file: refused, the packed one stays, no left
     const plain = box.plain("subA");
     const packed = putPacked(plain);
     const real = fsp.open;
-    mock.method(fsp, "open", (async (file: string, flags: string, mode?: number) => {
-      if (flags === "wx") {
+    mock.method(fsp, "open", (async (file: string, flags: number, mode?: number) => {
+      if (file.endsWith(".tmp") && (flags & fs.constants.O_CREAT) !== 0) {
         throw Object.assign(new Error("no space left"), { code: "ENOSPC" });
       }
       return await real(file, flags, mode);
@@ -762,8 +762,8 @@ test("unpack --all goes on over a file that vanishes, a link to nothing and a fo
     assert.equal(all.code, 1);
     assert.equal(all.of(vanished)?.status, "gone");
     assert.equal(all.of(good)?.status, "unpacked");
-    assert.match(all.of(link)?.error ?? "", /link to nothing/);
-    assert.match(all.of(folder)?.error ?? "", /EISDIR|directory/i);
+    assert.match(all.of(link)?.error ?? "", /is a link or no regular file/);
+    assert.match(all.of(folder)?.error ?? "", /is a link or no regular file/);
     assert.equal(text(good), TALK);
 
     fs.rmSync(vanished);

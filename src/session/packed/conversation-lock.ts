@@ -9,6 +9,14 @@ import {
   type IdentityLockPolicy,
 } from "../persistence/identity-file-lock.js";
 import { askServerAgain } from "./fresh-dir.js";
+import {
+  inOwnFolder,
+  NotOwnFileError,
+  openToRead,
+  readOwnFile,
+  undefinedForForeign,
+  writeOwnNote,
+} from "./own-files.js";
 
 /**
  * One small lock per CONVERSATION (brick 234fb6c8, CONTRACT.md point 6): the nightly packer swaps a
@@ -78,23 +86,22 @@ function openedStampPath(conversationId: string): string {
 
 /** Call it holding the conversation's lock, before the harness starts. */
 export async function stampConversationOpened(conversationId: string): Promise<void> {
-  await fs.mkdir(openedStampDir(), { recursive: true, mode: 0o700 });
-  await fs.writeFile(openedStampPath(conversationId), `${conversationId}\n`, { mode: 0o600 });
+  await writeOwnNote(openedStampPath(conversationId), `${conversationId}\n`);
 }
 
 /** When the conversation was last opened; undefined when no start of this build opened it. */
 export async function conversationOpenedAtMs(conversationId: string): Promise<number | undefined> {
   await askServerAgain(openedStampDir());
   try {
-    const handle = await fs.open(openedStampPath(conversationId), "r");
+    const handle = await openToRead(openedStampPath(conversationId));
     try {
-      return (await handle.stat()).mtimeMs;
+      return (await handle?.stat())?.mtimeMs;
     } finally {
-      await handle.close();
+      await handle?.close();
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return undefined;
+    if (error instanceof NotOwnFileError) {
+      return Number.POSITIVE_INFINITY; // no note of ours: nobody may take this conversation for idle
     }
     throw error;
   }
@@ -102,7 +109,17 @@ export async function conversationOpenedAtMs(conversationId: string): Promise<nu
 
 /** The packer's: the conversation is packed, its last opening no longer matters. Holding the lock. */
 export async function removeOpenedStamp(conversationId: string): Promise<void> {
-  await fs.rm(openedStampPath(conversationId), { force: true });
+  await removeNote(queueKeyForSession(conversationId));
+}
+
+async function removeNote(name: string): Promise<void> {
+  try {
+    await inOwnFolder(openedStampDir(), async (at) => await fs.rm(at(name), { force: true }));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+  }
 }
 
 /**
@@ -113,24 +130,32 @@ export async function removeStampsOlderThan(ageMs: number, nowMs: number): Promi
   const dir = openedStampDir();
   for (const name of await fs.readdir(dir).catch((): string[] => [])) {
     const file = path.join(dir, name);
-    const info = await fs.stat(file).catch(() => undefined);
+    const info = await fs.lstat(file).catch(() => undefined);
     if (!info || nowMs - info.mtimeMs <= ageMs) {
       continue;
     }
-    const conversationId = (await fs.readFile(file, "utf8")).trim();
-    try {
-      await withConversationLock(
-        conversationId,
-        async () => {
-          const openedAt = await conversationOpenedAtMs(conversationId);
-          if (openedAt !== undefined && nowMs - openedAt > ageMs) {
-            await removeOpenedStamp(conversationId);
-          }
-        },
-        0,
-      );
-    } catch {
-      // in use right now: the next night looks again
+    const note = await readOwnFile(file).catch(undefinedForForeign);
+    const conversationId = note?.toString("utf8").trim() ?? "";
+    if (queueKeyForSession(conversationId) === name) {
+      await removeStampIfOld(conversationId, ageMs, nowMs);
     }
+    // Else it is no note of ours (a link, somebody's text): no start reads it, and it is not ours to remove.
+  }
+}
+
+async function removeStampIfOld(id: string, ageMs: number, nowMs: number): Promise<void> {
+  try {
+    await withConversationLock(
+      id,
+      async () => {
+        const openedAt = await conversationOpenedAtMs(id);
+        if (openedAt !== undefined && nowMs - openedAt > ageMs) {
+          await removeOpenedStamp(id);
+        }
+      },
+      0,
+    );
+  } catch {
+    // in use right now: the next night looks again
   }
 }

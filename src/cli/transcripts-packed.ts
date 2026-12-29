@@ -11,7 +11,9 @@ import {
   withConversationLock,
 } from "../session/packed/conversation-lock.js";
 import { codexSessionRoots } from "../session/packed/open-conversation.js";
-import { settleAside, type OwnFile } from "../session/packed/pack-one.js";
+import { isThere } from "../session/packed/own-files.js";
+import { putOriginalBack, settleAside, type OwnFile } from "../session/packed/pack-one.js";
+import { ASIDE_AGE_MS } from "../session/packed/pack-select.js";
 import { PackList } from "../session/packed/pack-state.js";
 import {
   isCodexRolloutName,
@@ -123,7 +125,7 @@ async function noRoomFor(
 
 const gib = (bytes: number): string => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 
-/** Only one of exactly the plain size is sure to go: a longer one holds late lines and may stay. */
+/** One that holds at least the packed content becomes the plain file itself: then nothing new is written. */
 async function sizeOfOriginal(
   plainPath: string,
   plain: number,
@@ -131,8 +133,8 @@ async function sizeOfOriginal(
 ): Promise<number> {
   let bytes = 0;
   for (const own of asides.filter((aside) => aside.plainPath === plainPath)) {
-    const info = await fs.stat(own.file).catch(() => undefined);
-    bytes += info?.size === plain ? plain : 0;
+    const info = await fs.lstat(own.file).catch(() => undefined);
+    bytes += info && info.size >= plain ? plain : 0;
   }
   return bytes;
 }
@@ -150,21 +152,25 @@ async function unpackEach(
     printRow(row);
   };
   for (const file of packed) {
-    count(await unpackOne(file, stamp));
-    for (const own of asides.filter((aside) => aside.plainPath === file.plainPath)) {
-      count(await settleOriginal(own));
-    }
+    count(await unpackOne(file, asides, stamp));
   }
-  const beside = new Set(packed.map(({ plainPath }) => plainPath));
-  for (const own of asides.filter((aside) => !beside.has(aside.plainPath))) {
-    count(await settleOriginal(own)); // reopened since the night: plain already
+  for (const own of asides) {
+    if (await isThere(own.file)) {
+      count(await settleOriginal(own)); // not put back: the conversation was reopened, or went on elsewhere
+    }
   }
   process.stderr.write(`acpx transcripts unpack: ${done - failed} done, ${failed} failed\n`);
   return failed > 0 ? EXIT_CODES.ERROR : EXIT_CODES.SUCCESS;
 }
 
-/** The way back leaves no conversation on the disk twice: its original goes when the plain file holds it. */
+/**
+ * An original that could not go back itself goes when the plain file holds it. ⚠️ Not before it is a day
+ * old: until then somebody may still write into it through an open file, and nobody would be told.
+ */
 async function settleOriginal(own: OwnFile): Promise<UnpackRow> {
+  if (Date.now() - (parseAside(own.file)?.sinceMs ?? 0) < ASIDE_AGE_MS) {
+    return { path: own.file, status: "original-kept", error: "less than a day old" };
+  }
   const list = new PackList(new Date().toISOString());
   try {
     const places = async (): Promise<string[]> => {
@@ -193,13 +199,16 @@ function rowText(row: UnpackRow): string {
 }
 
 /** One failure does not stop the rest: each file stands alone, and its packed form is untouched. */
-async function unpackOne(file: PackedFile, stamp: boolean): Promise<UnpackRow> {
+async function unpackOne(file: PackedFile, asides: OwnFile[], stamp: boolean): Promise<UnpackRow> {
+  const originals = asides.filter(({ plainPath }) => plainPath === file.plainPath);
   try {
     const outcome = await withConversationLock(file.id, async (lock) => {
       if (stamp) {
         await stampConversationOpened(file.id); // else the next night packs it again
       }
-      return await unpackInPlace(file.plainPath, lock);
+      return (await putOriginalBack(file.plainPath, originals))
+        ? "put-back"
+        : await unpackInPlace(file.plainPath, lock);
     });
     return { path: file.plainPath, ...(await rowFor(outcome, file)) };
   } catch (error) {
@@ -217,7 +226,7 @@ async function rowFor(outcome: UnpackOutcome, file: PackedFile): Promise<Omit<Un
   }
   return outcome === "plain"
     ? { status: "already-plain" }
-    : { status: "failed", error: `${file.packedPath} is a link to nothing` };
+    : { status: "failed", error: `${file.packedPath} is no file of its own` };
 }
 
 /** The id as given, and the harness's own id when acpx has a record of that session. */

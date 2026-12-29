@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { transcriptJsonlPath } from "../src/config/subscription-transcript.js";
 import { packOldConversations, type PackReport } from "../src/session/packed/nightly-pack.js";
+import { removeTempHomeSync } from "./temp-home.js";
 
 // Independent tester's rows for the nightly packer (brick 234fb6c8, VERIFICATION-2.md). Made-up
 // conversations, own HOME; between two nights every original set aside grows a day older.
@@ -96,7 +97,7 @@ async function withRig(run: (rig: Rig) => Promise<void>): Promise<void> {
         process.env[key] = value;
       }
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    removeTempHomeSync(home);
   }
 }
 

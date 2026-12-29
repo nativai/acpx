@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fsyncDir, sha256Hex, ZST_SUFFIX } from "../archive/compressed.js";
+import { inOwnFolder, readOwnFile, undefinedForForeign } from "./own-files.js";
 import { findPackedRow } from "./pack-state.js";
 
 /** Originals on their way out (brick 234fb6c8): `<conversation>.jsonl.<ms>.<uuid>.aside`, for one night. */
@@ -24,18 +25,22 @@ export function parseAside(file: string): { plainPath: string; sinceMs: number }
  * nothing is changed.
  */
 export async function putBack(aside: string, plainPath: string): Promise<boolean> {
-  try {
-    await fs.link(aside, plainPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      return false;
+  const name = path.basename(plainPath);
+  const asideName = path.basename(aside);
+  return await inOwnFolder(path.dirname(plainPath), async (at) => {
+    try {
+      await fs.link(at(asideName), at(name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        return false;
+      }
+      throw error;
     }
-    throw error;
-  }
-  await fs.unlink(aside);
-  await fs.rm(`${plainPath}${ZST_SUFFIX}`, { force: true });
-  await fsyncDir(path.dirname(plainPath));
-  return true;
+    await fs.unlink(at(asideName));
+    await fs.rm(at(`${name}${ZST_SUFFIX}`), { force: true });
+    await fsyncDir(at("."));
+    return true;
+  });
 }
 
 /**
@@ -65,10 +70,11 @@ export async function restoreOriginal(plainPath: string): Promise<boolean> {
   const dir = path.dirname(plainPath);
   for (const name of await fs.readdir(dir)) {
     const file = path.join(dir, name);
-    if (
-      parseAside(file)?.plainPath === plainPath &&
-      (await compareWithList(await fs.readFile(file), plainPath)) !== "unknown"
-    ) {
+    if (parseAside(file)?.plainPath !== plainPath) {
+      continue;
+    }
+    const original = await readOwnFile(file).catch(undefinedForForeign);
+    if (original && (await compareWithList(original, plainPath)) !== "unknown") {
       return await putBack(file, plainPath);
     }
   }
