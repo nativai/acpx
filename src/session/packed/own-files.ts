@@ -1,0 +1,307 @@
+import { constants, type BigIntStats } from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { ConversationNotOpenedError } from "../../errors.js";
+import { sha256Hex } from "../archive/compressed.js";
+
+/**
+ * THE ONE PLACE WHERE THIS FOLDER OPENS FILES (brick 234fb6c8).
+ *
+ * Every agent of the box can write where conversations, notes and lists lie, and `unpack` and the nightly
+ * packer run on the CONTROL POD, which sees files no agent sees. A link put in the place of a file would
+ * make the control pod read such a file into an agent's folder, or write over it. So: no link is followed,
+ * only a regular file is opened, never one that a linked folder leads to, and never one with a second name
+ * that is not acpx's own doing (a hard link).
+ *
+ * What changes something in a folder goes through `inOwnFolder`: the folder is opened once, checked, and
+ * then used by its open handle, so that exchanging it for a link in the middle changes nothing.
+ *
+ * ⚠️ DO NOT CALL `fs.open`, `readFile`, `writeFile`, `appendFile`, `stat`, `chmod`, `utimes` or
+ * `createReadStream` ON A PATH ANYWHERE ELSE IN HERE. `lstat` and `readdir` give no
+ * content away; `link`, `rename` and `rm` belong into `inOwnFolder`. `test/packed-links.test.ts` reads the source and names a new one.
+ */
+export class NotOwnFileError extends ConversationNotOpenedError {
+  constructor(file: string, what: string) {
+    super(
+      "PACKED_CONVERSATION_NOT_UNPACKED",
+      `${file} ${what}. acpx follows no link here: nothing was read and nothing was changed. Put the ` +
+        `file itself in its place`,
+    );
+  }
+}
+
+const { O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK } =
+  constants;
+
+/** This machine may remember a file's number of names for a second (NFS, `acregmax=1`). */
+const REMEMBERED_NAMES_MS = 1_200;
+
+/** Undefined when nothing is there; a link, a folder, a pipe, a file in a linked folder: `NotOwnFileError`. */
+async function openOwn(
+  file: string,
+  flags: number,
+  mode?: number,
+): Promise<fs.FileHandle | undefined> {
+  const opened = await openOnce(file, flags, mode);
+  if (opened !== "second name") {
+    return opened;
+  }
+  // acpx itself gives a file two names for a moment, and another machine may just have removed one.
+  await new Promise((resolve) => setTimeout(resolve, REMEMBERED_NAMES_MS));
+  const again = await openOnce(file, flags, mode);
+  if (again === "second name") {
+    throw new NotOwnFileError(file, "has a second name elsewhere (a hard link)");
+  }
+  return again;
+}
+
+async function openOnce(
+  file: string,
+  flags: number,
+  mode?: number,
+): Promise<fs.FileHandle | "second name" | undefined> {
+  let handle: fs.FileHandle;
+  try {
+    // O_NONBLOCK: a pipe in the place of a file must not hold the control pod for ever.
+    handle = await fs.open(file, flags | O_NOFOLLOW | O_NONBLOCK, mode);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT") {
+      return undefined;
+    }
+    if (code === "ELOOP" || code === "ENXIO" || code === "EISDIR") {
+      throw new NotOwnFileError(file, "is a link or no regular file");
+    }
+    throw error;
+  }
+  let own = false;
+  try {
+    own = await isOwn(handle, file);
+    return own ? handle : "second name";
+  } finally {
+    if (!own) {
+      await handle.close();
+    }
+  }
+}
+
+/** False for a file with a second name that is not acpx's own doing. */
+async function isOwn(handle: fs.FileHandle, file: string): Promise<boolean> {
+  const info = await handle.stat({ bigint: true });
+  if (!info.isFile()) {
+    throw new NotOwnFileError(file, "is a link or no regular file");
+  }
+  await assertOwnFolder(handle, path.dirname(file), file);
+  return info.nlink <= 1n || (await hasOnlyOwnNames(file, info));
+}
+
+/**
+ * Asked about what IS open, so nobody can change the answer between the question and the use. `handle` is
+ * the folder itself or a file in it.
+ */
+async function assertOwnFolder(handle: fs.FileHandle, dir: string, name: string): Promise<void> {
+  if (dir.startsWith(OPEN_FOLDERS)) {
+    return; // `inOwnFolder` has checked it
+  }
+  const isFolder = (await handle.stat()).isDirectory();
+  const real = await fs.readlink(`${OPEN_FOLDERS}${handle.fd}`).catch(() => undefined);
+  const realDir = real === undefined || isFolder ? real : path.dirname(real);
+  if (realDir !== undefined && !realDir.endsWith(ownFolders(dir))) {
+    throw new NotOwnFileError(name, `lies behind a linked folder (${realDir})`);
+  }
+}
+
+const OPEN_FOLDERS = "/proc/self/fd/";
+
+/**
+ * The folders whose names must be the real ones: from `projects` or `sessions` down, else the last one. An
+ * account's folder above them may be a link, and is one on real boxes.
+ */
+function ownFolders(dir: string): string {
+  const parts = path.resolve(dir).split(path.sep);
+  const top = Math.max(parts.lastIndexOf("projects"), parts.lastIndexOf("sessions"));
+  return path.sep + parts.slice(top === -1 ? -1 : top).join(path.sep);
+}
+
+/**
+ * acpx publishes by `link` and then removes the first name; killed in between, a conversation keeps two:
+ * its own, and a temporary one or an `.aside` beside it. Every other second name is somebody else's.
+ */
+async function hasOnlyOwnNames(file: string, info: BigIntStats): Promise<boolean> {
+  const dir = path.dirname(file);
+  const conversation = /^(.+?\.jsonl)/.exec(path.basename(file))?.[1];
+  if (conversation === undefined) {
+    return false;
+  }
+  let own = 0n;
+  for (const name of await fs.readdir(dir)) {
+    if (name.startsWith(conversation)) {
+      const other = await fs.lstat(path.join(dir, name), { bigint: true }).catch(() => undefined);
+      own += other?.ino === info.ino && other.dev === info.dev ? 1n : 0n;
+    }
+  }
+  return own >= info.nlink;
+}
+
+/**
+ * Runs `action` in a folder that is open, real and checked. `at(name)` is a path through the open folder:
+ * whoever exchanges the folder meanwhile exchanges nothing for us.
+ */
+export async function inOwnFolder<T>(
+  dir: string,
+  action: (at: (name: string) => string) => Promise<T>,
+): Promise<T> {
+  let folder: fs.FileHandle;
+  try {
+    folder = await fs.open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    throw code === "ELOOP" || code === "ENOTDIR"
+      ? new NotOwnFileError(dir, "is a link or no folder")
+      : error;
+  }
+  try {
+    await assertOwnFolder(folder, dir, dir);
+    const open = `${OPEN_FOLDERS}${folder.fd}`;
+    const base = (await fs.lstat(open).catch(() => undefined)) ? open : dir; // no /proc off Linux
+    return await action((name) => path.join(base, name));
+  } finally {
+    await folder.close();
+  }
+}
+
+/** For reading. The caller closes it. */
+export async function openToRead(file: string): Promise<fs.FileHandle | undefined> {
+  return await openOwn(file, O_RDONLY);
+}
+
+export async function readOwnFile(file: string): Promise<Buffer | undefined> {
+  const handle = await openToRead(file);
+  try {
+    return await handle?.readFile();
+  } finally {
+    await handle?.close();
+  }
+}
+
+const COPY_BYTES = 2 ** 20;
+
+/** `source`, itself and no link, into a new file. ENOENT when it is gone, as `copyFile` says it. */
+export async function copyOwnFile(source: string, target: string): Promise<void> {
+  const from = await openToRead(source);
+  if (!from) {
+    throw Object.assign(new Error(`ENOENT: ${source} is gone`), { code: "ENOENT" });
+  }
+  let to: fs.FileHandle | undefined;
+  try {
+    to = await openOwn(target, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+    const chunk = Buffer.alloc(COPY_BYTES);
+    for (;;) {
+      const { bytesRead } = await from.read(chunk, 0, chunk.length);
+      if (bytesRead === 0) {
+        break;
+      }
+      await to?.writeFile(chunk.subarray(0, bytesRead)); // all of it, from where the last one ended
+    }
+    await to?.chmod((await from.stat()).mode & 0o777);
+  } finally {
+    await to?.close();
+    await from.close();
+  }
+}
+
+/** True also for a link or a folder of that name: something is there, whatever it is. */
+export async function isThere(file: string): Promise<boolean> {
+  try {
+    const handle = await openToRead(file);
+    await handle?.close();
+    return handle !== undefined;
+  } catch (error) {
+    if (error instanceof NotOwnFileError) {
+      return true;
+    }
+    throw error;
+  }
+}
+
+/**
+ * A new file with exactly these bytes, read back and compared, with this mode and time — all through the
+ * one open file. Fails when anything of that name is there, a link too.
+ */
+export async function writeOwnNewFile(
+  file: string,
+  bytes: Buffer,
+  { mode, mtimeNs }: { mode: number; mtimeNs: bigint },
+): Promise<void> {
+  const handle = await openOwn(file, O_RDWR | O_CREAT | O_EXCL, 0o600);
+  if (!handle) {
+    throw new Error(`the folder of ${file} is gone`);
+  }
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+    const back = Buffer.alloc(bytes.length);
+    const { bytesRead } = await handle.read(back, 0, bytes.length, 0);
+    if (bytesRead !== bytes.length || sha256Hex(back) !== sha256Hex(bytes)) {
+      throw new Error(`${file} reads back differently`);
+    }
+    await handle.chmod(mode);
+    await setTimeNotLater(handle, mtimeNs);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * The original's modification time, or up to 2 µs EARLIER, never later: node sets a time only to about a
+ * microsecond, and atrium's cost recording opens every file again whose time moved forward.
+ */
+async function setTimeNotLater(handle: fs.FileHandle, mtimeNs: bigint): Promise<void> {
+  for (let earlier = 0n; earlier < 4n; earlier += 1n) {
+    // Half a µs up: a double this large is off by up to 0.24 µs, and node cuts off what is below 1 µs.
+    const seconds = (Number(mtimeNs / 1000n - earlier) + 0.5) / 1e6;
+    await handle.utimes(seconds, seconds);
+    if ((await handle.stat({ bigint: true })).mtimeNs <= mtimeNs) {
+      return;
+    }
+  }
+  throw new Error("the modification time cannot be set");
+}
+
+/** Its time becomes now; for a file that is not ours, nothing happens. */
+export async function touchOwnFile(file: string): Promise<void> {
+  const handle = await openToRead(file).catch(() => undefined);
+  const now = new Date();
+  await handle?.utimes(now, now).catch(() => {});
+  await handle?.close();
+}
+
+/** Writes a small file of acpx's own. A link in its place, or in its folder's place, is replaced. */
+export async function writeOwnNote(file: string, text: string): Promise<void> {
+  const dir = path.dirname(file);
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  if ((await fs.lstat(dir)).isSymbolicLink()) {
+    await fs.rm(dir);
+    await fs.mkdir(dir, { mode: 0o700 });
+  }
+  await inOwnFolder(dir, async (at) => {
+    const note = at(path.basename(file));
+    let handle: fs.FileHandle | undefined;
+    try {
+      handle = await openOwn(note, O_WRONLY | O_CREAT, 0o600);
+    } catch (error) {
+      if (!(error instanceof NotOwnFileError)) {
+        throw error;
+      }
+      await fs.rm(note, { force: true });
+      handle = await openOwn(note, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+    }
+    try {
+      // Emptied only now, when it is known to be ours: not by O_TRUNC while opening.
+      await handle?.truncate(0);
+      await handle?.writeFile(text);
+    } finally {
+      await handle?.close();
+    }
+  });
+}

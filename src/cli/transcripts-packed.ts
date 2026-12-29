@@ -149,7 +149,7 @@ async function rowFor(outcome: UnpackOutcome, file: PackedFile): Promise<Omit<Un
   }
   return outcome === "plain"
     ? { status: "already-plain" }
-    : { status: "failed", error: `${file.packedPath} is a link to nothing` };
+    : { status: "failed", error: `${file.packedPath} is no file of its own` };
 }
 
 /** The id as given, and the harness's own id when acpx has a record of that session. */

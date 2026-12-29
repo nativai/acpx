@@ -12,13 +12,12 @@ import {
   isArchivedFileCorrupt,
   parseFooter,
   permissionBits,
-  sha256Hex,
-  writeNewFileSynced,
   ZST_SUFFIX,
   zstdFrameLength,
 } from "../archive/compressed.js";
 import type { HeldLock } from "../persistence/identity-file-lock.js";
 import { askServerAgain } from "./fresh-dir.js";
+import { inOwnFolder, isThere, openToRead, writeOwnNewFile } from "./own-files.js";
 
 /**
  * A packed conversation file (brick 234fb6c8, CONTRACT.md 1, 2, 5): `<file>.jsonl.zst` beside where
@@ -126,7 +125,10 @@ function statedContentSize(data: Buffer): number | undefined {
 
 /** How many bytes more the plain form takes, by what the packed file states; 0 when it states nothing. */
 export async function packedGrowth(packedPath: string): Promise<number> {
-  const handle = await fs.open(packedPath, "r");
+  const handle = await openToRead(packedPath);
+  if (!handle) {
+    return 0;
+  }
   try {
     const { size } = await handle.stat();
     const codex = isCodexRolloutName(path.basename(packedPath));
@@ -168,14 +170,9 @@ type OpenedFile = { bytes: Buffer; mtimeNs: bigint; mode: number };
  * content of a file that exists. ⚠️ "Not there" can still be a second old: see `askServerAgain`.
  */
 async function openAndRead(file: string): Promise<OpenedFile | undefined> {
-  let handle: fs.FileHandle;
-  try {
-    handle = await fs.open(file, "r");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return undefined;
-    }
-    throw error;
+  const handle = await openToRead(file);
+  if (!handle) {
+    return undefined;
   }
   try {
     const stat = await handle.stat({ bigint: true });
@@ -186,18 +183,6 @@ async function openAndRead(file: string): Promise<OpenedFile | undefined> {
     };
   } finally {
     await handle.close();
-  }
-}
-
-export async function opensAsFile(file: string): Promise<boolean> {
-  try {
-    await (await fs.open(file, "r")).close();
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return false;
-    }
-    throw error;
   }
 }
 
@@ -233,8 +218,8 @@ export type UnpackOutcome = "plain" | "unpacked" | "absent";
  * compare, link (never overwrites), then remove the packed one. Call it holding the conversation's lock.
  */
 export async function unpackInPlace(plainPath: string, lock: HeldLock): Promise<UnpackOutcome> {
-  if (await opensAsFile(plainPath)) {
-    return "plain";
+  if (await isThere(plainPath)) {
+    return "plain"; // also a link: it is the harness's to open, never acpx's to follow
   }
   const packedPath = packedPathFor(plainPath);
   const packed = await openAndRead(packedPath);
@@ -244,27 +229,10 @@ export async function unpackInPlace(plainPath: string, lock: HeldLock): Promise<
   const logical = decodePacked(packed.bytes, packedPath);
   try {
     await publishPlain(plainPath, logical, packed, lock);
-    await fs.rm(packedPath, { force: true });
     return "unpacked";
   } catch (error) {
-    throw notUnpacked(packedPath, error);
+    throw error instanceof ConversationNotOpenedError ? error : notUnpacked(packedPath, error);
   }
-}
-
-/**
- * The original's modification time, or up to 2 µs EARLIER, never later: node sets a time only to about a
- * microsecond, and atrium's cost recording opens every file again whose time moved forward.
- */
-export async function setTimeNotLater(file: string, mtimeNs: bigint): Promise<void> {
-  for (let earlier = 0n; earlier < 4n; earlier += 1n) {
-    // Half a µs up: a double this large is off by up to 0.24 µs, and node cuts off what is below 1 µs.
-    const seconds = (Number(mtimeNs / 1000n - earlier) + 0.5) / 1e6;
-    await fs.utimes(file, seconds, seconds);
-    if ((await fs.stat(file, { bigint: true })).mtimeNs <= mtimeNs) {
-      return;
-    }
-  }
-  throw new Error(`the modification time of ${file} cannot be set`);
 }
 
 async function publishPlain(
@@ -273,18 +241,18 @@ async function publishPlain(
   packed: OpenedFile,
   lock: HeldLock,
 ): Promise<void> {
-  const temp = uniqueTempPath(plainPath);
-  try {
-    await writeNewFileSynced(temp, logical);
-    if (sha256Hex(await fs.readFile(temp)) !== sha256Hex(logical)) {
-      throw new Error("the unpacked file reads back differently");
+  const name = path.basename(plainPath);
+  const tempName = path.basename(uniqueTempPath(plainPath));
+  await inOwnFolder(path.dirname(plainPath), async (at) => {
+    try {
+      const like = { mode: packed.mode | 0o600, mtimeNs: packed.mtimeNs };
+      await writeOwnNewFile(at(tempName), logical, like);
+      await lock.assertHeld();
+      await fs.link(at(tempName), at(name));
+    } finally {
+      await fs.rm(at(tempName), { force: true });
     }
-    await fs.chmod(temp, packed.mode | 0o600);
-    await setTimeNotLater(temp, packed.mtimeNs);
-    await lock.assertHeld();
-    await fs.link(temp, plainPath);
-  } finally {
-    await fs.rm(temp, { force: true });
-  }
-  await fsyncDir(path.dirname(plainPath));
+    await fsyncDir(at("."));
+    await fs.rm(at(packedPathFor(name)), { force: true });
+  });
 }

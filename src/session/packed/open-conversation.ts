@@ -6,7 +6,8 @@ import type { HeldLock } from "../persistence/identity-file-lock.js";
 import { namesAgentSession } from "../sleeping.js";
 import { stampConversationOpened, withConversationLock } from "./conversation-lock.js";
 import { askServerAgain } from "./fresh-dir.js";
-import { notUnpacked, opensAsFile, packedPathFor, unpackInPlace } from "./packed-file.js";
+import { isThere, touchOwnFile } from "./own-files.js";
+import { notUnpacked, packedPathFor, unpackInPlace } from "./packed-file.js";
 
 /**
  * What every start of a harness on an EXISTING conversation does first (brick 234fb6c8): under the
@@ -63,11 +64,10 @@ async function openOnFullDisk(
   plainPaths: string[],
   cause: NodeJS.ErrnoException,
 ): Promise<void> {
-  const now = new Date();
   for (const plainPath of plainPaths) {
-    if (await opensAsFile(plainPath)) {
-      await fs.utimes(plainPath, now, now).catch(() => {});
-    } else if (await opensAsFile(packedPathFor(plainPath))) {
+    if (await isThere(plainPath)) {
+      await touchOwnFile(plainPath);
+    } else if (await isThere(packedPathFor(plainPath))) {
       throw notUnpacked(packedPathFor(plainPath), cause);
     }
   }
@@ -94,7 +94,7 @@ export async function unpackAll(plainPaths: string[], lock: HeldLock): Promise<s
 }
 
 async function isPackedOnly(plainPath: string): Promise<boolean> {
-  return !(await opensAsFile(plainPath)) && (await opensAsFile(packedPathFor(plainPath)));
+  return !(await isThere(plainPath)) && (await isThere(packedPathFor(plainPath)));
 }
 
 /** Where Codex may keep its conversations: the start's own home, and the box's shared store. */

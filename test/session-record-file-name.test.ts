@@ -582,6 +582,9 @@ const LISTING_INVENTORY: Readonly<Record<string, Listing>> = {
     "nothing: it opens a folder so that NFS asks again",
   ),
   "session/packed/open-conversation.ts::findCodexConversation": NOT("Codex's own conversations"),
+  "session/packed/own-files.ts::hasOnlyOwnNames": NOT(
+    "one transcript folder, for a file's second name",
+  ),
   "session/packed/open-conversation.ts::namesIn": NOT("one day's folder of Codex's conversations"),
   "cli/transcripts-packed.ts::readdirOrEmpty": NOT("the transcript folders of Claude and Codex"),
   "acp/codex-pool-home.ts::assertDatabasesComplete": NOT("the pod's own ~/.codex"),

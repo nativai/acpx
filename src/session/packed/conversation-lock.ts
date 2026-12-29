@@ -9,6 +9,7 @@ import {
   type IdentityLockPolicy,
 } from "../persistence/identity-file-lock.js";
 import { askServerAgain } from "./fresh-dir.js";
+import { NotOwnFileError, openToRead, writeOwnNote } from "./own-files.js";
 
 /**
  * One small lock per CONVERSATION (brick 234fb6c8, CONTRACT.md point 6): the nightly packer swaps a
@@ -78,23 +79,22 @@ function openedStampPath(conversationId: string): string {
 
 /** Call it holding the conversation's lock, before the harness starts. */
 export async function stampConversationOpened(conversationId: string): Promise<void> {
-  await fs.mkdir(openedStampDir(), { recursive: true, mode: 0o700 });
-  await fs.writeFile(openedStampPath(conversationId), `${conversationId}\n`, { mode: 0o600 });
+  await writeOwnNote(openedStampPath(conversationId), `${conversationId}\n`);
 }
 
 /** When the conversation was last opened; undefined when no start of this build opened it. */
 export async function conversationOpenedAtMs(conversationId: string): Promise<number | undefined> {
   await askServerAgain(openedStampDir());
   try {
-    const handle = await fs.open(openedStampPath(conversationId), "r");
+    const handle = await openToRead(openedStampPath(conversationId));
     try {
-      return (await handle.stat()).mtimeMs;
+      return (await handle?.stat())?.mtimeMs;
     } finally {
-      await handle.close();
+      await handle?.close();
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return undefined;
+    if (error instanceof NotOwnFileError) {
+      return Number.POSITIVE_INFINITY; // no note of ours: nobody may take this conversation for idle
     }
     throw error;
   }
