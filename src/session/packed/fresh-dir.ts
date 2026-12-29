@@ -15,21 +15,22 @@ import path from "node:path";
  * the memory and show nothing: test it on two machines.
  */
 export async function askServerAgain(dir: string): Promise<void> {
+  const parent = path.dirname(dir);
+  if (!(await openFolder(dir)) && parent !== dir) {
+    await askServerAgain(parent); // the folder itself may be a remembered absence
+    await openFolder(dir);
+  }
+}
+
+async function openFolder(dir: string): Promise<boolean> {
   try {
     await (await fs.opendir(dir)).close();
+    return true;
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
-    if (code !== "ENOENT" && code !== "ENOTDIR") {
-      throw error;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
     }
-    // The folder itself may be a remembered absence.
-    const parent = path.dirname(dir);
-    if (code === "ENOENT" && parent !== dir) {
-      await askServerAgain(parent);
-      await fs.opendir(dir).then(
-        async (opened) => await opened.close(),
-        () => {},
-      );
-    }
+    throw error;
   }
 }
