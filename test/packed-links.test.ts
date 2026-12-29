@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { mock } from "node:test";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import {
   ensureTranscriptAtConfigDir,
   transcriptJsonlPath,
@@ -16,8 +17,13 @@ import {
   conversationLockPath,
   openedStampDir,
   stampConversationOpened,
+  withConversationLock,
 } from "../src/session/packed/conversation-lock.js";
-import { openConversation } from "../src/session/packed/open-conversation.js";
+import {
+  codexSessionRoots,
+  findCodexConversation,
+  openConversation,
+} from "../src/session/packed/open-conversation.js";
 import { readConversationFile } from "../src/session/packed/packed-file.js";
 import { assertLockHeld } from "../src/session/persistence/identity-file-lock.js";
 import { removeTempHomeSync } from "./temp-home.js";
@@ -87,6 +93,7 @@ const cli = (args: string[]) =>
     env: { ...process.env },
     timeout: 30_000,
   });
+const other = (n: number): string => `0a1b2c3d-1111-4222-8333-00000000000${n}`;
 const refused = { detailCode: "PACKED_CONVERSATION_NOT_UNPACKED", retryable: false };
 
 test("the note of an opening: a link, a hard link or a linked folder in its place is replaced, never written through", async () => {
@@ -161,49 +168,155 @@ test("a plain file that is a link or a hard link: never read by acpx, never touc
   }
 });
 
-test("a linked session folder or projects folder is not entered; a linked account folder is, as on real boxes", async () => {
+test("a linked folder is not entered, whatever the folders behind it are called", async () => {
   for (const linked of ["projects/-workspace", "projects", ""]) {
-    await withBox(async (box) => {
-      const link = path.join(box.home, ".claude", linked);
-      const target = path.join(box.outside, "elsewhere");
-      fs.renameSync(link, target);
-      fs.symlinkSync(target, link);
-      fs.writeFileSync(`${box.plain}.zst`, packed);
-      const everything = () => (fs.readdirSync(target, { recursive: true }) as string[]).toSorted();
-      const before = everything();
-      if (linked === "") {
-        await openConversation(ID, () => [box.plain]);
-        assert.equal(fs.readFileSync(box.plain, "utf8"), TALK.repeat(100));
-        return;
-      }
-      await assert.rejects(
-        openConversation(ID, () => [box.plain]),
-        refused,
-        linked,
-      );
-      await assert.rejects(readConversationFile(box.plain), refused, linked);
-      assert.deepEqual(everything(), before, linked);
-    });
+    for (const behind of ["elsewhere", "projects/-workspace", "projects"]) {
+      await withBox(async (box) => {
+        const account = path.join(box.home, ".acpx/subscriptions/subA");
+        const plain = transcriptJsonlPath(account, "/workspace", ID);
+        fs.mkdirSync(path.dirname(plain), { recursive: true });
+        fs.writeFileSync(`${plain}.zst`, packed);
+        fs.writeFileSync(plain.replace(ID, other(1)), SECRET);
+        const link = path.join(account, linked);
+        const target = path.join(box.outside, behind);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.renameSync(link, target);
+        fs.symlinkSync(target, link);
+        const which = `${linked || "the account"} -> ${behind}`;
+        const { remember } = box as Box & { remember: () => void };
+        remember();
+        await assert.rejects(
+          openConversation(ID, () => [plain]),
+          refused,
+          which,
+        );
+        for (const file of [plain, plain.replace(ID, other(1))]) {
+          await assert.rejects(readConversationFile(file), refused, which);
+          const cat = cli(["cat", file]);
+          assert.deepEqual([cat.status, cat.stdout], [1, ""], which);
+        }
+        const session = { cwd: "/workspace", acpSessionId: other(1), acpx: undefined };
+        const newAccount = path.join(box.home, ".acpx/subscriptions/subB");
+        const lookup = { sourceConfigDirs: [account] };
+        await assert.rejects(
+          ensureTranscriptAtConfigDir(session, newAccount, lookup),
+          refused,
+          which,
+        );
+        box.untouched();
+      });
+    }
   }
 });
 
-test("a link in the place of the conversation's lock: what it points to is never printed", async () => {
+test("the links the boxes are built with go on working: an account beside the others, a pool pod's Codex store", async () => {
+  await withBox(async (box) => {
+    const accounts = path.join(box.home, ".acpx/subscriptions");
+    const real = transcriptJsonlPath(path.join(accounts, "real"), "/workspace", ID);
+    fs.mkdirSync(path.dirname(real), { recursive: true });
+    fs.writeFileSync(`${real}.zst`, packed);
+    fs.symlinkSync(path.join(accounts, "real"), path.join(accounts, "alias"));
+    const alias = transcriptJsonlPath(path.join(accounts, "alias"), "/workspace", ID);
+    await openConversation(ID, () => [alias]);
+    assert.equal(fs.readFileSync(real, "utf8"), TALK.repeat(100));
+
+    const store = path.join(box.home, ".acpx/codex/sessions");
+    const day = path.join(store, "2026/11/01");
+    fs.mkdirSync(day, { recursive: true });
+    fs.mkdirSync(path.join(box.home, ".codex"));
+    fs.symlinkSync(store, path.join(box.home, ".codex/sessions"));
+    const name = `rollout-2026-11-01T00-00-00-${other(1)}.jsonl`;
+    fs.writeFileSync(path.join(day, `${name}.zst`), zlib.zstdCompressSync(TALK.repeat(100)));
+    const roots = codexSessionRoots();
+    assert.equal(
+      roots[0],
+      path.join(box.home, ".codex/sessions"),
+      "the control: the link comes first",
+    );
+    await openConversation(other(1), async () => await findCodexConversation(other(1), roots));
+    assert.equal(fs.readFileSync(path.join(day, name), "utf8"), TALK.repeat(100));
+    box.untouched();
+
+    // The same link leading anywhere else is none of the boxes'.
+    fs.rmSync(path.join(box.home, ".codex/sessions"));
+    fs.symlinkSync(path.join(box.outside, "sessions"), path.join(box.home, ".codex/sessions"));
+    const foreign = path.join(box.outside, "sessions/2026/11/01");
+    fs.mkdirSync(foreign, { recursive: true });
+    fs.writeFileSync(path.join(foreign, name), SECRET);
+    const file = path.join(box.home, ".codex/sessions/2026/11/01", name);
+    await assert.rejects(readConversationFile(file), refused);
+  });
+});
+
+test("the temporary file exchanged before it gets its name: refused, the packed form stays, the name is free", async () => {
   await withBox(async (box) => {
     fs.writeFileSync(`${box.plain}.zst`, packed);
-    const lock = conversationLockPath(ID);
-    fs.mkdirSync(path.dirname(lock), { recursive: true });
-    fs.symlinkSync(box.secret, lock);
-    const old = new Date("2026-10-01T00:00:00.000Z");
-    fs.lutimesSync(lock, old, old); // a lock of nobody's, old enough to be broken at once
-    const got = cli(["unpack", ID]);
-    assert.equal(got.status, 0, got.stderr);
-    assert.doesNotMatch(got.stdout + got.stderr, /control pod/);
-    fs.symlinkSync(box.secret, lock);
+    const { link } = fsp;
+    let exchanged = false;
+    mock.method(fsp, "link", (async (from: string, to: string) => {
+      if (/\.jsonl\.\d.*\.tmp$/.test(from)) {
+        exchanged = true;
+        fs.rmSync(from);
+        fs.symlinkSync(box.secret, from);
+      }
+      await link(from, to);
+    }) as typeof fsp.link);
     await assert.rejects(
-      assertLockHeld(lock, SECRET),
-      (error: Error) => !error.message.includes("only"),
+      openConversation(ID, () => [box.plain]),
+      refused,
     );
+    assert.ok(exchanged);
     box.untouched();
+    assert.deepEqual(fs.readdirSync(path.dirname(box.plain)), [`${ID}.jsonl.zst`]);
+    await openConversation(ID, () => [box.plain]);
+    assert.equal(fs.readFileSync(box.plain, "utf8"), TALK.repeat(100));
+  });
+});
+
+test("the notes' folder as a link to nothing is replaced like any other", async () => {
+  await withBox(async (box) => {
+    fs.symlinkSync(path.join(box.outside, "none"), openedStampDir());
+    await stampConversationOpened(ID);
+    assert.ok(fs.lstatSync(openedStampDir()).isDirectory());
+    assert.equal(fs.readdirSync(openedStampDir()).length, 1);
+    box.untouched();
+  });
+});
+
+test("a link or a hard link in the place of a lock: messages name pid and pod, never what stands there", async () => {
+  for (const place of [fs.symlinkSync, fs.linkSync]) {
+    await withBox(async (box) => {
+      fs.writeFileSync(`${box.plain}.zst`, packed);
+      const lock = conversationLockPath(ID);
+      fs.mkdirSync(path.dirname(lock), { recursive: true });
+      place(box.secret, lock);
+      const old = new Date("2026-10-01T00:00:00.000Z");
+      fs.lutimesSync(lock, old, old); // a lock of nobody's, old enough to be broken at once
+      const got = cli(["unpack", ID]);
+      assert.equal(got.status, 0, got.stderr);
+      assert.match(got.stderr, /holder unidentified/, "the control: the lock was broken, and told");
+      assert.doesNotMatch(got.stdout + got.stderr, /the control pod/);
+      place(box.secret, lock);
+      const now = new Date();
+      fs.lutimesSync(lock, now, now);
+      const messages: string[] = [];
+      for (const held of [
+        async () => await assertLockHeld(lock, SECRET.slice(1)),
+        async () => await withConversationLock(ID, async () => {}, 50),
+      ]) {
+        await assert.rejects(held(), (error: Error) => messages.push(error.message) > 0);
+      }
+      assert.equal(messages.length, 2);
+      assert.doesNotMatch(messages.join(""), /the control pod/);
+      fs.lutimesSync(lock, old, old);
+      box.untouched();
+    });
+  }
+  await withBox(async () => {
+    await withConversationLock(ID, async () => {
+      const waiting = withConversationLock(ID, async () => {}, 50);
+      await assert.rejects(waiting, new RegExp(`holder pid ${process.pid}\\b`));
+    });
   });
 });
 

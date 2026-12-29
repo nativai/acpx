@@ -62,6 +62,7 @@ export const REVIEWED: Record<string, string> = {
     "runs in the owner, in the session's own pod: it takes only `workbench-exec` clients with exactly its own record id in their environ, and their ssh by pid and start ticks (`test/workbench-stop-clients.test.ts`); it signals none of them, only its own helper child",
   "pod/placement.ts": `PID 1's environ for pod facts (A-26): ${OWN_PROCESS}`,
   "process-identity.ts": PRIMITIVE,
+  "session/packed/own-files.ts": `/proc/self/fd, where a file THIS process holds open really lies: ${OWN_PROCESS}`,
   "process-liveness.ts": PRIMITIVE,
   "process-population.ts": `${PRIMITIVE}; its only caller, the seat backfill, hands it to a scoped sweep`,
   "process-tree-reap.ts":

@@ -1,5 +1,6 @@
 import { constants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { ConversationNotOpenedError } from "../../errors.js";
 import { sha256Hex } from "../archive/compressed.js";
@@ -106,21 +107,58 @@ async function assertOwnFolder(handle: fs.FileHandle, dir: string, name: string)
   const isFolder = (await handle.stat()).isDirectory();
   const real = await fs.readlink(`${OPEN_FOLDERS}${handle.fd}`).catch(() => undefined);
   const realDir = real === undefined || isFolder ? real : path.dirname(real);
-  if (realDir !== undefined && !realDir.endsWith(ownFolders(dir))) {
+  if (realDir !== undefined && !(await ownFolders(dir)).includes(realDir)) {
     throw new NotOwnFileError(name, `lies behind a linked folder (${realDir})`);
   }
 }
 
 const OPEN_FOLDERS = "/proc/self/fd/";
 
+const stateDir = (): string => path.resolve(process.env.ACPX_STATE_HOME || os.homedir(), ".acpx");
+
+const realOf = async (file: string): Promise<string | undefined> =>
+  await fs.realpath(file).catch(() => undefined);
+
 /**
- * The folders whose names must be the real ones: from `projects` or `sessions` down, else the last one. An
- * account's folder above them may be a link, and is one on real boxes.
+ * Where this folder may really lie: in its account's real folder, under exactly the names it is asked by.
+ *
+ * ⚠️ NOT "THE REAL PATH ENDS WITH THE SAME NAMES": `/elsewhere/projects/-workspace` does, too.
+ *
+ * One link below an account is by design: a pool pod's `~/.codex/sessions` leads to the box's shared store
+ * (`codex-pool-home.ts`; so on four of five boxes). Refusing it would end every reopening of Codex there.
  */
-function ownFolders(dir: string): string {
-  const parts = path.resolve(dir).split(path.sep);
+async function ownFolders(dir: string): Promise<string[]> {
+  const given = path.resolve(dir);
+  const parts = given.split(path.sep);
   const top = Math.max(parts.lastIndexOf("projects"), parts.lastIndexOf("sessions"));
-  return path.sep + parts.slice(top === -1 ? -1 : top).join(path.sep);
+  if (top === -1) {
+    return [path.join((await realOf(path.dirname(given))) ?? "", path.basename(given))];
+  }
+  const below = parts.slice(top);
+  const account = await accountFolder(parts.slice(0, top).join(path.sep) || path.sep);
+  const folders = account === undefined ? [] : [path.join(account, ...below)];
+  const state = await realOf(stateDir());
+  if (below[0] === "sessions" && state !== undefined) {
+    folders.push(path.join(state, "codex", ...below));
+  }
+  return folders;
+}
+
+/**
+ * The account's real folder. A link is an account only when it leads into the box's own place for accounts;
+ * anywhere else (`~/.claude`, a folder of its own in the registry) the folder must be itself.
+ */
+async function accountFolder(account: string): Promise<string | undefined> {
+  const [real, state] = [await realOf(account), await realOf(stateDir())];
+  if (real === undefined || account === stateDir()) {
+    return real;
+  }
+  if (state !== undefined && real.startsWith(path.join(state, "subscriptions") + path.sep)) {
+    return real;
+  }
+  const itself = path.join((await realOf(path.dirname(account))) ?? "", path.basename(account));
+  const leadsOut = account.startsWith(path.join(stateDir(), "subscriptions") + path.sep);
+  return real === itself && !leadsOut ? real : undefined;
 }
 
 /**
@@ -224,32 +262,64 @@ export async function isThere(file: string): Promise<boolean> {
   }
 }
 
+/** A written file that has no real name yet. The caller closes it, whatever happened. */
+export type NewFile = { publishAs: (name: string) => Promise<void>; close: () => Promise<void> };
+
 /**
  * A new file with exactly these bytes, read back and compared, with this mode and time — all through the
  * one open file. Fails when anything of that name is there, a link too.
+ *
+ * `publishAs` gives it its real name, never overwriting, and then asks whether that name IS this file: who
+ * exchanges the temporary one in between would make the conversation's name lead elsewhere. ⚠️ The file
+ * stays open until then: once closed and removed, its number is given to the next file, and both look alike.
+ * When it is another one, the name is taken away again, and the caller must remove nothing.
  */
 export async function writeOwnNewFile(
   file: string,
   bytes: Buffer,
-  { mode, mtimeNs }: { mode: number; mtimeNs: bigint },
-): Promise<void> {
+  like: { mode: number; mtimeNs: bigint },
+): Promise<NewFile> {
   const handle = await openOwn(file, O_RDWR | O_CREAT | O_EXCL, 0o600);
   if (!handle) {
     throw new Error(`the folder of ${file} is gone`);
   }
   try {
-    await handle.writeFile(bytes);
-    await handle.sync();
-    const back = Buffer.alloc(bytes.length);
-    const { bytesRead } = await handle.read(back, 0, bytes.length, 0);
-    if (bytesRead !== bytes.length || sha256Hex(back) !== sha256Hex(bytes)) {
-      throw new Error(`${file} reads back differently`);
-    }
-    await handle.chmod(mode);
-    await setTimeNotLater(handle, mtimeNs);
-  } finally {
+    await fill(handle, file, bytes, like);
+  } catch (error) {
     await handle.close();
+    throw error;
   }
+  return {
+    publishAs: async (name) => {
+      await fs.link(file, name);
+      const [written, found] = await Promise.all([
+        handle.stat({ bigint: true }),
+        fs.lstat(name, { bigint: true }).catch(() => undefined),
+      ]);
+      if (found?.dev !== written.dev || found.ino !== written.ino) {
+        await fs.rm(name, { force: true });
+        throw new NotOwnFileError(name, "is not the file that was written: it was exchanged");
+      }
+    },
+    close: async () => await handle.close(),
+  };
+}
+
+async function fill(
+  handle: fs.FileHandle,
+  file: string,
+  bytes: Buffer,
+  { mode, mtimeNs }: { mode: number; mtimeNs: bigint },
+): Promise<void> {
+  await handle.writeFile(bytes);
+  await handle.sync();
+  const back = Buffer.alloc(bytes.length);
+  const { bytesRead } = await handle.read(back, 0, bytes.length, 0);
+  if (bytesRead !== bytes.length || sha256Hex(back) !== sha256Hex(bytes)) {
+    throw new Error(`${file} reads back differently`);
+  }
+  await handle.chmod(mode);
+  await setTimeNotLater(handle, mtimeNs);
 }
 
 /**
@@ -279,11 +349,10 @@ export async function touchOwnFile(file: string): Promise<void> {
 /** Writes a small file of acpx's own. A link in its place, or in its folder's place, is replaced. */
 export async function writeOwnNote(file: string, text: string): Promise<void> {
   const dir = path.dirname(file);
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  if ((await fs.lstat(dir)).isSymbolicLink()) {
-    await fs.rm(dir);
-    await fs.mkdir(dir, { mode: 0o700 });
+  if ((await fs.lstat(dir).catch(() => undefined))?.isSymbolicLink()) {
+    await fs.rm(dir, { force: true }); // before `mkdir`: a link to nothing makes that fail
   }
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   await inOwnFolder(dir, async (at) => {
     const note = at(path.basename(file));
     let handle: fs.FileHandle | undefined;

@@ -17,7 +17,7 @@ import {
 } from "../archive/compressed.js";
 import type { HeldLock } from "../persistence/identity-file-lock.js";
 import { askServerAgain } from "./fresh-dir.js";
-import { inOwnFolder, isThere, openToRead, writeOwnNewFile } from "./own-files.js";
+import { inOwnFolder, isThere, openToRead, writeOwnNewFile, type NewFile } from "./own-files.js";
 
 /**
  * A packed conversation file (brick 234fb6c8, CONTRACT.md 1, 2, 5): `<file>.jsonl.zst` beside where
@@ -244,12 +244,14 @@ async function publishPlain(
   const name = path.basename(plainPath);
   const tempName = path.basename(uniqueTempPath(plainPath));
   await inOwnFolder(path.dirname(plainPath), async (at) => {
+    let written: NewFile | undefined;
     try {
       const like = { mode: packed.mode | 0o600, mtimeNs: packed.mtimeNs };
-      await writeOwnNewFile(at(tempName), logical, like);
+      written = await writeOwnNewFile(at(tempName), logical, like);
       await lock.assertHeld();
-      await fs.link(at(tempName), at(name));
+      await written.publishAs(at(name));
     } finally {
+      await written?.close();
       await fs.rm(at(tempName), { force: true });
     }
     await fsyncDir(at("."));
