@@ -115,7 +115,16 @@ export class PackList {
 
 export type CodexOrigin = { base?: string; parent?: string };
 
-/** What earlier nights noted about Codex files, by their plain path. A torn last line is skipped. */
+/** These rows are written by somebody who read the file's first line: "no base" is then an answer. */
+const READ_THE_FILE: ReadonlySet<PackAction> = new Set(["packed", "finished", "seen"]);
+
+/**
+ * What earlier nights noted about Codex files, by their plain path. A torn last line is skipped.
+ *
+ * ⚠️ A ROW THAT DOES NOT NAME A BASE NEVER ERASES ONE. What a conversation builds on never changes, and a
+ * forgotten base is packed from under its fork (it was, from the third night on: the row of the removed
+ * original did not name it).
+ */
 export async function readKnownOrigins(): Promise<Map<string, CodexOrigin>> {
   const known = new Map<string, CodexOrigin>();
   const names = await fs.readdir(listsDir()).catch((): string[] => []);
@@ -123,11 +132,20 @@ export async function readKnownOrigins(): Promise<Map<string, CodexOrigin>> {
     for (const line of (await fs.readFile(path.join(listsDir(), name), "utf8")).split("\n")) {
       const row = parseRow(line);
       if (row && path.basename(row.path).startsWith("rollout-")) {
-        known.set(row.path, { base: row.base, parent: row.parent });
+        learnOrigin(row, known);
       }
     }
   }
   return known;
+}
+
+function learnOrigin(row: PackRow, known: Map<string, CodexOrigin>): void {
+  const before = known.get(row.path) ?? {};
+  const base = row.base ?? before.base;
+  const parent = row.parent ?? before.parent;
+  if (base || parent || READ_THE_FILE.has(row.action)) {
+    known.set(row.path, { base, parent });
+  }
 }
 
 function parseRow(line: string): PackRow | undefined {

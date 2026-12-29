@@ -12,8 +12,9 @@ import {
 } from "../archive/compressed.js";
 import type { HeldLock } from "../persistence/identity-file-lock.js";
 import { removeOpenedStamp, withConversationLock } from "./conversation-lock.js";
+import { askServerAgain } from "./fresh-dir.js";
 import type { Candidate } from "./pack-select.js";
-import type { PackAction, PackList } from "./pack-state.js";
+import type { CodexOrigin, PackAction, PackList } from "./pack-state.js";
 import {
   asidePathFor,
   decodePacked,
@@ -184,56 +185,113 @@ async function putBack(aside: string, plainPath: string): Promise<boolean> {
 
 export type AsideOutcome = { status: "removed"; size: number } | { status: "left"; why: string };
 
-/** An original set aside by an earlier night: it goes when the conversation holds every byte of it. */
+/** A file of an earlier run and the conversation it belongs to. */
+export type OwnFile = {
+  file: string;
+  plainPath: string;
+  id: string;
+  origin: CodexOrigin;
+};
+
+/**
+ * An original set aside by an earlier night: it goes when the conversation holds every line of it, wherever
+ * a start would find that conversation now. `places` names its old place first, and the others only when
+ * asked: nearly always the old one is enough.
+ */
 export async function settleAside(
-  { aside, plainPath, id }: { aside: string; plainPath: string; id: string },
+  own: OwnFile,
+  places: () => Promise<string[]>,
   list: PackList,
 ): Promise<AsideOutcome> {
-  const settle = async (): Promise<AsideOutcome> => {
-    const original = await openAndRead(aside);
+  return await ifFree(own.id, async () => {
+    const original = await openAndRead(own.file);
     if (!original) {
       return { status: "left", why: "settled meanwhile" };
     }
     const size = original.bytes.length;
-    const now = await readConversationFile(plainPath);
-    if (now && holdsEveryLine(now.bytes, original.bytes)) {
-      await list.add({ action: "original-removed", id, path: plainPath, size });
-      await fs.unlink(aside);
+    const row = { id: own.id, path: own.plainPath, size, ...own.origin };
+    const found = await findHolder(original.bytes, own.plainPath, places);
+    if (found.holder !== undefined) {
+      await list.add({ action: "original-removed", ...row, detail: `held by ${found.holder}` });
+      await fs.unlink(own.file);
       return { status: "removed", size };
     }
-    const grew =
-      now?.form === "packed" && original.bytes.subarray(0, now.bytes.length).equals(now.bytes);
-    if (grew && (await putBack(aside, plainPath))) {
-      await list.add({ action: "put-back", id, path: plainPath, size, detail: "written to later" });
+    if (found.seen.length === 0) {
+      // Its conversation was deleted. ⚠️ This may be the last copy, so it stays; that is no failure.
+      return { status: "left", why: "set aside, and its conversation is gone" };
+    }
+    if (
+      isGrownOriginal(original.bytes, found.seen, own) &&
+      (await putBack(own.file, own.plainPath))
+    ) {
+      await list.add({ action: "put-back", ...row, detail: "written to later" });
       return { status: "left", why: "written to after it was packed: plain again" };
     }
     // ⚠️ Not appended by a machine: an old line at the end could make the harness go on from there.
-    const detail = `${aside} holds lines the conversation does not have`;
-    await list.add({ action: "aside-kept", id, path: plainPath, size, detail });
+    const detail = `${own.file} holds lines the conversation does not have`;
+    await list.add({ action: "aside-kept", ...row, detail });
     throw new Error(detail);
+  });
+}
+
+type Seen = { place: string; form: "plain" | "packed"; bytes: Buffer };
+
+/** The first place whose conversation holds every line; else everything that was seen on the way. */
+async function findHolder(
+  original: Buffer,
+  oldPlace: string,
+  places: () => Promise<string[]>,
+): Promise<{ holder?: string; seen: Seen[] }> {
+  const seen: Seen[] = [];
+  const look = async (place: string): Promise<boolean> => {
+    const found = await readConversationFile(place);
+    if (found) {
+      seen.push({ place, ...found });
+    }
+    return found !== undefined && holdsEveryLine(found.bytes, original);
   };
-  return await ifFree(id, settle);
+  if (await look(oldPlace)) {
+    return { holder: oldPlace, seen };
+  }
+  for (const place of (await places()).filter((other) => other !== oldPlace)) {
+    if (await look(place)) {
+      return { holder: place, seen };
+    }
+  }
+  return { seen };
+}
+
+/**
+ * Written to through an open file after it was set aside, and nobody has touched the packed form since.
+ * ⚠️ Only when no other account has the conversation: the late line would make this older state the newest.
+ */
+function isGrownOriginal(original: Buffer, seen: Seen[], { plainPath }: OwnFile): boolean {
+  const [only] = seen;
+  return (
+    seen.length === 1 &&
+    only.place === plainPath &&
+    only.form === "packed" &&
+    original.subarray(0, only.bytes.length).equals(only.bytes)
+  );
 }
 
 /**
  * A temporary file that a killed packing or unpacking left, as large as its conversation. It goes only
- * while a real form of that conversation is there: never the last form of anything.
+ * while a real form of that conversation is there, in any place: never the last form of anything.
  */
-export async function removeLeftover({
-  file,
-  plainPath,
-  id,
-}: {
-  file: string;
-  plainPath: string;
-  id: string;
-}): Promise<{ status: "removed" } | { status: "left"; why: string }> {
-  return await ifFree(id, async () => {
-    if (!(await opensAsFile(plainPath)) && !(await opensAsFile(packedPathFor(plainPath)))) {
-      throw new Error(`${file} is all that is left of this conversation; it stays`);
+export async function removeLeftover(
+  own: OwnFile,
+  places: () => Promise<string[]>,
+): Promise<{ status: "removed" } | { status: "left"; why: string }> {
+  return await ifFree(own.id, async () => {
+    for (const place of await places()) {
+      await askServerAgain(path.dirname(place));
+      if ((await opensAsFile(place)) || (await opensAsFile(packedPathFor(place)))) {
+        await fs.rm(own.file, { force: true });
+        return { status: "removed" };
+      }
     }
-    await fs.rm(file, { force: true });
-    return { status: "removed" };
+    return { status: "left", why: "a leftover, and its conversation is gone" };
   });
 }
 

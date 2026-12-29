@@ -7,6 +7,7 @@ import zlib from "node:zlib";
 import { knownTranscriptConfigDirs } from "../../config/subscription-transcript.js";
 import { MIN_COMPRESS_BYTES, ZST_SUFFIX } from "../archive/compressed.js";
 import { codexSessionRoots } from "./open-conversation.js";
+import type { OwnFile } from "./pack-one.js";
 import type { CodexOrigin } from "./pack-state.js";
 
 /** Which files the nightly packer may look at (brick 234fb6c8). Reads only. */
@@ -34,9 +35,9 @@ export type Selection = {
   /** Both forms are there: an interrupted packing, or an unpacking that was killed. */
   both: Candidate[];
   /** Temporary files a killed packing or unpacking left behind. */
-  leftovers: Array<{ file: string; plainPath: string; id: string }>;
+  leftovers: OwnFile[];
   /** Originals an earlier night set aside, old enough to be compared once more and removed. */
-  asides: Array<{ aside: string; plainPath: string; id: string }>;
+  asides: OwnFile[];
   leftOut: Record<string, number>;
   /** Packed Codex files no list knows yet. */
   newlySeen: Array<{ id: string; path: string; origin: CodexOrigin }>;
@@ -70,6 +71,9 @@ export async function selectConversations(
   };
   await selectClaude(now, selection);
   await selectCodex(now, known, selection);
+  for (const own of [...selection.asides, ...selection.leftovers]) {
+    own.origin = known.get(own.plainPath) ?? {};
+  }
   return selection;
 }
 
@@ -94,14 +98,15 @@ async function noteOwn(file: string, now: number, selection: Selection): Promise
   const aside = ASIDE_RE.exec(file);
   const leftover = LEFTOVER_RE.exec(file);
   if (aside && now - Number(aside[2]) >= ASIDE_AGE_MS) {
-    selection.asides.push({ aside: file, plainPath: aside[1], id: conversationOf(aside[1]) });
+    const plainPath = aside[1];
+    selection.asides.push({ file, plainPath, id: conversationOf(plainPath), origin: {} });
   }
   if (leftover) {
     // ⚠️ `ctime`: these files carry the conversation's own old modification time.
     const info = await fs.stat(file).catch(() => undefined);
     if (info && now - info.ctimeMs > LEFTOVER_AGE_MS) {
       const plainPath = leftover[1];
-      selection.leftovers.push({ file, plainPath, id: conversationOf(plainPath) });
+      selection.leftovers.push({ file, plainPath, id: conversationOf(plainPath), origin: {} });
     }
   }
   return aside !== null || leftover !== null;

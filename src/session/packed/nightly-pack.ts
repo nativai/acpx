@@ -10,6 +10,7 @@ import {
   removeLeftover,
   settleAside,
   settleBoth,
+  type OwnFile,
   type PackDeps,
 } from "./pack-one.js";
 import { IDLE_MS, selectConversations, type Candidate, type Selection } from "./pack-select.js";
@@ -23,9 +24,11 @@ import {
 } from "./pack-state.js";
 import {
   claudeDirsAStartKnows,
+  placesOfConversation,
   readRecordNames,
   whyNotNow,
   type SessionFolders,
+  type StateDeps,
 } from "./session-state.js";
 
 /**
@@ -126,7 +129,10 @@ async function look(options: NightlyPackOptions, report: PackReport): Promise<Se
 async function night(options: NightlyPackOptions, report: PackReport): Promise<void> {
   const now = options.now ?? Date.now;
   const selection = await look(options, report);
-  const wanted = [...selection.candidates, ...selection.both].flatMap(({ chain }) => chain);
+  const wanted = [
+    ...[...selection.candidates, ...selection.both].flatMap(({ chain }) => chain),
+    ...[...selection.asides, ...selection.leftovers].map(({ id }) => id),
+  ];
   const state = {
     folders: options.folders,
     records: await readRecordNames(options.folders, new Set(wanted)),
@@ -134,7 +140,8 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
     now,
   };
   const list = new PackList(new Date(now()).toISOString());
-  const deps: PackDeps = {
+  const deps: NightDeps = {
+    failed: 0,
     list,
     whyNot: async (candidate, mtimeMs) => await whyNotNow(candidate, mtimeMs, state),
   };
@@ -142,7 +149,7 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
     for (const seen of selection.newlySeen) {
       await list.add({ action: "seen", id: seen.id, path: seen.path, ...seen.origin });
     }
-    await cleanUp(selection, report, list);
+    await cleanUp(selection, report, list, state);
     report.ended = await packAll(selection, options, report, deps);
     await removeStampsOlderThan(Math.max(...Object.values(IDLE_MS)), now());
   } finally {
@@ -151,13 +158,22 @@ async function night(options: NightlyPackOptions, report: PackReport): Promise<v
 }
 
 /** What earlier runs left: temporary files of killed ones, and the originals set aside a night ago. */
-async function cleanUp(selection: Selection, report: PackReport, list: PackList): Promise<void> {
-  for (const leftover of selection.leftovers) {
-    await settle(leftover.plainPath, report, async () => await removeLeftover(leftover));
+async function cleanUp(
+  selection: Selection,
+  report: PackReport,
+  list: PackList,
+  state: StateDeps,
+): Promise<void> {
+  const placesOf =
+    ({ id, plainPath }: OwnFile) =>
+    async () =>
+      await placesOfConversation(id, plainPath, state);
+  for (const own of selection.leftovers) {
+    await settle(own.plainPath, report, async () => await removeLeftover(own, placesOf(own)));
   }
-  for (const entry of selection.asides) {
-    await settle(entry.plainPath, report, async () => {
-      const outcome = await settleAside(entry, list);
+  for (const own of selection.asides) {
+    await settle(own.plainPath, report, async () => {
+      const outcome = await settleAside(own, placesOf(own), list);
       if (outcome.status === "removed") {
         report.removed.files += 1;
         report.removed.bytes += outcome.size;
@@ -184,6 +200,9 @@ async function settle(
     report.failures.push({ path: plainPath, error: (error as Error).message });
   }
 }
+
+/** ⚠️ Only the packing's own failures end it: old cases of the clean-up must not stop every later night. */
+type NightDeps = PackDeps & { failed: number };
 
 type Work = { candidate: Candidate; run: typeof packConversation };
 
@@ -216,7 +235,7 @@ async function packAll(
   selection: Selection,
   options: NightlyPackOptions,
   report: PackReport,
-  deps: PackDeps,
+  deps: NightDeps,
 ): Promise<PackReport["ended"]> {
   const limit = report.limit as PackLimit;
   const started = performance.now();
@@ -266,7 +285,7 @@ function leave(report: PackReport, why: string): void {
 async function packNext(
   { candidate, run }: Work,
   report: PackReport,
-  deps: PackDeps,
+  deps: NightDeps,
 ): Promise<PackReport["ended"]> {
   try {
     const outcome = await run(candidate, deps);
@@ -294,6 +313,7 @@ async function packNext(
     if (error instanceof PackProofError) {
       throw error;
     }
-    return report.failures.length >= MAX_FAILURES ? "too many failures" : undefined;
+    deps.failed += 1;
+    return deps.failed >= MAX_FAILURES ? "too many failures" : undefined;
   }
 }

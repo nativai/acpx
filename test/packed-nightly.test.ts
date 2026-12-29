@@ -10,9 +10,13 @@ import test, { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { queueLockFilePath } from "../src/cli/queue/paths.js";
-import { transcriptJsonlPath } from "../src/config/subscription-transcript.js";
+import {
+  ensureTranscriptAtConfigDir,
+  legacyTranscriptJsonlPath,
+  transcriptJsonlPath,
+} from "../src/config/subscription-transcript.js";
 import { classifyArgv } from "../src/pod/command-classes.js";
-import { sha256Hex, zstdFrameLength } from "../src/session/archive/compressed.js";
+import { encodeArchiveZst, sha256Hex, zstdFrameLength } from "../src/session/archive/compressed.js";
 import {
   conversationOpenedAtMs,
   stampConversationOpened,
@@ -646,6 +650,133 @@ test("who can start it: not an agent's call, not from an agent pod", async () =>
   });
 });
 
+// ─── the nights after ──────────────────────────────────────────────────────────────────────────────
+
+test("reopened and moved to another account within a day: the original goes, whatever form and folder it is in now", async () => {
+  await withBox(async (box) => {
+    const move = async (n: number, cwd = CWD): Promise<string> => {
+      const target = path.join(box.home, ".acpx/subscriptions/subB");
+      const session = { cwd, acpSessionId: uuid(n), acpx: undefined };
+      const moved = await ensureTranscriptAtConfigDir(session, target);
+      assert.equal(moved.status, "ported");
+      return moved.activePath;
+    };
+    const [plainNow, packedNow] = [closed(box, 1), closed(box, 2)];
+    // An old spelling of a folder with a dot: the copy under the new account has the right one.
+    const dotted = "/workspace/a.b";
+    box.session(3, { cwd: dotted });
+    const oldSpelling = legacyTranscriptJsonlPath(
+      path.join(box.home, ".acpx/subscriptions/subA"),
+      dotted,
+      uuid(3),
+    );
+    put(oldSpelling, body(3), 30);
+    assert.equal((await box.night()).packed.files, 3);
+
+    const places = [await move(1), await move(2), await move(3, dotted)];
+    fs.appendFileSync(places[0], late(1));
+    fs.writeFileSync(`${places[1]}.zst`, encodeArchiveZst(fs.readFileSync(places[1])));
+    fs.rmSync(places[1]);
+    for (const old of [plainNow, packedNow, oldSpelling]) {
+      fs.rmSync(old); // what acpx does when the owner exits
+    }
+    aDayLater(box);
+    const report = await box.night();
+    assert.deepEqual([report.removed.files, report.failures], [3, []]);
+    assert.deepEqual(aDayLater(box), []);
+    assert.equal(fs.readFileSync(places[0], "utf8"), body(1) + late(1));
+  });
+});
+
+test("a line written into the original is not put back over a conversation that went on elsewhere", async () => {
+  await withBox(async (box) => {
+    const plain = closed(box, 1);
+    const open = fs.openSync(plain, "a");
+    await box.night();
+    fs.writeSync(open, late(1));
+    fs.closeSync(open);
+    const elsewhere = box.claude(1, { sub: "subB", days: 0, body: body(1) + late(2) });
+    aDayLater(box);
+    const report = await box.night();
+    assert.match(report.failures[0]?.error ?? "", /holds lines the conversation does not have/);
+    assert.ok(!fs.existsSync(plain));
+    assert.equal(fs.readFileSync(elsewhere, "utf8"), body(1) + late(2));
+    assert.equal(aDayLater(box).length, 1);
+  });
+});
+
+test("old cases of the clean-up are told every night, and never stop the packing", async () => {
+  await withBox(async (box) => {
+    const kept = Array.from({ length: 12 }, (_, n) => closed(box, 100 + n));
+    const open = kept.map((plain) => fs.openSync(plain, "a"));
+    await box.night();
+    for (const [n, plain] of kept.entries()) {
+      await openConversation(uuid(100 + n), () => [plain]);
+      fs.writeSync(open[n], late(n));
+      fs.closeSync(open[n]);
+    }
+    aDayLater(box);
+    const [broken, good] = [closed(box, 1, { days: 40 }), closed(box, 2, { days: 30 })];
+    const real = fsp.chmod;
+    mock.method(fsp, "chmod", (async (file: string, mode: number) => {
+      if (file.startsWith(broken)) {
+        throw new Error("this one file cannot be packed");
+      }
+      await real(file, mode);
+    }) as typeof fsp.chmod);
+    const report = await box.night();
+    assert.equal(report.failures.length, 13);
+    assert.equal(report.ended, "done");
+    assert.ok(isPlain(broken) && isPacked(good));
+  });
+});
+
+test("Codex: what a fork builds on stays plain in every later night, also when a row does not name it", async () => {
+  await withBox(async (box) => {
+    const base = box.codex(1);
+    const fork = box.codex(2, { base: uuid(1) });
+    const child = box.codex(3, { parent: uuid(4) });
+    box.codex(4);
+    for (const n of [1, 2, 4]) {
+      box.session(n);
+    }
+    await box.night();
+    assert.ok(isPacked(fork) && isPacked(child));
+    aDayLater(box);
+    const second = await box.night();
+    const removed = rows(second).filter((row) => row.action === "original-removed");
+    assert.equal(removed.find((row) => row.path === fork)?.base, uuid(1));
+    assert.equal(removed.find((row) => row.path === child)?.parent, uuid(4));
+    const lists = path.join(box.home, ".acpx/conversations-packed/lists");
+    for (const action of ["original-removed", "put-back", "aside-kept", "packed"]) {
+      const row = JSON.stringify({ action, id: uuid(2), path: fork });
+      fs.writeFileSync(path.join(lists, `9999-${action}.jsonl`), `${row}\n`);
+    }
+    for (let later = 3; later < 6; later += 1) {
+      aDayLater(box);
+      const report = await box.night();
+      assert.ok(isPlain(base), `night ${later}`);
+      assert.equal(report.leftOut["a fork builds on it"], 1);
+    }
+  });
+});
+
+test("a conversation deleted while its original is set aside: the file stays, told in its own words, no failure", async () => {
+  await withBox(async (box) => {
+    const plain = closed(box, 1);
+    await box.night();
+    fs.rmSync(`${plain}.zst`); // atrium's deletion removes both forms and knows nothing of the original
+    fs.rmSync(path.join(box.hot, "rec-1.json"));
+    for (let later = 0; later < 2; later += 1) {
+      const [aside] = aDayLater(box);
+      const report = await box.night();
+      assert.deepEqual([report.outcome, report.failures], ["applied", []]);
+      assert.deepEqual(report.leftOut, { "set aside, and its conversation is gone": 1 });
+      assert.equal(fs.readFileSync(aside, "utf8"), body(1));
+    }
+  });
+});
+
 test("limits: bytes, time, off, no room, and one that cannot be read packs nothing", async () => {
   await withBox(async (box) => {
     const files = [1, 2, 3].map((n) => closed(box, n, { days: 30 + n }));
@@ -719,7 +850,8 @@ test("a killed unpacking's large leftover goes after an hour, never the last for
     assert.ok(!fs.existsSync(own));
     assert.ok(fs.existsSync(foreign), "not a name of ours");
     assert.ok(fs.existsSync(lonely));
-    assert.match(report.failures[0]?.error ?? "", /all that is left of this conversation/);
+    assert.equal(report.leftOut["a leftover, and its conversation is gone"], 1);
+    assert.deepEqual(report.failures, []);
   });
 });
 

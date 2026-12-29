@@ -11,7 +11,7 @@ import { isSessionRecordFileName } from "../persistence/session-dir-files.js";
 import { conversationOpenedAtMs } from "./conversation-lock.js";
 import { askServerAgain } from "./fresh-dir.js";
 import { IDLE_MS, type Candidate } from "./pack-select.js";
-import { opensAsFile } from "./packed-file.js";
+import { isCodexRolloutName, opensAsFile } from "./packed-file.js";
 
 /** May a conversation be packed now (brick 234fb6c8, CONTRACT.md 6)? */
 
@@ -142,6 +142,29 @@ async function whyInUse(
 }
 
 type RecordNow = { closed?: unknown; cwd?: unknown };
+
+/**
+ * Where a start would look for this conversation: for Claude every account's folder, in both spellings of
+ * the session's own folder. An account change moves it there, and acpx then removes the old account's copy.
+ */
+export async function placesOfConversation(
+  id: string,
+  plainPath: string,
+  deps: Pick<StateDeps, "folders" | "records" | "claudeDirs">,
+): Promise<string[]> {
+  if (isCodexRolloutName(path.basename(plainPath))) {
+    return [plainPath];
+  }
+  const slugs = new Set([path.basename(path.dirname(plainPath))]);
+  for (const name of deps.records.get(id) ?? []) {
+    const { cwd } = await readSession(name, deps.folders);
+    slugs.add(transcriptCwdHash(cwd)).add(legacyTranscriptCwdHash(cwd));
+  }
+  const places = [...deps.claudeDirs].flatMap((dir) =>
+    [...slugs].map((slug) => path.join(dir, "projects", slug, `${id}.jsonl`)),
+  );
+  return [...new Set([plainPath, ...places])];
+}
 
 /** Undefined only when the file is not there; one that cannot be understood reads as an open session. */
 async function readRecord(file: string): Promise<RecordNow | undefined> {
