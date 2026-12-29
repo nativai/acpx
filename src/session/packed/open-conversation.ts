@@ -79,13 +79,19 @@ async function openOnFullDisk(
 /** Unpacks what is packed among these paths; returns the plain paths it put back. */
 export async function unpackAll(plainPaths: string[], lock: HeldLock): Promise<string[]> {
   const unpacked: string[] = [];
-  for (const plainPath of plainPaths) {
+  // Asked side by side: a Claude conversation may lie under any of a dozen accounts, on a network disk.
+  const packedOnly = await Promise.all(plainPaths.map(isPackedOnly));
+  for (const plainPath of plainPaths.filter((_, index) => packedOnly[index])) {
     if ((await unpackInPlace(plainPath, lock)) === "unpacked") {
       process.stderr.write(`[acpx] unpacked conversation ${plainPath}\n`);
       unpacked.push(plainPath);
     }
   }
   return unpacked;
+}
+
+async function isPackedOnly(plainPath: string): Promise<boolean> {
+  return !(await opensAsFile(plainPath)) && (await opensAsFile(packedPathFor(plainPath)));
 }
 
 /** Where Codex may keep its conversations: the start's own home, and the box's shared store. */

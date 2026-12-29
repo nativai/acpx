@@ -28,6 +28,7 @@ import { readConversationFile } from "../src/session/packed/packed-file.js";
 import { sweepOwnPodLocks } from "../src/session/persistence/identity-file-lock.js";
 import { refuseUnresumableConversation } from "../src/session/resume-precheck.js";
 import type { SessionRecord } from "../src/types.js";
+import { makePod, makeServiceAccountDir, makeTestHome, podEnv } from "./pod-kit/two-pods.js";
 
 // brick 234fb6c8, CONTRACT.md: a packed conversation of Claude or Codex is never lost, never empty and
 // never silent. Every row works on a made-up conversation in its own HOME.
@@ -486,6 +487,31 @@ test("acpx transcripts cat: either name, either form, exact bytes; exit 0, 1, 2,
     const absent = cli(["transcripts", "cat", box.plain("subB")]);
     assert.equal(absent.status, 4);
     assert.match(absent.stderr, /neither .* is there/);
+  });
+});
+
+test("acpx transcripts cat runs in the agent pod it is called in, in both spellings", async () => {
+  await withBox(async (box) => {
+    const plain = box.plain("subA");
+    putPacked(plain);
+    const pod = makePod("cat");
+    const home = makeTestHome(box.home, "agent-pod", pod);
+    const kit = { testHome: home, stateHome: home, saDir: makeServiceAccountDir(box.home) };
+    const env = { ...podEnv(pod, { ...kit, hostname: pod.name }), HOME: home };
+    // The first is answered before acpx loads; the global option sends the second the ordinary way,
+    // through the command table. `unpack` is the control: it is refused or sent home, never run here.
+    for (const spelling of [["transcripts"], ["--format", "text", "transcripts"]]) {
+      const args = [CLI, ...spelling, "cat", plain];
+      const got = spawnSync(process.execPath, args, { encoding: "utf8", env });
+      assert.equal(got.status, 0, got.stderr);
+      assert.equal(got.stdout, TALK);
+    }
+    const unpack = spawnSync(process.execPath, [CLI, "transcripts", "unpack", ID], {
+      encoding: "utf8",
+      env: { ...env, ACPX_CALL_HOME_BUDGET_MS: "200" },
+    });
+    assert.notEqual(unpack.status, 0);
+    assert.ok(!fs.existsSync(plain));
   });
 });
 
