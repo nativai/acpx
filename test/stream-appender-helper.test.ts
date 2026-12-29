@@ -173,8 +173,15 @@ export function streamAppendViolations(files: Map<string, string>): string[] {
   return violations;
 }
 
-/** Modules that use O_APPEND, reviewed: each appends to its OWN ledger file, none to a session stream. */
-const O_APPEND_REVIEWED = new Set<string>(["capacity/governor/notify.ts", "cli/message-ledger.ts"]);
+/**
+ * Modules that use O_APPEND, reviewed: each appends to its OWN ledger file, none to a session stream.
+ * `own-files.ts`: the packer's list, and a harness conversation it has just joined, under its lock.
+ */
+const O_APPEND_REVIEWED = new Set<string>([
+  "capacity/governor/notify.ts",
+  "cli/message-ledger.ts",
+  "session/packed/own-files.ts",
+]);
 
 /** Modules that name stream files by hand and also append, reviewed: their appends are not to a stream. */
 const HAND_BUILT_REVIEWED = new Set<string>([]);
