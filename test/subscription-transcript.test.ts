@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   ensureTranscriptAtConfigDir,
   portTranscript,
+  selectFreshestTranscript,
   transcriptCwdHash,
   transcriptJsonlPath,
 } from "../src/config/subscription-transcript.js";
@@ -15,6 +16,7 @@ import {
   conversation,
   exitLine,
   jsonl,
+  queueOperationLine,
   sha256File,
   writeFileAt,
 } from "./transcript-fixture-test-helpers.js";
@@ -557,5 +559,169 @@ test("D4: a last line longer than the 16 MiB scan cap falls back to mtime, never
       ensureOpts(dir, [src]),
     );
     assert.equal(result.status, "ported");
+  });
+});
+
+// --- brick 2802d17c: the last line of the CONVERSATION decides, not the last line ---
+// In `shapes()` P ends at minute 31 and the newer turn runs from minute 200 to 205.
+
+/** What the process left on the old account writes when a job ends and that account is used up. */
+function failedNoticeTurn(minute: number): string[] {
+  const timestamp = new Date(Date.UTC(2026, 9, 1, 0, minute)).toISOString();
+  return [
+    queueOperationLine(ACP_ID, minute),
+    JSON.stringify({
+      type: "user",
+      origin: { kind: "task-notification" },
+      message: { role: "user", content: "a job ended" },
+      uuid: "late-notice",
+      timestamp,
+    }),
+    JSON.stringify({
+      type: "assistant",
+      isApiErrorMessage: true,
+      message: { role: "assistant", model: "<synthetic>", content: [] },
+      uuid: "late-error",
+      timestamp,
+    }),
+  ];
+}
+
+const LATE_LINES: Array<[string, string[]]> = [
+  ["a queue-operation", [queueOperationLine(ACP_ID, 206)]],
+  ["a job's notice answered by an API error", failedNoticeTurn(206)],
+];
+
+for (const [name, late] of LATE_LINES) {
+  test(`2802d17c: late lines in the old copy do not win, and that copy is kept whole: ${name}`, async () => {
+    await withTempDir(async (dir) => {
+      const { pText, newerText } = shapes();
+      const oldBody = pText + jsonl(late);
+      const { src, dst, dstPath } = await dedupFixture(dir, oldBody, pText + newerText);
+      const result = await ensureTranscriptAtConfigDir(
+        transcriptRecord(),
+        dst,
+        ensureOpts(dir, [src]),
+      );
+      assert.equal(result.status, "ported");
+      assert.equal(await fs.readFile(dstPath, "utf8"), pText + newerText);
+      assert.equal(result.status === "ported" && result.supersededDisposition, "kept");
+      const sidecar = await supersededSidecar(dst);
+      assert.ok(sidecar);
+      assert.equal(await fs.readFile(sidecar, "utf8"), oldBody, "set aside byte for byte");
+    });
+  });
+
+  test(`2802d17c: late lines in another account's copy do not replace the one in place: ${name}`, async () => {
+    await withTempDir(async (dir) => {
+      const { pText, newerText } = shapes();
+      const oldBody = pText + jsonl(late);
+      const { src, dst, srcPath, dstPath } = await dedupFixture(dir, pText + newerText, oldBody);
+      const result = await ensureTranscriptAtConfigDir(
+        transcriptRecord(),
+        dst,
+        ensureOpts(dir, [src]),
+      );
+      assert.equal(result.status, "already-present");
+      assert.equal(await fs.readFile(dstPath, "utf8"), pText + newerText);
+      assert.equal(await fs.readFile(srcPath, "utf8"), oldBody);
+      assert.deepEqual(await sidecarsIn(dst), []);
+    });
+  });
+}
+
+test("2802d17c: a real newer turn in the old copy wins over later bookkeeping in the other", async () => {
+  await withTempDir(async (dir) => {
+    const { pText, newerText } = shapes();
+    const dstBody = pText + jsonl([queueOperationLine(ACP_ID, 300)]);
+    const { src, dst, dstPath } = await dedupFixture(dir, dstBody, pText + newerText);
+    const result = await ensureTranscriptAtConfigDir(
+      transcriptRecord(),
+      dst,
+      ensureOpts(dir, [src]),
+    );
+    assert.equal(result.status, "ported");
+    assert.equal(await fs.readFile(dstPath, "utf8"), pText + newerText);
+  });
+});
+
+test("2802d17c: an answered notice is a real turn, by the lines of its answer", async () => {
+  await withTempDir(async (dir) => {
+    const { pText, newerText } = shapes();
+    const answer = JSON.stringify({
+      type: "assistant",
+      message: { role: "assistant", model: "claude-opus-5-5", content: [] },
+      uuid: "answer",
+      timestamp: new Date(Date.UTC(2026, 9, 1, 0, 207)).toISOString(),
+    });
+    const srcBody = pText + jsonl([...failedNoticeTurn(206).slice(0, 2), answer]);
+    const { src, dst, dstPath } = await dedupFixture(dir, pText + newerText, srcBody);
+    const result = await ensureTranscriptAtConfigDir(
+      transcriptRecord(),
+      dst,
+      ensureOpts(dir, [src]),
+    );
+    assert.equal(result.status, "ported");
+    assert.equal(await fs.readFile(dstPath, "utf8"), srcBody);
+  });
+});
+
+test("2802d17c: three ranks — conversation, then bookkeeping with a time, then no time at all", async () => {
+  await withTempDir(async (dir) => {
+    const { p, pText } = shapes();
+    const bodies: Record<string, string> = {
+      untimed: jsonl([exitLine("cost-state", ACP_ID, p.lastUuid)]),
+      bookkeeping: jsonl([queueOperationLine(ACP_ID, 900)]),
+      conversation: pText,
+    };
+    const pick = async (...names: string[]) => {
+      const dirs = names.map((name) => path.join(dir, name));
+      for (const name of names) {
+        await writeFileAt(transcriptJsonlPath(path.join(dir, name), CWD, ACP_ID), bodies[name]);
+      }
+      const opts = ensureOpts(dir, dirs.slice(1));
+      const { best } = await selectFreshestTranscript(transcriptRecord(), dirs[0], opts);
+      return best && path.basename(best.configDir);
+    };
+    assert.equal(await pick("untimed", "bookkeeping", "conversation"), "conversation");
+    assert.equal(await pick("conversation", "bookkeeping", "untimed"), "conversation");
+    assert.equal(await pick("untimed", "bookkeeping"), "bookkeeping");
+    assert.equal(await pick("bookkeeping", "untimed"), "bookkeeping");
+  });
+});
+
+test("2802d17c: two copies of the same conversation — the one in place stays, whatever bookkeeping follows", async () => {
+  await withTempDir(async (dir) => {
+    const { pText } = shapes();
+    const srcBody = pText + jsonl([queueOperationLine(ACP_ID, 900)]);
+    const { src, dst, dstPath } = await dedupFixture(dir, pText, srcBody);
+    const result = await ensureTranscriptAtConfigDir(
+      transcriptRecord(),
+      dst,
+      ensureOpts(dir, [src]),
+    );
+    assert.equal(result.status, "already-present");
+    assert.equal(await fs.readFile(dstPath, "utf8"), pText);
+  });
+});
+
+test("2802d17c: a conversation line far behind 2 MiB of bookkeeping is still found", async () => {
+  await withTempDir(async (dir) => {
+    const { pText, newerText } = shapes();
+    const filler = JSON.stringify({
+      type: "queue-operation",
+      timestamp: "2026-10-01T00:40:00.000Z",
+      content: "f".repeat(1000),
+    });
+    const srcBody = pText + newerText + jsonl(Array.from({ length: 2048 }, () => filler));
+    const dstBody = pText + jsonl([queueOperationLine(ACP_ID, 900)]);
+    const { src, dst, dstPath } = await dedupFixture(dir, dstBody, srcBody);
+    const result = await ensureTranscriptAtConfigDir(
+      transcriptRecord(),
+      dst,
+      ensureOpts(dir, [src]),
+    );
+    assert.equal(result.status, "ported");
+    assert.equal(await fs.readFile(dstPath, "utf8"), srcBody);
   });
 });
