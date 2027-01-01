@@ -19,6 +19,7 @@ import { writeSessionRecord } from "../src/session/persistence.js";
 import { setPodLockDepsForTests } from "../src/session/persistence/identity-file-lock.js";
 import { loadOrRebuildSessionIndex } from "../src/session/persistence/index.js";
 import { parseSessionRecord } from "../src/session/persistence/parse.js";
+import { awaitPersistFailureMarkersForTesting } from "../src/session/persistence/persist-health.js";
 import {
   openSpawnLedgerForRecord,
   PodSpawnRecordWriter,
@@ -763,7 +764,22 @@ test("F-20 / F-7: the SECOND realpath ALONE (the canonical sessions dir, while t
   assert.equal(openSpawnLedgerForRecord(metadata, elsewhere), undefined);
 });
 
-test("F-20 / F-8: the lock's LINK step failing (a mount's hiccup, fd pressure) is the retried record-lock-unavailable — nothing written, no temp file left", async () => {
+const lockFiles = (f: Fixture): string[] =>
+  fs.readdirSync(f.sessions).filter((name) => name.includes(".lock"));
+
+/**
+ * What a refused write may leave on disk: the record as it was, plus ONE `persist_failure` mark naming the record lock.
+ * The mark is a second, intended write, started by the refusal and awaited by nobody in the product; it takes the same
+ * lock with a temp file of its own. ⚠️ Look at the folder only after `awaitPersistFailureMarkersForTesting()`: before
+ * that, its temp file reads as one the refused attempt left behind (brick 783eb48b).
+ */
+function assertOnlyTheMarkWasWritten(bytes: string, before: string): void {
+  const { persist_failure: mark, ...rest } = JSON.parse(bytes) as Record<string, unknown>;
+  assert.equal((mark as { cause?: string } | undefined)?.cause, "record_lock", "the mark is there");
+  assert.deepEqual(rest, JSON.parse(before), "nothing but the persist_failure mark written");
+}
+
+test("F-20 / F-8: the lock's LINK step failing (a mount's hiccup, fd pressure) is the retried record-lock-unavailable — nothing written but the persist_failure mark, no temp file left", async () => {
   const f = adoptedAgentPod();
   podDeps();
   const record = { ...parsedRecord(f), lastRequestId: "after link" };
@@ -776,13 +792,10 @@ test("F-20 / F-8: the lock's LINK step failing (a mount's hiccup, fd pressure) i
         code,
       );
     });
-    assert.deepEqual(
-      fs.readdirSync(f.sessions).filter((name) => name.includes(".lock")),
-      [],
-      `no lock temp file left behind after ${code}`,
-    );
+    await awaitPersistFailureMarkersForTesting();
+    assert.deepEqual(lockFiles(f), [], `no lock temp file left behind after ${code}`);
   }
-  assert.equal(f.recordBytes(), before, "nothing written");
+  assertOnlyTheMarkWasWritten(f.recordBytes(), before);
   // negative: a permanent errno on link is not relabelled
   await withLockLinkFailure("EACCES", async () => {
     await assert.rejects(
@@ -792,6 +805,27 @@ test("F-20 / F-8: the lock's LINK step failing (a mount's hiccup, fd pressure) i
   });
   await writeSessionRecord(record);
   assert.equal((JSON.parse(f.recordBytes()) as DiskRecord).last_request_id, "after link");
+  await awaitPersistFailureMarkersForTesting();
+});
+
+test("F-20 / F-8 negative: the LINK row's checks go red on a temp file that stays, on a changed field and on a missing mark", async () => {
+  const f = adoptedAgentPod();
+  const before = f.recordBytes();
+  const left = `${path.basename(f.recordFile)}.lock.4711.tmp`;
+  fs.writeFileSync(path.join(f.sessions, left), "");
+  await awaitPersistFailureMarkersForTesting();
+  assert.deepEqual(lockFiles(f), [left], "a real leftover is still seen after the wait");
+  const marked = { ...(JSON.parse(before) as object), persist_failure: { cause: "record_lock" } };
+  assertOnlyTheMarkWasWritten(JSON.stringify(marked), before);
+  assert.throws(
+    () =>
+      assertOnlyTheMarkWasWritten(
+        JSON.stringify({ ...marked, last_request_id: "after link" }),
+        before,
+      ),
+    /nothing but the persist_failure mark written/,
+  );
+  assert.throws(() => assertOnlyTheMarkWasWritten(before, before), /the mark is there/);
 });
 
 test("F-20 / F-8: REAL fd exhaustion (a child under `ulimit -n`, the kernel's own EMFILE) while taking the record lock is the retried record-lock-unavailable — not a raw errno, nothing written", () => {
