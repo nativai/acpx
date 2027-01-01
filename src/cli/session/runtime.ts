@@ -3992,9 +3992,12 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
       for (const delayMs of [0, 1_000]) {
         await waitMs(delayMs);
         if (!promptTurnActive) {
-          return; // ⚠️ never cancel the turn that came after this one
+          return;
         }
-        if ((await stoppedBeforeStart(record.acpxRecordId, ids)).size > 0) {
+        const stopped = (await stoppedBeforeStart(record.acpxRecordId, ids)).size > 0;
+        // ⚠️ Asked again after the read, with no `await` before the cancel: this turn can end during the read, and the
+        // cancel takes whatever turn the owner has then, the next message's too.
+        if (stopped && promptTurnActive) {
           await (options.cancelByStop?.() ?? client.requestCancelActivePrompt());
           return;
         }

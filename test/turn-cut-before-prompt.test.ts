@@ -536,7 +536,7 @@ async function answerLooks(
   rig: Rig,
   id: string,
   target: string,
-  stopped: () => Promise<boolean>,
+  stopped: (answerNoMore: () => void) => Promise<boolean>,
 ): Promise<() => Promise<void>> {
   const file = sessionFile(rig, id, ".delivery.json");
   const newPipe = async (): Promise<void> => {
@@ -549,7 +549,7 @@ async function answerLooks(
     while (!asking.signal.aborted) {
       const look = await fs.open(file, "w"); // returns once acpx reads
       await newPipe(); // the next look gets a pipe of its own
-      const items = (await stopped())
+      const items = (await stopped(() => asking.abort()))
         ? [
             {
               wireMessageId: target,
@@ -677,3 +677,42 @@ for (const joins of [false, true]) {
     });
   }
 }
+
+test("492f77e6: a look that is answered only after its turn has ended never cancels the next message's turn", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig, { autoSubscription: false });
+    const [target, next] = [randomUUID(), randomUUID()];
+    let afterAccepted = 0;
+    let held = false;
+    const end = await answerLooks(rig, id, target, async (answerNoMore) => {
+      afterAccepted += (await phasesOf(rig, id, target)).includes("accepted") ? 1 : 0;
+      if (afterAccepted < 2) {
+        return false;
+      }
+      // The look right after the sending. Hold its answer, and let the next message's own looks read a plain file.
+      answerNoMore();
+      const file = sessionFile(rig, id, ".delivery.json");
+      await fs.writeFile(`${file}.plain`, JSON.stringify({ items: [], paused: false }));
+      await fs.rename(`${file}.plain`, file);
+      await waitFor(
+        async () => (await phasesOf(rig, id, next)).includes("accepted"),
+        "the next turn",
+      );
+      held = true;
+      return true;
+    });
+    try {
+      await sendPrompt(rig, id, target, "sleep 1000");
+      await sendPrompt(rig, id, next, "sleep 6000"); // only now: it must be a turn of its own
+      assert.equal(held, true, "control: the answer came during the next turn");
+      assert.deepEqual(await phasesOf(rig, id, target), ["accepted", "done"]);
+      assert.deepEqual(
+        await phasesOf(rig, id, next),
+        ["accepted", "done"],
+        await diagnose(rig, id),
+      );
+    } finally {
+      await end();
+    }
+  });
+});
