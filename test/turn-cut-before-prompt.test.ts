@@ -485,3 +485,29 @@ test("492f77e6: two messages, one Stop: neither starts a turn; a message that wa
     assert.deepEqual(deliveryPhases(stream, other).at(-1), "done");
   });
 });
+
+test("492f77e6: a stopped message is not put into a running turn; one that was not stopped is", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig, { autoSubscription: false });
+    const [running, stopped, other] = [randomUUID(), randomUUID(), randomUUID()];
+    const sent = [sendPrompt(rig, id, running, "sleep 9000")];
+    await waitFor(
+      async () => promptFrameFor(await readText(sessionFile(rig, id, ".stream.ndjson")), running),
+      "the running turn's prompt",
+    );
+    await writeStop(rig, id, [stopped]);
+    sent.push(
+      sendPrompt(rig, id, stopped, "echo stopped"),
+      sendPrompt(rig, id, other, "echo mail"),
+    );
+    await Promise.all(sent);
+    const stream = await readText(sessionFile(rig, id, ".stream.ndjson"));
+    assert.deepEqual(deliveryPhases(stream, stopped), ["cancelled"], await diagnose(rig, id));
+    assert.equal(
+      userRowFor(await readText(sessionFile(rig, id, ".messages.ndjson")), stopped),
+      false,
+    );
+    assert.doesNotMatch(promptFrames(stream).join("\n"), /echo stopped/u);
+    assert.equal(deliveryPhases(stream, other).at(-1), "done", await diagnose(rig, id));
+  });
+});

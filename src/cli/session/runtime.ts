@@ -3954,6 +3954,55 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     }
   };
 
+  // brick 492f77e6 — the last look for messages that join a RUNNING turn (a fork's notice, a turn of the agent's own): the
+  // ones a person stopped end here. ⚠️ A cancel that passes while a message is still being prepared does not reach it: the
+  // agent would take the prompt as a new turn. So the callers look again when `client.cancelsSent` has moved.
+  const leaveOutStoppedInjected = async <
+    T extends Pick<TurnMember, "messageId" | "context" | "task">,
+  >(
+    members: T[],
+  ): Promise<T[]> => {
+    const ids = members.flatMap((member) => member.messageId ?? []);
+    const stopped = await stoppedBeforeStart(record.acpxRecordId, ids);
+    const rest: T[] = [];
+    for (const member of members) {
+      if (member.messageId === undefined || !stopped.has(member.messageId)) {
+        rest.push(member);
+        continue;
+      }
+      await appendDeliveryTerminal(member.context, "cancelled", { stopReason: "cancelled" });
+      if (member.task?.waitForCompletion) {
+        member.task.send({
+          type: "result",
+          requestId: member.task.requestId,
+          result: cancelledDeferredCopyResult(record),
+        });
+      }
+    }
+    return rest;
+  };
+
+  /** The injected message's User row, or undefined when it was stopped or already delivered: its terminal is written then. */
+  const startInjectedSingle = async (
+    task: QueueTask,
+    prompt: PromptInput,
+    context: DeliveryContext | undefined,
+  ): Promise<PromptStartResult | undefined> => {
+    const itself = [{ messageId: task.messageId, context, task }];
+    const cancelsBefore = client.cancelsSent;
+    if ((await leaveOutStoppedInjected(itself)).length === 0) {
+      return undefined;
+    }
+    const start = await recordPromptStart(prompt, task.messageId);
+    if (start.deduplicated) {
+      await appendDeliveryTerminal(context, "done", { stopReason: "deduplicated" });
+      sendInjectedDeduplicatedResultIfWaiting(task, start.record ?? record);
+      return undefined;
+    }
+    const passed = client.cancelsSent !== cancelsBefore;
+    return passed && (await leaveOutStoppedInjected(itself)).length === 0 ? undefined : start;
+  };
+
   const runInjectedSinglePrompt = async (
     sessionId: string,
     injectedTask: QueueTask,
@@ -3965,12 +4014,12 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     let absorbedDelivery: AbsorbedInjectedDelivery | undefined;
     let deferred = false;
     try {
-      const injectedPromptStart = await recordPromptStart(injectedPrompt, injectedTask.messageId);
-      if (injectedPromptStart.deduplicated) {
-        await appendDeliveryTerminal(injectedDeliveryContext, "done", {
-          stopReason: "deduplicated",
-        });
-        sendInjectedDeduplicatedResultIfWaiting(injectedTask, injectedPromptStart.record ?? record);
+      const injectedPromptStart = await startInjectedSingle(
+        injectedTask,
+        injectedPrompt,
+        injectedDeliveryContext,
+      );
+      if (!injectedPromptStart) {
         return;
       }
       const injectedMessageId = injectedPromptStart.messageId;
@@ -4029,7 +4078,11 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     const absorbed = new Map<TurnMember, AbsorbedInjectedDelivery>();
     let deferred = false;
     try {
-      unsettled = await startInjectedBatchMembers(unsettled);
+      const cancelsBefore = client.cancelsSent;
+      unsettled = await startInjectedBatchMembers(await leaveOutStoppedInjected(unsettled));
+      if (client.cancelsSent !== cancelsBefore) {
+        unsettled = await leaveOutStoppedInjected(unsettled);
+      }
       if (unsettled.length > 0) {
         await sendInjectedBatch(sessionId, unsettled, absorbed);
       }
@@ -5125,7 +5178,9 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
       return;
     }
     options.batch?.push(...gathered);
-    const started = await recordBatchStart(gathered.map(turnMemberForTask));
+    const started = await recordBatchStart(
+      await leaveOutStoppedInjected(gathered.map(turnMemberForTask)),
+    );
     for (const member of started.deduplicated) {
       await appendDeliveryTerminal(member.context, "done", { stopReason: "deduplicated" });
     }
