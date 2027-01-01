@@ -226,7 +226,7 @@ async function writeRegistry(subsDir: string, locked: Record<string, boolean>): 
   );
 }
 
-const sessionFile = (rig: Rig, id: string, suffix: string) =>
+const sessionFile = (rig: Pick<Rig, "homeDir">, id: string, suffix: string) =>
   path.join(rig.homeDir, ".acpx", "sessions", `${encodeURIComponent(id)}${suffix}`);
 const readText = async (file: string) => await fs.readFile(file, "utf8").catch(() => "");
 
@@ -274,7 +274,7 @@ type AcpxEvent = {
   reap?: Record<string, unknown>;
 };
 /** Every `acpx_event` in the session's messages log, in order. */
-async function acpxEvents(rig: Rig, id: string): Promise<AcpxEvent[]> {
+async function acpxEvents(rig: Pick<Rig, "homeDir">, id: string): Promise<AcpxEvent[]> {
   const found: AcpxEvent[] = [];
   const visit = (value: unknown) => {
     if (!value || typeof value !== "object") {
@@ -305,12 +305,30 @@ function lastJson(result: Run): Record<string, unknown> {
   }
 }
 
-async function waitFor(what: string, ready: () => boolean | Promise<boolean>): Promise<void> {
-  const deadline = Date.now() + WAIT_MS;
+async function waitFor(
+  what: string,
+  ready: () => boolean | Promise<boolean>,
+  waitMs = WAIT_MS,
+): Promise<void> {
+  const deadline = Date.now() + waitMs;
   while (!(await ready())) {
-    assert.ok(Date.now() < deadline, `${what} never happened within ${WAIT_MS} ms`);
+    assert.ok(Date.now() < deadline, `${what} never happened within ${waitMs} ms`);
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+}
+
+/** Waits for an entry of this kind in the session's messages log; red, by name, when it never comes. */
+async function waitForEvent(
+  rig: Pick<Rig, "homeDir">,
+  id: string,
+  kind: string,
+  waitMs = WAIT_MS,
+): Promise<void> {
+  await waitFor(
+    `a ${kind} entry in the session's messages`,
+    async () => (await acpxEvents(rig, id)).some((event) => event.kind === kind),
+    waitMs,
+  );
 }
 
 async function diag(rig: Rig, id: string): Promise<string> {
@@ -677,8 +695,9 @@ test("N3/T5: a consent given mid-turn binds at turn end; a task started after th
         "the late task was ended",
       );
       assert.equal((await readRecord(rig, id)).pid, adapter, "the client was replaced");
-      const pending = (await acpxEvents(rig, id)).find((event) => event.kind === "setting_pending");
-      assert.ok(pending, "no setting_pending entry");
+      // The owner says the log line first and writes the entry afterwards, asynchronously (`reportDeferral`, then
+      // `writePendingEvent`): the line is no proof that the entry is there yet, so the entry is waited for itself.
+      await waitForEvent(rig, id, "setting_pending");
 
       await prompt(rig, id, "echo after-defer");
       assert.match(
@@ -691,6 +710,26 @@ test("N3/T5: a consent given mid-turn binds at turn end; a task started after th
       await closeSession(rig, id);
     }
   });
+});
+
+test("N3/T5 negative: the wait for the setting_pending entry goes red when only another entry is written, and passes once it is", async () => {
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-setter-gate-wait-"));
+  try {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const file = sessionFile({ homeDir }, id, ".messages.ndjson");
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const entry = (kind: string) => `${JSON.stringify({ acpx_event: { kind, tasks: [] } })}\n`;
+    await fs.writeFile(file, entry("background_tasks_ended"));
+    await assert.rejects(
+      waitForEvent({ homeDir }, id, "setting_pending", 300),
+      /a setting_pending entry in the session's messages never happened within 300 ms/,
+    );
+    const late = waitForEvent({ homeDir }, id, "setting_pending");
+    await fs.appendFile(file, entry("setting_pending"));
+    await late;
+  } finally {
+    await removeTempHome(homeDir);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------
