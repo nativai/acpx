@@ -1190,8 +1190,6 @@ export class AcpClient {
    * `test/prompt-start-window.test.ts`.
    */
   private startingPrompt?: { sessionId: string; sent: Promise<void> };
-  /** brick 492f77e6 — how many cancels went to the agent: a message still being prepared asks whether one passed it. */
-  cancelsSent = 0;
   private readonly cancellingSessionIds = new Set<string>();
   private readonly permissionAbortControllers = new Map<string, AbortController>();
   private closing = false;
@@ -3545,7 +3543,6 @@ export class AcpClient {
   }
 
   async cancel(sessionId: string): Promise<void> {
-    this.cancelsSent += 1;
     const connection = this.getConnection();
     this.cancellingSessionIds.add(sessionId);
     this.abortAndDropPermissionSignal(sessionId);
@@ -3587,7 +3584,7 @@ export class AcpClient {
    * A cancel for a prompt still being composed waits until it is on the wire: a
    * `session/cancel` sent ahead of its `session/prompt` cancels nothing (brick bf3a4533).
    */
-  private async untilStartingPromptSent(): Promise<void> {
+  async untilStartingPromptSent(): Promise<void> {
     if (this.startingPrompt) {
       await this.startingPrompt.sent;
     }
