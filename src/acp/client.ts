@@ -1189,9 +1189,9 @@ export class AcpClient {
    * reached the agent ahead of the turn's own prompt. Guarded by
    * `test/prompt-start-window.test.ts`.
    */
+  private startingPrompt?: { sessionId: string; sent: Promise<void> };
   /** brick 492f77e6 — how many cancels went to the agent: a message still being prepared asks whether one passed it. */
   cancelsSent = 0;
-  private startingPrompt?: { sessionId: string; sent: Promise<void> };
   private readonly cancellingSessionIds = new Set<string>();
   private readonly permissionAbortControllers = new Map<string, AbortController>();
   private closing = false;
