@@ -3584,7 +3584,7 @@ export class AcpClient {
    * A cancel for a prompt still being composed waits until it is on the wire: a
    * `session/cancel` sent ahead of its `session/prompt` cancels nothing (brick bf3a4533).
    */
-  private async untilStartingPromptSent(): Promise<void> {
+  async untilStartingPromptSent(): Promise<void> {
     if (this.startingPrompt) {
       await this.startingPrompt.sent;
     }

@@ -1913,24 +1913,26 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
       });
   };
 
+  const cancelByStop = async (): Promise<boolean> => {
+    // brick be6af6a4 — a person's Stop, and nothing else, also ends the command the agent waits for in
+    // its workbench. Noted before the cancel goes out: after it the clients are gone.
+    if (turnController.hasActiveTurn()) {
+      workbenchStop.press();
+    }
+    const accepted = await turnController.requestCancel();
+    if (!accepted) {
+      workbenchStop.release();
+      return false;
+    }
+    await applyPendingCancel();
+    return true;
+  };
+
   try {
     owner = await SessionQueueOwner.start(
       lease,
       {
-        cancelPrompt: async () => {
-          // brick be6af6a4 — a person's Stop, and nothing else, also ends the command the agent waits for in
-          // its workbench. Noted before the cancel goes out: after it the clients are gone.
-          if (turnController.hasActiveTurn()) {
-            workbenchStop.press();
-          }
-          const accepted = await turnController.requestCancel();
-          if (!accepted) {
-            workbenchStop.release();
-            return false;
-          }
-          await applyPendingCancel();
-          return true;
-        },
+        cancelPrompt: cancelByStop,
         closeSession: async (timeoutMs?: number) => {
           // brick be6af6a4 — the closer's SIGTERM follows, and nothing asynchronous runs after that.
           await idleDrain?.writeStopLines(workbenchStop.abandon).catch(() => false);
@@ -2461,6 +2463,8 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
               onClientAvailable: setActiveController,
               onClientClosed: clearActiveController,
               settleStoppedCommands: workbenchStop.settleTurn,
+              stopPending: () => turnController.hasPendingCancel,
+              cancelByStop,
               onPromptActive: async () => {
                 turnController.markPromptActive();
                 await applyPendingCancel();

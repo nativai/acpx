@@ -192,6 +192,7 @@ import {
 } from "../../session/persistence/persist-health.js";
 import { refreshSeatNameTurnFlag } from "../../session/seat-display-name.js";
 import { withoutSettingsFlags } from "../../session/settings-binding.js";
+import { stoppedBeforeStart } from "../../session/stopped-messages.js";
 import {
   SESSION_RECORD_SCHEMA,
   type AcpJsonRpcMessage,
@@ -302,6 +303,10 @@ type RunSessionPromptOptions = Omit<
   // brick be6af6a4: after a person's Stop, holds this turn's end until the command the agent waited for in
   // its workbench has ended (bounded). Returns acpx's own lines to write before the idle marker.
   settleStoppedCommands?: () => Promise<string[]>;
+  // brick 492f77e6: a Stop reached the owner while this turn was starting, before its prompt was sent.
+  stopPending?: () => boolean;
+  // brick 492f77e6: cancels the running turn exactly as atrium's Stop command does.
+  cancelByStop?: () => Promise<boolean>;
   onPromptActive?: () => Promise<void> | void;
   // Called with a handler once the ACP prompt is in-flight; the handler
   // accepts ONE submission (a single task or a whole batch — UMQ §5.3: one injected prompt) and
@@ -844,6 +849,16 @@ async function appendDeduplicatedDeliveryTerminal(
   record: SessionRecord,
   context: DeliveryContext | undefined,
 ): Promise<void> {
+  await appendSettledDeliveryTerminal(record, context, "done", "deduplicated");
+}
+
+/** The terminal of a message settled before its turn has a stream writer of its own. */
+async function appendSettledDeliveryTerminal(
+  record: SessionRecord,
+  context: DeliveryContext | undefined,
+  phase: "done" | "cancelled",
+  stopReason: DeliveryStopReason,
+): Promise<void> {
   if (!context) {
     return;
   }
@@ -853,14 +868,17 @@ async function appendDeduplicatedDeliveryTerminal(
       buildDeliveryEvent({
         messageId: context.messageId,
         requestId: context.requestId,
-        phase: "done",
-        stopReason: "deduplicated",
+        phase,
+        stopReason,
       }),
     );
   } finally {
     await eventWriter.close({ checkpoint: true });
   }
 }
+
+/** brick 492f77e6 — every message of this turn was stopped before its prompt went to the agent. */
+class StoppedBeforePromptError extends Error {}
 
 /** brick a0182aed F3 — what a WAITING deferred copy is answered when its sibling copy was cancelled: not run. */
 export function cancelledDeferredCopyResult(record: SessionRecord): SessionSendResult {
@@ -1708,6 +1726,8 @@ function buildQueuedTaskRunOptions(
     onClientClosed: options.onClientClosed,
     onPromptActive: options.onPromptActive,
     settleStoppedCommands: options.settleStoppedCommands,
+    stopPending: options.stopPending,
+    cancelByStop: options.cancelByStop,
     // Fork: thread the queue-owner mid-turn-injection hooks through the
     // extracted helper so concurrent in-turn prompts still reach runSessionPrompt.
     onAcpMessage: options.onAcpMessage,
@@ -2060,6 +2080,8 @@ export async function runQueuedTask(
     onClientAvailable?: (controller: ActiveSessionController) => void;
     onClientClosed?: () => void;
     settleStoppedCommands?: () => Promise<string[]>;
+    stopPending?: () => boolean;
+    cancelByStop?: () => Promise<boolean>;
     onPromptActive?: () => Promise<void> | void;
     onAcpMessage?: (direction: AcpMessageDirection, message: AcpJsonRpcMessage) => void;
     setMidTurnHandler?: (handler: ((injected: QueueTask[]) => void) | undefined) => void;
@@ -3126,6 +3148,42 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     return deduplicatedSessionSendResult(deduplicatedRecord);
   }
 
+  // brick 492f77e6 — the members a person stopped before they reached the agent leave the turn; true when none is
+  // left. A Stop the owner itself took while the turn started stops all of them, as it would a running turn.
+  const takeStoppedMembers = async (
+    seen?: ReadonlySet<string>,
+  ): Promise<{ stopped: TurnMember[]; noneLeft: boolean }> => {
+    const ids = mainMembers.flatMap((member) => member.messageId ?? []);
+    const byId = seen ?? (await stoppedBeforeStart(record.acpxRecordId, ids));
+    const all = options.stopPending?.() === true;
+    const stopped = mainMembers.filter(
+      (member) => all || (member.messageId !== undefined && byId.has(member.messageId)),
+    );
+    return { stopped, noneLeft: mainMembers.length > 0 && stopped.length === mainMembers.length };
+  };
+  const removeStoppedMembers = (stopped: TurnMember[]): void => {
+    const rest = mainMembers.filter((member) => !stopped.includes(member));
+    mainMembers.splice(0, mainMembers.length, ...rest);
+  };
+
+  // The first look, before the harness is started at all: nothing is connected for a turn nobody wants.
+  const early = await takeStoppedMembers();
+  if (early.stopped.length > 0) {
+    for (const member of early.stopped) {
+      await appendSettledDeliveryTerminal(record, member.context, "cancelled", "cancelled");
+      if (member.task) {
+        member.task.terminalWritten = true;
+      }
+    }
+    if (early.noneLeft) {
+      if (options.heldDeliveryTerminal) {
+        options.heldDeliveryTerminal.written = true;
+      }
+      return cancelledDeferredCopyResult(record);
+    }
+    removeStoppedMembers(early.stopped);
+  }
+
   const eventWriter = await measurePerf("session.events.open", async () => {
     return await SessionEventWriter.open(record);
   });
@@ -3902,6 +3960,104 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     }
   };
 
+  // brick 492f77e6 — A STOP CAN COME AT ANY MOMENT BEFORE THE PROMPT IS ON THE WIRE, and every write on that way can take
+  // seconds on a loaded box. So each of the three paths (main, injected single, injected batch) looks three times:
+  //   1. before the User row is written, so that a message stopped early never gets one;
+  //   2. `acceptAndLookAgain`, after the last write. ⚠️ Nothing that waits may stand between it and the send;
+  //   3. `cancelIfStoppedWhileSending`, after the send. atrium's own cancel follows, but it takes seconds to get here.
+  // A message stopped at 2 has its row already. It therefore ends `accepted`, `cancelled`, like a prompt cancelled at once.
+  // ⚠️ Look 2 reads before the `accepted` too: once atrium sees that, it takes its mark off the message.
+  const acceptAndLookAgain = async <T extends Pick<TurnMember, "messageId">>(
+    members: T[],
+    accept: (member: T) => Promise<void>,
+  ): Promise<ReadonlySet<string>> => {
+    const ids = members.flatMap((member) => member.messageId ?? []);
+    const stopped = new Set(await stoppedBeforeStart(record.acpxRecordId, ids));
+    for (const member of members) {
+      await accept(member);
+    }
+    for (const messageId of await stoppedBeforeStart(record.acpxRecordId, ids)) {
+      stopped.add(messageId);
+    }
+    return stopped;
+  };
+
+  const cancelIfStoppedWhileSending = (
+    members: ReadonlyArray<Pick<TurnMember, "messageId">>,
+  ): void => {
+    const ids = members.flatMap((member) => member.messageId ?? []);
+    const look = async (): Promise<void> => {
+      await client.untilStartingPromptSent();
+      // Once at once, and once a second later: atrium can write a Stop before it has read that the prompt is out.
+      for (const delayMs of [0, 1_000]) {
+        await waitMs(delayMs);
+        if (!promptTurnActive) {
+          return;
+        }
+        const stopped = (await stoppedBeforeStart(record.acpxRecordId, ids)).size > 0;
+        // ⚠️ Asked again after the read, with no `await` before the cancel: this turn can end during the read, and the
+        // cancel takes whatever turn the owner has then, the next message's too.
+        if (stopped && promptTurnActive) {
+          await (options.cancelByStop?.() ?? client.requestCancelActivePrompt());
+          return;
+        }
+      }
+    };
+    void look().catch((error: unknown) => {
+      process.stderr.write(`[acpx] cancel after a Stop failed: ${formatErrorMessage(error)}\n`);
+    });
+  };
+
+  /** Ends the members a person stopped before they joined the RUNNING turn; the rest return. */
+  const leaveOutStoppedInjected = async <
+    T extends Pick<TurnMember, "messageId" | "context" | "task">,
+  >(
+    members: T[],
+    seen?: ReadonlySet<string>,
+  ): Promise<T[]> => {
+    const ids = members.flatMap((member) => member.messageId ?? []);
+    const stopped = seen ?? (await stoppedBeforeStart(record.acpxRecordId, ids));
+    const rest: T[] = [];
+    for (const member of members) {
+      if (member.messageId === undefined || !stopped.has(member.messageId)) {
+        rest.push(member);
+        continue;
+      }
+      await appendDeliveryTerminal(member.context, "cancelled", { stopReason: "cancelled" });
+      if (member.task?.waitForCompletion) {
+        member.task.send({
+          type: "result",
+          requestId: member.task.requestId,
+          result: cancelledDeferredCopyResult(record),
+        });
+      }
+    }
+    return rest;
+  };
+
+  /** The injected message's User row and its `accepted`, or undefined when it was stopped or already delivered: its
+   *  terminal is written then. */
+  const startInjectedSingle = async (
+    task: QueueTask,
+    prompt: PromptInput,
+    context: DeliveryContext | undefined,
+  ): Promise<PromptStartResult | undefined> => {
+    const itself = [{ messageId: task.messageId, context, task }];
+    if ((await leaveOutStoppedInjected(itself)).length === 0) {
+      return undefined;
+    }
+    const start = await recordPromptStart(prompt, task.messageId);
+    if (start.deduplicated) {
+      await appendDeliveryTerminal(context, "done", { stopReason: "deduplicated" });
+      sendInjectedDeduplicatedResultIfWaiting(task, start.record ?? record);
+      return undefined;
+    }
+    const stopped = await acceptAndLookAgain(itself, async () => {
+      await appendDeliveryEvent(context, "accepted");
+    });
+    return (await leaveOutStoppedInjected(itself, stopped)).length === 0 ? undefined : start;
+  };
+
   const runInjectedSinglePrompt = async (
     sessionId: string,
     injectedTask: QueueTask,
@@ -3913,16 +4069,15 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     let absorbedDelivery: AbsorbedInjectedDelivery | undefined;
     let deferred = false;
     try {
-      const injectedPromptStart = await recordPromptStart(injectedPrompt, injectedTask.messageId);
-      if (injectedPromptStart.deduplicated) {
-        await appendDeliveryTerminal(injectedDeliveryContext, "done", {
-          stopReason: "deduplicated",
-        });
-        sendInjectedDeduplicatedResultIfWaiting(injectedTask, injectedPromptStart.record ?? record);
+      const injectedPromptStart = await startInjectedSingle(
+        injectedTask,
+        injectedPrompt,
+        injectedDeliveryContext,
+      );
+      if (!injectedPromptStart) {
         return;
       }
       const injectedMessageId = injectedPromptStart.messageId;
-      await appendDeliveryEvent(injectedDeliveryContext, "accepted");
       // brick e09628a1 — count from BEFORE the prompt is sent, so no completion it causes is missed.
       registerSteerConsumption(injectedDeliveryContext);
       const injectedResponsePromise = sendInjectedPrompt(
@@ -3930,6 +4085,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
         injectedPrompt,
         injectedPromptOptions(injectedTask.messageId),
       );
+      cancelIfStoppedWhileSending([injectedTask]);
       absorbedDelivery = createAbsorbedInjectedDelivery(injectedTask, injectedDeliveryContext);
       const injectedResponse = await injectedResponsePromise;
       await handleInjectedPromptResponse(
@@ -3977,7 +4133,11 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     const absorbed = new Map<TurnMember, AbsorbedInjectedDelivery>();
     let deferred = false;
     try {
-      unsettled = await startInjectedBatchMembers(unsettled);
+      unsettled = await startInjectedBatchMembers(await leaveOutStoppedInjected(unsettled));
+      const stopped = await acceptAndLookAgain(unsettled, async (member) => {
+        await appendDeliveryEvent(member.context, "accepted");
+      });
+      unsettled = await leaveOutStoppedInjected(unsettled, stopped);
       if (unsettled.length > 0) {
         await sendInjectedBatch(sessionId, unsettled, absorbed);
       }
@@ -4010,7 +4170,6 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
   ): Promise<void> => {
     const composed = composeTurnPrompt(members, undefined);
     for (const member of members) {
-      await appendDeliveryEvent(member.context, "accepted");
       // brick e09628a1 — count from BEFORE the prompt is sent, so no completion it causes is missed.
       registerSteerConsumption(member.context);
     }
@@ -4018,6 +4177,7 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
       ...injectedPromptOptions(composed.messageId),
       ...(composed.batchMeta ? { batchMeta: composed.batchMeta } : {}),
     });
+    cancelIfStoppedWhileSending(members);
     for (const member of members) {
       const delivery = member.task
         ? createAbsorbedInjectedDelivery(member.task, member.context)
@@ -5073,11 +5233,25 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
       return;
     }
     options.batch?.push(...gathered);
-    const started = await recordBatchStart(gathered.map(turnMemberForTask));
+    const started = await recordBatchStart(
+      await leaveOutStoppedInjected(gathered.map(turnMemberForTask)),
+    );
     for (const member of started.deduplicated) {
       await appendDeliveryTerminal(member.context, "done", { stopReason: "deduplicated" });
     }
     mainMembers.push(...started.delivered);
+  };
+
+  // brick 492f77e6 — the turn's own members that a person stopped end here (see `acceptAndLookAgain`).
+  const leaveOutStoppedMembers = async (seen?: ReadonlySet<string>): Promise<void> => {
+    const { stopped, noneLeft } = await takeStoppedMembers(seen);
+    for (const member of stopped) {
+      await appendDeliveryTerminal(member.context, "cancelled", { stopReason: "cancelled" });
+    }
+    if (noneLeft) {
+      throw new StoppedBeforePromptError("stopped before the prompt was sent");
+    }
+    removeStoppedMembers(stopped);
   };
 
   const runPromptAttempt = async (sessionId: string, attempt: number) => {
@@ -5093,31 +5267,36 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     guardedPromptIdThisTurn =
       turnWatchdogArmingMode === "claude-prompt-lifecycle" ? crypto.randomUUID() : undefined;
     const promptId = guardedPromptIdThisTurn;
+    await leaveOutStoppedMembers();
     if (attempt === 0) {
       // brick 6f461fe4 — the main members' User rows, with their `accepted`, right before the wire
       // (see `startMainMembers`). Kept by id on a retry or a split part (F2).
       await writeMemberRows(mainMembers);
       await gatherCapturedMembers();
     }
-    for (const member of mainMembers) {
-      await appendDeliveryEvent(member.context, "accepted");
-      if (member.open) {
-        // brick 570d2570 — from here a session close that cuts this turn can terminalize it from the owner's exit.
-        registerOpenMainTurnDelivery(record.acpxRecordId, member.open);
-      }
-      // brick e09628a1 — counted from before the prompt is sent; a retry keeps the first registration (E4).
-      if (member.context) {
-        consumptionTracker?.register(member.context.messageId, "main");
-      }
-    }
-    const turnPrompt = composeTurnPrompt(mainMembers, options.split);
     // The seat's level as of this turn, and the detector visible to the turn-context
     // channel while this turn's prompt is composed (brick 4f3fa88c). Beside it, whether the
     // seat's name is still generic (brick af61569e): read HERE, outside the turn-context
     // budget, so a person's rename between turns ends the ⟦SEAT-UNNAMED⟧ line on the very next
     // turn — the `seat-name` provider only reads the flag.
     await Promise.all([contextAlarm.refreshLevel(), refreshSeatNameTurnFlag(record)]);
+    const stopped = await acceptAndLookAgain(mainMembers, async (member) => {
+      await appendDeliveryEvent(member.context, "accepted");
+      if (member.open) {
+        // brick 570d2570 — from here a session close that cuts this turn can terminalize it from the owner's exit.
+        registerOpenMainTurnDelivery(record.acpxRecordId, member.open);
+      }
+    });
+    await leaveOutStoppedMembers(stopped);
+    for (const member of mainMembers) {
+      // brick e09628a1 — counted from before the prompt is sent; a retry keeps the first registration (E4).
+      if (member.context) {
+        consumptionTracker?.register(member.context.messageId, "main");
+      }
+    }
+    const turnPrompt = composeTurnPrompt(mainMembers, options.split);
     const unregisterContextAlarm = registerContextAlarmDetector(sessionId, contextAlarm);
+    const promptStartedHook = buildPromptStartedHook(sessionId, attempt);
     const response = await measurePerf("runtime.prompt.agent_turn", async () => {
       const turnPromise = runPromptTurn({
         client,
@@ -5131,7 +5310,10 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
         ...(turnPrompt.batchMeta ? { batchMeta: turnPrompt.batchMeta } : {}),
         ...(promptId !== undefined ? { promptId } : {}),
         ...(options.bareCommand ? { bareCommand: true } : {}),
-        onPromptStarted: buildPromptStartedHook(sessionId, attempt),
+        onPromptStarted: async () => {
+          cancelIfStoppedWhileSending(mainMembers);
+          await promptStartedHook?.();
+        },
         // brick 570d2570 (C3) — the turn's own end, recorded the moment the response arrives (before the drain).
         onPromptResponse: (answer) => {
           const turnError = turnErrorFromMeta(answer._meta);
@@ -5218,6 +5400,9 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
     await completeAbsorbedInjectedDeliveries("failed", {
       error: deliveryErrorFrom(error),
     });
+    if (error instanceof StoppedBeforePromptError) {
+      throw error;
+    }
     const snapshot = client.getAgentLifecycleSnapshot();
     if (splitsOnOverflow(error)) {
       // §22.1 — the same prompt cannot fit on a retry; the owner splits it instead.
@@ -5547,6 +5732,10 @@ async function runSessionPrompt(options: RunSessionPromptOptions): Promise<Sessi
       },
     );
   } catch (error) {
+    if (error instanceof StoppedBeforePromptError) {
+      promptTurnActive = false;
+      return cancelledDeferredCopyResult(record); // its terminals are written; the session stays warm and idle
+    }
     const annotatedError = attachEffectiveAccountMetadata(
       error,
       client.getEffectiveAccountMetadata(),
