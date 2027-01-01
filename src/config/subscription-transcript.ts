@@ -330,9 +330,9 @@ export async function ensureTranscriptAtActiveConfigDir(
  * brick://08ac840f): a switch/failover back onto a previously-used subscription
  * cold-resumed its frozen segment and the model re-did settled work.
  *
- * The selection is now by content freshness: probe every candidate's last-entry
- * timestamp and pick the newest. Candidates are the destination (if present),
- * then the explicit `sourceConfigDirs` (switch source), then the same-HOME known
+ * The selection is now by content freshness: probe every candidate's last
+ * CONVERSATION line (see `isConversationLine`) and pick the newest. Candidates
+ * are the destination (if present), then the explicit `sourceConfigDirs` (switch source), then the same-HOME known
  * config dirs — that order is also the tie-break (prefer the destination, then
  * explicit source order), which additionally fixes the missing-destination
  * registry-order port (RCA §2.5: port the freshest sibling, not the first in
@@ -572,7 +572,9 @@ async function disposeSupersededSidecar(
  *
  * The candidate ordering IS the tie-break: a candidate replaces the best only
  * when *strictly* newer, so equal timestamps keep whichever came first
- * (destination, then explicit source order, then registry order).
+ * (destination, then explicit source order, then registry order). Equal times are
+ * the normal case of two copies that differ only in bookkeeping (brick 2802d17c):
+ * they hold the same conversation, so the copy already in place stays.
  */
 export async function selectFreshestTranscript(
   record: TranscriptBearingRecord,
@@ -625,6 +627,8 @@ export async function selectFreshestTranscript(
  * file). Its mtime is "now", so under the old mtime fallback it beat the real active
  * copy at the next connect, the port renamed the active copy aside, and the session
  * resumed with no conversation. Among `none` candidates the old order still applies.
+ * The same holds one step up (brick 2802d17c): a fragment whose only timestamped
+ * lines are bookkeeping ranks below every copy that holds a conversation.
  *
  * ⚠️ DO NOT FOLD `none` BACK INTO THE MTIME FALLBACK. It looks like a simplification
  * and it re-opens exactly that fragment race for every remover (D1, D2, the verb).
@@ -632,10 +636,10 @@ export async function selectFreshestTranscript(
  * wins").
  */
 function isFresherCandidate(candidate: TranscriptCandidate, best: TranscriptCandidate): boolean {
-  const candidateHasEntry = candidate.freshness.basis !== "none";
-  const bestHasEntry = best.freshness.basis !== "none";
-  if (candidateHasEntry !== bestHasEntry) {
-    return candidateHasEntry;
+  const candidateRank = FRESHNESS_RANK[candidate.freshness.basis];
+  const bestRank = FRESHNESS_RANK[best.freshness.basis];
+  if (candidateRank !== bestRank) {
+    return candidateRank > bestRank;
   }
   return candidate.freshness.ms > best.freshness.ms;
 }
@@ -712,21 +716,32 @@ async function probeTranscriptCandidate(
   if (!(await fileExists(jsonlPath))) {
     return undefined;
   }
-  const freshness = await lastEntryTimestamp(jsonlPath);
+  const freshness = await transcriptFreshness(jsonlPath);
   return { configDir, jsonlPath, isDest, freshness, slugForm };
 }
 
 type FreshnessProbe = {
-  /** Epoch milliseconds used for comparison (content `.timestamp`, else fs mtime). */
+  /** Epoch milliseconds used for comparison, among candidates of the same rank. */
   ms: number;
   /** Human-readable form of the chosen instant, for the observability breadcrumb. */
   iso: string;
   /**
-   * Which signal supplied `ms`. `none`: the WHOLE file was scanned and holds no
-   * timestamped entry (`ms` is then the mtime, used only among `none` candidates).
-   * `mtime`: the scan hit its cap before finding one — today's fallback, kept.
+   * Which signal supplied `ms`.
+   * `conversation`: the last conversation line.
+   * `capped`: the scan hit its cap before finding one; `ms` is the last timestamped
+   * line of any kind, else the mtime.
+   * `bookkeeping`: the WHOLE file holds no conversation line; `ms` is its last timestamped line.
+   * `none`: the WHOLE file holds no timestamped line; `ms` is the mtime.
    */
-  basis: "content" | "mtime" | "none";
+  basis: "conversation" | "capped" | "bookkeeping" | "none";
+};
+
+/** `capped` ranks with `conversation`: nothing proves that such a file has none. */
+const FRESHNESS_RANK: Record<FreshnessProbe["basis"], number> = {
+  conversation: 2,
+  capped: 2,
+  bookkeeping: 1,
+  none: 0,
 };
 
 export type TranscriptCandidate = {
@@ -743,37 +758,45 @@ const TRANSCRIPT_BACKSCAN_WINDOW_BYTES = 1024 * 1024;
 const TRANSCRIPT_BACKSCAN_MAX_BYTES = 16 * 1024 * 1024;
 
 /**
- * Freshness of a transcript JSONL, measured by CONTENT — the `.timestamp` of the
- * last complete JSONL entry — falling back to fs mtime only when unparseable.
+ * Freshness of a transcript JSONL, measured by CONTENT: the `.timestamp` of its last
+ * conversation line.
  *
  * mtime alone is unsafe: `copyFile` stamps copy-time, so a stale-content copy
- * looks mtime-fresh (that is precisely how the rollback bug hid). Reading the
- * last real entry's timestamp compares the segments by actual conversation
- * progress instead.
+ * looks mtime-fresh (that is precisely how the rollback bug hid).
+ *
+ * ⚠️ DO NOT TAKE THE LAST TIMESTAMPED LINE OF ANY KIND. It looks like the same thing and
+ * it lost whole turns (brick 2802d17c): the process left behind on the old account writes
+ * one more `queue-operation` into the OLD copy up to 2 s after the real turn ended in the
+ * new one, so the old copy read as newer and the real turn was set aside.
+ * `test/subscription-transcript.test.ts` pins it ("2802d17c").
  *
  * D4: the last 64 KiB first, then back in 1 MiB windows up to 16 MiB, so a single
- * huge last line no longer drops a real conversation to mtime. A file scanned to
- * byte 0 without a timestamped entry is `none` (see `isFresherCandidate`); a scan
- * that hits the 16 MiB cap first keeps today's mtime basis — never worse than
- * before for a conversation whose last line is longer than the cap.
+ * huge last line no longer drops a real conversation to mtime. On devbox the last
+ * user/assistant line began at most 175 KiB before the end (7,286 copies, 2027-01-01).
  */
-async function lastEntryTimestamp(filePath: string): Promise<FreshnessProbe> {
-  const content = await contentTimestampFromTail(filePath);
-  if (content.found) {
-    return { ms: content.found.ms, iso: content.found.iso, basis: "content" };
+async function transcriptFreshness(filePath: string): Promise<FreshnessProbe> {
+  const scan = await scanBackForConversation(filePath);
+  if (scan.conversation) {
+    return { ...scan.conversation, basis: "conversation" };
+  }
+  if (scan.anyLine) {
+    return { ...scan.anyLine, basis: scan.exhausted ? "bookkeeping" : "capped" };
   }
   const info = await stat(filePath);
   return {
     ms: info.mtimeMs,
     iso: new Date(info.mtimeMs).toISOString(),
-    basis: content.exhausted ? "none" : "mtime",
+    basis: scan.exhausted ? "none" : "capped",
   };
 }
 
-async function contentTimestampFromTail(filePath: string): Promise<{
-  found?: { ms: number; iso: string };
-  exhausted: boolean;
-}> {
+type LineTime = { ms: number; iso: string };
+/** The last conversation line, and the last timestamped line of any kind. */
+type LastLines = { conversation?: LineTime; anyLine?: LineTime };
+
+async function scanBackForConversation(
+  filePath: string,
+): Promise<LastLines & { exhausted: boolean }> {
   // No link is followed: `set profile` of an agent runs on the control pod, which sees more than the agent.
   const handle = await openToRead(filePath);
   if (!handle) {
@@ -785,6 +808,7 @@ async function contentTimestampFromTail(filePath: string): Promise<{
     let carry: Buffer = Buffer.alloc(0);
     let scanned = 0;
     let windowBytes = TRANSCRIPT_TAIL_BYTES;
+    let anyLine: LineTime | undefined;
     while (end > 0 && scanned < TRANSCRIPT_BACKSCAN_MAX_BYTES) {
       const length = Math.min(windowBytes, end, TRANSCRIPT_BACKSCAN_MAX_BYTES - scanned);
       const start = end - length;
@@ -792,15 +816,16 @@ async function contentTimestampFromTail(filePath: string): Promise<{
       await handle.read(buffer, 0, length, start);
       const window = splitCompleteLines(Buffer.concat([buffer, carry]), start > 0);
       carry = window.carry;
-      const found = lastTimestampInLines(window.lines);
-      if (found) {
-        return { found, exhausted: false };
+      const found = lastTimesInLines(window.lines);
+      anyLine ??= found.anyLine;
+      if (found.conversation) {
+        return { conversation: found.conversation, anyLine, exhausted: false };
       }
       end = start;
       scanned += length;
       windowBytes = TRANSCRIPT_BACKSCAN_WINDOW_BYTES;
     }
-    return { exhausted: end === 0 };
+    return { anyLine, exhausted: end === 0 };
   } finally {
     await handle.close();
   }
@@ -830,32 +855,53 @@ function splitCompleteLines(
   };
 }
 
-/** Walk backwards over trailing blank / unparseable lines to the last timestamped entry. */
-function lastTimestampInLines(lines: string[]): { ms: number; iso: string } | undefined {
+/** Walk backwards, over blank and unparseable lines too, until a conversation line. */
+function lastTimesInLines(lines: string[]): LastLines {
+  let anyLine: LineTime | undefined;
   for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i].trim();
-    if (!line) {
+    const entry = parseJsonObject(lines[i].trim());
+    const time = entry && timeOf(entry.timestamp);
+    if (!time) {
       continue;
     }
-    const parsed = timestampFromJsonlLine(line);
-    if (parsed) {
-      return parsed;
+    anyLine ??= time;
+    if (isConversationLine(entry)) {
+      return { conversation: time, anyLine };
     }
   }
-  return undefined;
+  return { anyLine };
 }
 
-function timestampFromJsonlLine(line: string): { ms: number; iso: string } | undefined {
-  let parsed: unknown;
+/**
+ * A line of type `user` or `assistant`, except the two kinds an old account's process
+ * writes on its own after the session moved away (both seen late on devbox, brick 2802d17c):
+ * an API error put in as an answer (model `<synthetic>`), and a background job's notice put
+ * in as a prompt. When the agent does answer a notice, that answer's own lines count.
+ */
+function isConversationLine(entry: Record<string, unknown>): boolean {
+  if (entry.type === "assistant") {
+    return !isJsonObject(entry.message) || entry.message.model !== "<synthetic>";
+  }
+  if (entry.type === "user") {
+    return !isJsonObject(entry.origin) || entry.origin.kind !== "task-notification";
+  }
+  return false;
+}
+
+function parseJsonObject(line: string): Record<string, unknown> | undefined {
   try {
-    parsed = JSON.parse(line);
+    const parsed: unknown = JSON.parse(line);
+    return isJsonObject(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
-  if (typeof parsed !== "object" || parsed === null) {
-    return undefined;
-  }
-  const timestamp = (parsed as { timestamp?: unknown }).timestamp;
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function timeOf(timestamp: unknown): LineTime | undefined {
   if (typeof timestamp === "number" && Number.isFinite(timestamp)) {
     return { ms: timestamp, iso: new Date(timestamp).toISOString() };
   }

@@ -25,6 +25,7 @@ import {
   exists,
   exitLine,
   jsonl,
+  queueOperationLine,
   SESSION_A,
   sha256File,
   writeFileAt,
@@ -192,6 +193,21 @@ test("C9 / negative 8: an active copy that is not the freshest — nothing is re
     assert.deepEqual(summary.skipped, ["not-freshest"]);
     assert.equal(await sha256File(fx.active), activeBefore);
     assert.equal(await sha256File(fx.leftBehind), otherBefore);
+  });
+});
+
+test("2802d17c: a left-behind copy with a later queue-operation is compared and kept, never deleted", async () => {
+  await withFixture(async (fx) => {
+    const { pText, newerText } = shapes();
+    await writeFileAt(fx.active, pText + newerText);
+    await writeFileAt(fx.leftBehind, pText + jsonl([queueOperationLine(SESSION_A, 900)]));
+    await ageFile(fx.leftBehind, ELEVEN_MIN);
+    const before = await sha256File(fx.leftBehind);
+    const summary = await reap(fx);
+    assert.deepEqual(summary.skipped, [], "the active copy is the freshest");
+    assert.deepEqual(summary.files, []);
+    assert.equal(Object.values(summary.keptReasons).length, 1);
+    assert.equal(await sha256File(fx.leftBehind), before);
   });
 });
 
