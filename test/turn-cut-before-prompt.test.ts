@@ -384,3 +384,104 @@ test("no swap, no close: a normal turn is delivered and logged once (unchanged)"
     }
   });
 });
+
+// brick 492f77e6 — a person's Stop before the agent has begun. atrium writes it into its delivery file; acpx looks
+// there when the turn starts and once more right before the prompt is sent.
+async function writeStop(rig: Rig, id: string, messageIds: string[]): Promise<void> {
+  const items = messageIds.map((messageId) => ({
+    id: messageId,
+    wireMessageId: messageId,
+    state: "cancelled",
+    attempt: { generation: 1, error: "stopped before the agent started" },
+  }));
+  const file = sessionFile(rig, id, ".delivery.json");
+  await fs.writeFile(`${file}.tmp`, JSON.stringify({ items, paused: false }));
+  await fs.rename(`${file}.tmp`, file);
+}
+
+async function turnIsConnecting(rig: Rig, id: string): Promise<void> {
+  await waitFor(
+    async () =>
+      (await readText(sessionFile(rig, id, ".stream.ndjson"))).includes('"phase":"active"'),
+    "the turn to start connecting",
+  );
+}
+
+function promptFrames(stream: string): string[] {
+  return frames(stream).flatMap((frame) =>
+    frame.method === "session/prompt" ? [JSON.stringify(frame.params)] : [],
+  );
+}
+
+async function assertStoppedAndUsable(rig: Rig, id: string, messageId: string): Promise<void> {
+  await assertNotLoggedAsSubmitted(rig, id, messageId);
+  const stream = await readText(sessionFile(rig, id, ".stream.ndjson"));
+  assert.deepEqual(deliveryPhases(stream, messageId), ["cancelled"], await diagnose(rig, id));
+  const nextId = randomUUID();
+  const next = await sendPrompt(rig, id, nextId, "echo the next message");
+  assert.equal(next.code, 0, next.stderr);
+  const after = await readText(sessionFile(rig, id, ".stream.ndjson"));
+  assert.deepEqual(deliveryPhases(after, nextId), ["accepted", "done"], await diagnose(rig, id));
+  assert.equal(promptFrames(after).length, 1, "only the next message reached the agent");
+}
+
+test("492f77e6: a Stop while the harness starts: the prompt is never sent, the next message runs", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig, { autoSubscription: false });
+    const messageId = randomUUID();
+    await fs.writeFile(rig.holdFile, "");
+    const sent = sendPrompt(rig, id, messageId, "echo stopped");
+    await turnIsConnecting(rig, id);
+    await writeStop(rig, id, [messageId]);
+    await releaseHoldAndSettle(rig);
+    await sent;
+    await assertStoppedAndUsable(rig, id, messageId);
+  });
+});
+
+test("492f77e6: a Stop before the owner has the message: no turn starts at all", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig, { autoSubscription: false });
+    const messageId = randomUUID();
+    await writeStop(rig, id, [messageId]);
+    await sendPrompt(rig, id, messageId, "echo stopped");
+    const stream = await readText(sessionFile(rig, id, ".stream.ndjson"));
+    assert.equal(stream.includes('"phase":"active"'), false, stream);
+    await assertStoppedAndUsable(rig, id, messageId);
+  });
+});
+
+test("492f77e6: a Stop the owner takes while the harness starts sends no prompt either", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig, { autoSubscription: false });
+    const messageId = randomUUID();
+    await fs.writeFile(rig.holdFile, "");
+    const sent = sendPrompt(rig, id, messageId, "echo stopped");
+    await turnIsConnecting(rig, id);
+    const cancel = await rig.cli(["--format", "json", "claude", "cancel", "--session-id", id]);
+    assert.match(cancel.stdout, /"cancelled":true/u, cancel.stderr);
+    await releaseHoldAndSettle(rig);
+    await sent;
+    await assertStoppedAndUsable(rig, id, messageId);
+  });
+});
+
+test("492f77e6: two messages, one Stop: neither starts a turn; a message that was not stopped does", async () => {
+  await withRig(async (rig) => {
+    const id = await newSession(rig, { autoSubscription: false });
+    const [first, second, other] = [randomUUID(), randomUUID(), randomUUID()];
+    await fs.writeFile(rig.holdFile, "");
+    const sent = [sendPrompt(rig, id, first, "echo first")];
+    await turnIsConnecting(rig, id);
+    sent.push(sendPrompt(rig, id, second, "echo second"), sendPrompt(rig, id, other, "echo mail"));
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    await writeStop(rig, id, [first, second]);
+    await releaseHoldAndSettle(rig);
+    await Promise.all(sent);
+    const stream = await readText(sessionFile(rig, id, ".stream.ndjson"));
+    const sentText = promptFrames(stream).join("\n");
+    assert.doesNotMatch(sentText, /echo first|echo second/u, await diagnose(rig, id));
+    assert.match(sentText, /echo mail/u, await diagnose(rig, id));
+    assert.deepEqual(deliveryPhases(stream, other).at(-1), "done");
+  });
+});

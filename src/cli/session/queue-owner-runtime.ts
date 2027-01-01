@@ -2461,6 +2461,7 @@ export async function runSessionQueueOwner(options: QueueOwnerRuntimeOptions): P
               onClientAvailable: setActiveController,
               onClientClosed: clearActiveController,
               settleStoppedCommands: workbenchStop.settleTurn,
+              stopPending: () => turnController.hasPendingCancel,
               onPromptActive: async () => {
                 turnController.markPromptActive();
                 await applyPendingCancel();
