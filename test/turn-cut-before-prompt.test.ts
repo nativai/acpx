@@ -490,16 +490,28 @@ test("492f77e6: a stopped message is not put into a running turn; one that was n
   await withRig(async (rig) => {
     const id = await newSession(rig, { autoSubscription: false });
     const [running, stopped, other] = [randomUUID(), randomUUID(), randomUUID()];
-    const sent = [sendPrompt(rig, id, running, "sleep 9000")];
+    const sent = [sendPrompt(rig, id, running, "sleep 30000")];
+    // ⚠️ Wait for `accepted`, not for the prompt's frame: a quiet turn's frames reach the stream only when it ends.
     await waitFor(
-      async () => promptFrameFor(await readText(sessionFile(rig, id, ".stream.ndjson")), running),
-      "the running turn's prompt",
+      async () =>
+        deliveryPhases(await readText(sessionFile(rig, id, ".stream.ndjson")), running).includes(
+          "accepted",
+        ),
+      "the running turn",
     );
     await writeStop(rig, id, [stopped]);
-    sent.push(
-      sendPrompt(rig, id, stopped, "echo stopped"),
-      sendPrompt(rig, id, other, "echo mail"),
-    );
+    // As atrium sends: `--no-wait`. A caller that waits for its answer never joins a running turn.
+    for (const [messageId, text] of [
+      [stopped, "echo stopped"],
+      [other, "echo mail"],
+    ]) {
+      const queued = await rig.cli(
+        `--approve-all claude prompt --no-wait --session-id ${id} --message-id ${messageId}`
+          .split(" ")
+          .concat(text),
+      );
+      assert.equal(queued.code, 0, queued.stderr);
+    }
     await Promise.all(sent);
     const stream = await readText(sessionFile(rig, id, ".stream.ndjson"));
     assert.deepEqual(deliveryPhases(stream, stopped), ["cancelled"], await diagnose(rig, id));
@@ -509,5 +521,10 @@ test("492f77e6: a stopped message is not put into a running turn; one that was n
     );
     assert.doesNotMatch(promptFrames(stream).join("\n"), /echo stopped/u);
     assert.equal(deliveryPhases(stream, other).at(-1), "done", await diagnose(rig, id));
+    const turns = frames(stream).filter(
+      (frame) =>
+        frame.method === "acpx/turn" && (frame.params as { phase?: unknown }).phase === "active",
+    );
+    assert.equal(turns.length, 1, `control: both met the running turn\n${await diagnose(rig, id)}`);
   });
 });
